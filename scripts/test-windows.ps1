@@ -1,0 +1,145 @@
+﻿param([string]$OutputDirectory = (Join-Path $PSScriptRoot '../build/windows'))
+$ErrorActionPreference = 'Stop'
+& "$PSScriptRoot/windows.ps1" build -OutputDirectory $OutputDirectory
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class XstTestWindow {
+    [DllImport("user32",CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr w,int m,IntPtr a,IntPtr b);
+    public delegate bool Visit(IntPtr w, IntPtr param);
+    [DllImport("user32")] public static extern bool EnumWindows(Visit v,IntPtr arg);
+    [DllImport("user32")] public static extern uint GetWindowThreadProcessId(IntPtr w,out uint pid);
+    [DllImport("user32",CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr w,System.Text.StringBuilder s,int n);
+    [DllImport("user32",CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr w,int msg,IntPtr zero,string value);
+    [DllImport("user32")] public static extern IntPtr GetDlgItem(IntPtr w,int id);
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32")] public static extern bool GetClientRect(IntPtr w,out Rect bounds);
+    public static void DragMiddle(IntPtr w) {
+        Rect r; GetClientRect(w,out r);
+        int x=r.Right/2+1, y=r.Bottom/2;
+        SendMessage(w,0x201,(IntPtr)1,(IntPtr)(x+(y<<16)));
+        SendMessage(w,0x200,(IntPtr)1,(IntPtr)(r.Right/3+(y<<16)));
+        SendMessage(w,0x202,IntPtr.Zero,(IntPtr)(r.Right/3+(y<<16)));
+    }
+    public static IntPtr Find(int id,string name="xst-terminal",long exclude=0) {
+        IntPtr result=IntPtr.Zero;
+        EnumWindows(delegate(IntPtr w, IntPtr arg) {
+            uint pid; GetWindowThreadProcessId(w,out pid);
+            if(pid==id && w.ToInt64()!=exclude) { var s=new System.Text.StringBuilder(80);GetClassName(w,s,80);
+                if(s.ToString()==name) { result=w;return false; } }
+            return true;
+        },IntPtr.Zero);
+        return result;
+    }
+    [DllImport("user32")] public static extern bool PostMessage(IntPtr w,int m,IntPtr a,IntPtr b);
+}
+'@
+$runDir = Join-Path ([IO.Path]::GetTempPath()) ('xst-test-' + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $runDir | Out-Null
+$previousConfig = $env:XST_CONFIG_DIR
+$env:XST_CONFIG_DIR = $runDir
+try {
+    $app = Start-Process -FilePath "$OutputDirectory/xst.exe" -WorkingDirectory $runDir -WindowStyle Hidden -PassThru
+} finally { $env:XST_CONFIG_DIR = $previousConfig }
+function Send-Command([string]$text) {
+    foreach ($c in ($text + [char]13).ToCharArray()) {
+        [XstTestWindow]::SendMessage($handle,0x102,[IntPtr][int]$c,[IntPtr]::Zero) | Out-Null
+    }
+}
+function Invoke-Action([int]$id) {
+    [XstTestWindow]::SendMessage($handle,0x111,[IntPtr](100+$id),[IntPtr]::Zero) | Out-Null
+    Start-Sleep -Milliseconds 250
+}
+function Record-Shell([string]$name) {
+    Send-Command ('[IO.File]::WriteAllText(''{0}'', "$PID $([Console]::WindowWidth) $([Console]::WindowHeight)")' -f (Join-Path $runDir $name).Replace("'","''"))
+    $path = Join-Path $runDir $name
+    for ($i=0; $i -lt 150; $i++) {
+        if ((Test-Path -LiteralPath $path) -and (Get-Item -LiteralPath $path).Length) {
+            return ((Get-Content -Raw -LiteralPath $path) -split ' ')
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "Shell 未回写 $name"
+}
+try {
+    for ($i=0;$i -lt 100;$i++) {
+        $app.Refresh()
+        $handle=[XstTestWindow]::Find($app.Id)
+        if ($handle -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    Start-Sleep -Milliseconds 600
+    if (!$handle) { throw '未找到终端窗口' }
+    $first=Record-Shell 'first'
+    Send-Command 'Start-Sleep -Seconds 30'
+    Start-Sleep -Milliseconds 200
+    [XstTestWindow]::SendMessage($handle,0x102,[IntPtr]3,[IntPtr]::Zero) | Out-Null
+    Start-Sleep -Milliseconds 500
+    if ((Record-Shell 'interrupted')[0] -ne $first[0]) { throw 'Ctrl+C 未返回当前 shell' }
+    Invoke-Action 8
+    $editor=[XstTestWindow]::Find($app.Id,'xst-editor')
+    if ($editor -eq [IntPtr]::Zero) { throw '设置窗口未打开' }
+    Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+    $settings=[Windows.Automation.AutomationElement]::FromHandle($editor)
+    function Find-Setting($root,[string]$name,$type){
+        $condition=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$name)
+        $condition=[Windows.Automation.AndCondition]::new($condition,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,$type))
+        for($attempt=0;$attempt -lt 40;$attempt++){
+            $item=$root.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)
+            if($item){return $item}
+            Start-Sleep -Milliseconds 100
+        }
+        throw "找不到设置控件 $name"
+    }
+    $theme=Find-Setting $settings '主题' ([Windows.Automation.ControlType]::ComboBox)
+    $theme.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+    $option=Find-Setting $settings '深色' ([Windows.Automation.ControlType]::ListItem)
+    $option.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    [XstTestWindow]::SendMessage($editor,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
+    Start-Sleep -Milliseconds 300
+    if ((Get-Content -Raw (Join-Path $runDir 'settings.ini')) -notmatch 'appearance=dark') { throw '设置未保存' }
+    Invoke-Action 2
+    $right=Record-Shell 'right'
+    [XstTestWindow]::DragMiddle($handle)
+    $resized=Record-Shell 'resized'
+    if ($resized[0] -ne $right[0] -or [int]$resized[1] -le [int]$right[1]) { throw '拖动分隔条后 PTY 尺寸错误' }
+    Invoke-Action 3
+    $bottom=Record-Shell 'bottom'
+    Invoke-Action 1
+    $tab=Record-Shell 'tab'
+    Invoke-Action 1
+    $third=Record-Shell 'third'
+    Invoke-Action 5
+    if ((Record-Shell 'switched')[0] -ne $bottom[0]) { throw '标签切换后的输入目标错误' }
+    Invoke-Action 5
+    Invoke-Action 5
+    Send-Command 'exit'
+    Start-Sleep -Milliseconds 600
+    Invoke-Action 0
+    $firstWindow=$handle
+    $handle=[XstTestWindow]::Find($app.Id,'xst-terminal',$firstWindow.ToInt64())
+    if ($handle -eq [IntPtr]::Zero) { throw '未创建第二个窗口' }
+    $windowShell=Record-Shell 'window'
+    Send-Command 'exit'
+    Start-Sleep -Milliseconds 600
+    $handle=$firstWindow
+    if (@($first[0],$right[0],$bottom[0],$tab[0] | Sort-Object -Unique).Count -ne 4) { throw '会话未隔离' }
+    if ([int]$bottom[1] -ge [int]$first[1] -or [int]$bottom[2] -ge [int]$first[2]) { throw '分屏尺寸未到达 ConPTY' }
+    Send-Command 'exit'
+    Start-Sleep -Seconds 1
+    if ((Record-Shell 'restored')[0] -ne $bottom[0]) { throw '标签关闭后焦点错误' }
+    Invoke-Action 4
+    if ((Record-Shell 'restored-split')[0] -ne $right[0]) { throw '分屏关闭后焦点错误' }
+    [XstTestWindow]::PostMessage($handle,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
+    if (!$app.WaitForExit(10000)) { throw '窗口未退出' }
+    foreach ($childProcessId in $first[0],$right[0],$bottom[0],$tab[0],$third[0],$windowShell[0]) {
+        if (Get-Process -Id $childProcessId -ErrorAction SilentlyContinue) { throw "Shell 未回收 $childProcessId" }
+    }
+    'Windows ConPTY、标签、分屏尺寸、关闭与进程回收测试通过'
+} finally {
+    if (!$app.HasExited) { $app.Kill(); $app.WaitForExit(); Start-Sleep -Milliseconds 250 }
+    $target=[IO.Path]::GetFullPath($runDir)
+    if ([IO.Path]::GetDirectoryName($target) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and [IO.Path]::GetFileName($target) -match '^xst-test-[0-9a-f-]{36}$') {
+        Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Continue
+    }
+}

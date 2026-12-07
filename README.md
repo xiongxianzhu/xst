@@ -1,12 +1,11 @@
 <div align="center">
   <img src="assets/xst.svg" width="96" height="96" alt="xst 终端提示符">
   <h1>xst</h1>
-  <p>Super Terminal · 自研 Rust 终端内核，原生 macOS 界面。</p>
+  <p>Super Terminal · 共享 Rust 终端内核，原生 macOS 和 Windows 客户端。</p>
   <p>
     <img src="https://img.shields.io/badge/macOS-14%2B-343A40?style=for-the-badge&amp;logo=apple&amp;logoColor=white" alt="macOS 14 及以上">
     <img src="https://img.shields.io/badge/Apple_Silicon-arm64-526476?style=for-the-badge" alt="Apple Silicon · arm64">
-    <img src="https://img.shields.io/badge/Windows_10%2B-target-426789?style=for-the-badge" alt="目标平台：Windows 10 及以上">
-    <img src="https://img.shields.io/badge/Linux-target-59644E?style=for-the-badge&amp;logo=linux&amp;logoColor=white" alt="目标平台 Linux">
+    <img src="https://img.shields.io/badge/Windows_11-x64-426789?style=for-the-badge" alt="Windows 11 x64">
     <img src="https://img.shields.io/badge/Rust-2024_Edition-995737?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="Rust 2024 Edition">
   </p>
   <p>
@@ -45,9 +44,12 @@
 ./scripts/macos.sh
 ```
 
+**Windows 11 x64**　安装 MSVC C++ 桌面开发工具、Windows 11 SDK、Rust MSVC 工具链和 [Windows App Runtime 2.7 x64](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/downloads)。首次构建会从 NuGet 下载带校验和的编译依赖并生成 C++/WinRT 头文件，在 PowerShell 中执行 `./scripts/windows.ps1 run`。单独构建使用 `build`，产物为 `build/windows/xst.exe`。运行该程序需要 x64 Microsoft Visual C++ 运行库和 Windows App Runtime 2.7。
+
+Windows 可用 Ctrl+, 或终端右键菜单打开设置。默认使用 Ctrl+Shift+T 新建标签、Ctrl+Shift+D 左右分屏、Ctrl+Shift+E 上下分屏，Ctrl+Shift+C/V 复制和粘贴。拖动分隔条调整空间，双击标签改名。Windows 将配置保存到 `%APPDATA%\xst\settings.ini`。
+
 ## 开发待办
 
-- [ ] 开发 Windows 10+ 和 Linux 原生客户端。
 - [ ] 支持搜索终端历史输出。
 - [ ] 完善备用屏幕切换及全屏应用兼容性。
 - [ ] 支持保存和恢复工作目录、shell 与分屏布局。

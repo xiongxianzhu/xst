@@ -26,7 +26,7 @@
 
 ## 先找改动入口
 
-xst 是采用自研 Rust 内核的终端。共享内核位于 Cargo workspace，目前可运行的客户端位于 `apps/macos/`。用户操作见 [README](README.md)，平台选型与性能记录见[技术栈与开发路线](docs/tech-stack.md)。
+xst 是采用自研 Rust 内核的终端。共享内核位于 Cargo workspace，原生客户端位于 `apps/macos/` 和 `apps/windows/`。用户操作见 [README](README.md)，平台选型与性能记录见[技术栈与开发路线](docs/tech-stack.md)。
 
 | 改动 | 入口与边界 |
 | --- | --- |
@@ -50,6 +50,8 @@ xst 是采用自研 Rust 内核的终端。共享内核位于 Cargo workspace，
 图标从 `assets/` 中的 SVG 生成。发布新版本时，对齐 crate 版本、`Cargo.lock` 与 `apps/macos/Info.plist` 中的应用版本及构建号。脚本使用本机临时签名。默认更新源为 `xiongxianzhu/xst` 的 GitHub Releases，可在构建时用 `XST_RELEASE_REPOSITORY=owner/repo` 覆盖。
 
 ## 按改动验证
+
+- **Windows**：运行 `./scripts/test-windows.ps1` 构建并验证 ConPTY、设置、标签和嵌套分屏，使用临时配置目录。
 
 - **Rust 内核**：运行 `cargo fmt --all -- --check`、`cargo test --locked` 和 `cargo clippy --all-targets --locked -- -D warnings`。单元测试与内核实现同文件；用 `cargo test --locked <测试名>` 聚焦单个行为。
 - **macOS 客户端或 C ABI**：在 macOS 图形会话中运行 `./scripts/test-macos.sh`。脚本先构建应用，再运行 [AppKit/PTY 集成测试](apps/macos/tests/macos.m)。测试使用临时配置目录，启动真实 zsh，会在指定路径存在时测试 fish；可用 `XST_TEST_FISH` 指定 fish 路径。
