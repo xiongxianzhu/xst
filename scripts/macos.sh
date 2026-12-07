@@ -61,8 +61,22 @@ if [[ $mode == dmg ]]; then
   ditto "$bundle" "$stage/payload/xst.app"
   ln -s /Applications "$stage/payload/Applications"
   image="build/xst-$version-$arch.dmg"
-  hdiutil create -quiet -format UDZO -volname "xst $version" -srcfolder "$stage/payload" "$stage/installer.dmg"
-  hdiutil verify -quiet "$stage/installer.dmg"
-  mv "$stage/installer.dmg" "$image"
+  # Leave room for HFS+ metadata even when the application itself is very small.
+  payload_kib=$(du -sk "$stage/payload" | awk '{print $1}')
+  size_mib=$(( (payload_kib + 1023) / 1024 + 32 ))
+  for attempt in 1 2 3; do
+    candidate="$stage/installer-$attempt.dmg"
+    echo "Creating $image (HFS+, ${size_mib} MiB, attempt $attempt/3)"
+    if hdiutil create -fs HFS+ -size "${size_mib}m" -format UDZO -volname "xst $version" \
+        -srcfolder "$stage/payload" "$candidate"; then
+      break
+    else
+      status=$?
+      if [[ $attempt == 3 ]]; then exit "$status"; fi
+      sleep "$((attempt * 2))"
+    fi
+  done
+  hdiutil verify "$candidate"
+  mv "$candidate" "$image"
   echo "$PWD/$image"
 fi
