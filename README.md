@@ -11,11 +11,22 @@
   </p>
   <p>
     <a href="https://github.com/xiongxianzhu/xst/releases">查看发布版本</a> ·
+    <a href="#界面预览">界面预览</a> ·
     <a href="#默认快捷键">快捷键</a> ·
     <a href="#从源码构建">源码构建</a> ·
     <a href="docs/tech-stack.md">技术路线</a>
   </p>
 </div>
+
+## 界面预览
+
+![fish 的 Starship 提示符与自定义窗口背景](assets/screenshots/wallpaper.png)
+
+三张截图均使用 fish 和 Starship 提示符。首图使用自定义背景；点击下方截图可查看原图。
+
+| Catppuccin 深色 · 多标签与左右分屏 | GitHub 深色 · 多标签 |
+| --- | --- |
+| [![左侧查看源码，右侧运行 Rust 测试](assets/screenshots/split.png)](assets/screenshots/split.png) | [![GitHub 深色主题下查看文档目录和 Git 分支状态](assets/screenshots/tabs.png)](assets/screenshots/tabs.png) |
 
 ## 开始使用
 
