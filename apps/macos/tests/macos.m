@@ -1,0 +1,800 @@
+// AppKit integration checks run with a private configuration directory.
+#import "Workspace.h"
+#import "Shortcuts.h"
+#import "App.h"
+#import "Settings.h"
+#import "Updates.h"
+
+static void check(BOOL ok, NSString *reason) {
+    if (!ok) {
+        NSLog(@"FAIL %@", reason);
+        exit(1);
+    }
+}
+static BOOL waitFor(NSTimeInterval timeout, BOOL (^condition)(void)) {
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    do {
+        if (condition())
+            return YES;
+        @autoreleasepool {
+            NSDate *tick = [NSDate dateWithTimeIntervalSinceNow:.03];
+            NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                                untilDate:tick
+                                                   inMode:NSDefaultRunLoopMode
+                                                  dequeue:YES];
+            if (event)
+                [NSApp sendEvent:event];
+            [NSApp updateWindows];
+        }
+    } while (limit.timeIntervalSinceNow > 0);
+    return condition();
+}
+static void pump(double seconds) {
+    waitFor(seconds, ^BOOL {
+        return NO;
+    });
+}
+static NSString *readFile(NSString *path) {
+    return [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+}
+static void committed(Terminal *t, NSString *text) {
+    [t insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+}
+static void returnKey(Terminal *t) { [t doCommandBySelector:@selector(insertNewline:)]; }
+
+@interface ReleaseFixture : NSURLProtocol
+@end
+static NSString *releaseTag;
+@implementation ReleaseFixture
++ (BOOL)canInitWithRequest:(NSURLRequest *)request {
+    return YES;
+}
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)r {
+    return r;
+}
+- (void)startLoading {
+    if (!releaseTag) {
+        [self.client URLProtocol:self
+                didFailWithError:[NSError errorWithDomain:NSURLErrorDomain
+                                                     code:NSURLErrorNotConnectedToInternet
+                                                 userInfo:nil]];
+        return;
+    }
+    NSData *json =
+        [NSJSONSerialization dataWithJSONObject:@{@"tag_name" : releaseTag, @"body" : @"release notes"}
+                                        options:0
+                                          error:nil];
+    NSHTTPURLResponse *response =
+        [[NSHTTPURLResponse alloc] initWithURL:self.request.URL
+                                    statusCode:[releaseTag isEqual:@"404"] ? 404 : 200
+                                   HTTPVersion:@"HTTP/1.1"
+                                  headerFields:nil];
+    [self.client URLProtocol:self didReceiveResponse:response cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+    [self.client URLProtocol:self didLoadData:json];
+    [self.client URLProtocolDidFinishLoading:self];
+}
+- (void)stopLoading {
+}
+@end
+@interface UpdateProbe : Updates
+@property(nonatomic, copy) NSString *result;
+@property(nonatomic, copy) NSURL *releasePage;
+@end
+@implementation UpdateProbe
+- (void)message:(NSString *)message detail:(NSString *)detail url:(NSURL *)url {
+    self.result = message;
+    self.releasePage = url;
+}
+@end
+static void updateTests(void) {
+    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    config.protocolClasses = @[ ReleaseFixture.class ];
+    NSURLSession *network = [NSURLSession sessionWithConfiguration:config];
+    for (NSArray *test in @[
+             @[ @"", @"", @"尚未配置更新源" ], @[ @"example/xst", @"v0.1.0", @"当前已是最新版本" ],
+             @[ @"example/xst", @"v0.2.0", @"发现新版本 v0.2.0" ],
+             @[ @"example/xst", NSNull.null, @"无法检查更新" ],
+             @[ @"example/xst", @"404", @"未找到公开的稳定发布版" ]
+         ]) {
+        releaseTag = test[1] == NSNull.null ? nil : test[1];
+        UpdateProbe *u = [[UpdateProbe alloc] initWithRepository:test[0] version:@"0.1.0" session:network];
+        [u check];
+        check(waitFor(2,
+                      ^BOOL {
+                          return u.result != nil;
+                      }) &&
+                  [u.result isEqual:test[2]],
+              test[2]);
+        if ([releaseTag isEqual:@"v0.2.0"])
+            check(
+                [u.releasePage.absoluteString isEqual:@"https://github.com/example/xst/releases/tag/v0.2.0"],
+                @"稳定版下载页");
+    }
+    [network finishTasksAndInvalidate];
+}
+@interface Terminal (ClipboardChecks)
+- (void)pasteFromBoard:(NSPasteboard *)board;
+- (void)copyToBoard:(NSPasteboard *)board;
+@end
+static void shellTest(NSString *path, Config *config, NSURL *dir) {
+    Session *session = [Session new];
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 740, 400)
+                                                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    win.releasedWhenClosed = NO;
+    Terminal *term = [[Terminal alloc] initWithConfig:config session:session];
+    win.contentView = term;
+    [win orderFront:nil];
+    [win makeFirstResponder:term];
+    config.changed = ^{
+        [term applyConfig];
+    };
+    __block BOOL ended = NO;
+    NSMutableData *raw = [NSMutableData data];
+    session.output = ^(NSData *d) {
+        [raw appendData:d];
+        [term consume:d];
+    };
+    session.ended = ^{
+        ended = YES;
+    };
+    NSString *failure = [session start:path cols:term.cols rows:term.rows];
+    check(failure == nil, failure);
+    pump(.8);
+    NSString *file = [[dir URLByAppendingPathComponent:path.lastPathComponent] path];
+    NSString *command = @" printf '%s\\n' '";
+    committed(term, command);
+    [term setMarkedText:@"待取消"
+           selectedRange:NSMakeRange(3, 0)
+        replacementRange:NSMakeRange(NSNotFound, 0)];
+    check(term.hasMarkedText, @"预编辑");
+    [term unmarkText];
+    [term setMarkedText:@"曲尾" selectedRange:NSMakeRange(2, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+    NSRect first = [term firstRectForCharacterRange:NSMakeRange(0, 0) actualRange:NULL];
+    [win setContentSize:NSMakeSize(650, 330)];
+    [config setValueAt:@[ @"font", @"size" ] value:@16];
+    pump(.15);
+    NSRect after = [term firstRectForCharacterRange:NSMakeRange(0, 0) actualRange:NULL];
+    check(!NSEqualRects(first, after), @"输入法坐标随网格变化");
+    committed(term, @"曲尾科技");
+    check(!term.hasMarkedText, @"确认后清除预编辑");
+    committed(term, [NSString stringWithFormat:@"' > '%@'; stty size >> '%@'", file, file]);
+    returnKey(term);
+    NSString *expected = [NSString stringWithFormat:@"曲尾科技\n%d %d\n", term.rows, term.cols];
+    BOOL ok = waitFor(15, ^BOOL {
+        return [readFile(file) isEqual:expected];
+    });
+    check(ok, [NSString
+                  stringWithFormat:@"%@ 中文命令 / 行列，期望 %@，收到 %@", path, expected, readFile(file)]);
+    NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
+    [board setString:@"第一行\r\n\r\nlast" forType:NSPasteboardTypeString];
+    NSString *dest = [file stringByAppendingString:@".paste"];
+    committed(term, @" printf '%s' '");
+    [term pasteFromBoard:board];
+    committed(term, [NSString stringWithFormat:@"' > '%@'", dest]);
+    returnKey(term);
+    check(waitFor(6,
+                  ^BOOL {
+                      return [readFile(dest) isEqual:@"第一行\n\nlast"];
+                  }),
+          @"多行剪贴板保留空行");
+    [board releaseGlobally];
+    committed(term, @" sleep 20");
+    returnKey(term);
+    pump(.15);
+    unsigned char intr = 3;
+    [session send:[NSData dataWithBytes:&intr length:1]];
+    pump(.1);
+    committed(term, @"exit");
+    returnKey(term);
+    check(waitFor(4,
+                  ^BOOL {
+                      return ended;
+                  }),
+          @"Ctrl+C 后 exit 回收");
+    NSData *warning = [@"could not read response to Primary Device" dataUsingEncoding:NSUTF8StringEncoding];
+    check([raw rangeOfData:warning options:0 range:NSMakeRange(0, raw.length)].location == NSNotFound,
+          @"fish 设备协商超时");
+    config.changed = nil;
+    session.output = nil;
+    [win close];
+    NSLog(@"PASS %@ 登录、中文提交、缩放、Ctrl+C 和退出", path);
+}
+static void menuAction(NSMenu *menu, NSString *name) {
+    [menu update];
+    NSInteger idx = [menu indexOfItemWithTitle:name];
+    check(idx >= 0, name);
+    NSMenuItem *item = [menu itemAtIndex:idx];
+    check([NSApp sendAction:item.action to:item.target from:item], name);
+}
+static void shortcut(NSMenu *menu, NSWindow *win, NSString *letters, NSEventModifierFlags modifiers,
+                     unsigned short code) {
+    NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                      location:NSZeroPoint
+                                 modifierFlags:modifiers
+                                     timestamp:NSProcessInfo.processInfo.systemUptime
+                                  windowNumber:win.windowNumber
+                                       context:nil
+                                    characters:letters
+                   charactersIgnoringModifiers:letters
+                                     isARepeat:NO
+                                       keyCode:code];
+    check([menu performKeyEquivalent:event], [NSString stringWithFormat:@"快捷键 %@", letters]);
+}
+static void tabMouse(NSWindow *window, NSEventType type, NSPoint point, NSInteger clicks) {
+    NSEvent *event = [NSEvent mouseEventWithType:type
+                                        location:point
+                                   modifierFlags:0
+                                       timestamp:NSProcessInfo.processInfo.systemUptime
+                                    windowNumber:window.windowNumber
+                                         context:nil
+                                     eventNumber:1
+                                      clickCount:clicks
+                                        pressure:1];
+    [window sendEvent:event];
+}
+static NSPoint tabCenter(NSButton *button) {
+    return [button convertPoint:NSMakePoint(NSMidX(button.bounds), NSMidY(button.bounds)) toView:nil];
+}
+static void verifyShellInput(NSWindow *window) {
+    NSString *probe = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSString *command = [NSString stringWithFormat:@"echo ok > '%@'", probe];
+    for (NSString *input in @[command, @"\r"]) {
+        [window sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+                                         timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
+                                           context:nil characters:input charactersIgnoringModifiers:input
+                                         isARepeat:NO keyCode:[input isEqual:@"\r"] ? 36 : 14]];
+    }
+    check(waitFor(4, ^BOOL { return [readFile(probe) isEqual:@"ok\n"]; }), @"当前终端直接接受键盘输入并执行命令");
+    [NSFileManager.defaultManager removeItemAtPath:probe error:nil];
+}
+static void workspaceTest(Config *cfg) {
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 840, 500)
+                                                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    win.releasedWhenClosed = NO;
+    Workspace *ws = [[Workspace alloc] initWithConfig:cfg shell:([NSFileManager.defaultManager isExecutableFileAtPath:@"/opt/homebrew/bin/fish"] ? @"/opt/homebrew/bin/fish" : @"/bin/sh")];
+    win.contentView = ws;
+    [win makeKeyAndOrderFront:nil];
+    [ws newTab:nil];
+    NSMenu *menu = ws.sessionMenu;
+    Terminal *first = (id)win.firstResponder;
+    check([first isKindOfClass:Terminal.class], @"首个会话焦点");
+    [first.session send:[@"cd /tmp\r" dataUsingEncoding:NSUTF8StringEncoding]];
+    check(waitFor(5,
+                  ^BOOL {
+                      return [win.title isEqual:@"tmp"];
+                  }),
+          @"标题跟随 shell 当前目录");
+    [NSApp activateIgnoringOtherApps:YES];
+    pump(.1);
+    [ws newTab:nil];
+    menuAction(menu, @"上一个标签页");
+    const int originalCols = first.cols;
+    NSString *prefix = [@"" stringByPaddingToLength:originalCols - 5 withString:@"x" startingAtIndex:0];
+    NSString *logLine = [prefix stringByAppendingString:@"尾END"];
+    [first consume:[[NSString stringWithFormat:@"\033[H\033[2J%@续", logLine] dataUsingEncoding:NSUTF8StringEncoding]];
+    for (int i = 0; i < 3; i++) {
+        menuAction(menu, @"下一个标签页");
+        NSSize size = first.frame.size;
+        [first setFrameSize:NSMakeSize(size.width - 48, size.height)];
+        check(first.cols == originalCols, @"后台布局过渡保留终端列数");
+        menuAction(menu, @"上一个标签页");
+        [first setValue:@0 forKey:@"anchor"];
+        [first setValue:@(first.cols + 3) forKey:@"head"];
+        check(first.cols == originalCols && [[first valueForKey:@"selectionText"] isEqual:[logLine stringByAppendingString:@"续"]],
+              @"切换后保留右边缘及续行的完整文字");
+    }
+    menuAction(menu, @"下一个标签页");
+    menuAction(menu, @"关闭当前标签页");
+    shortcut(menu, win, @"d", NSEventModifierFlagCommand, 2);
+    Terminal *rightPane = (Terminal *)win.firstResponder;
+    shortcut(menu, win, @"D", NSEventModifierFlagCommand | NSEventModifierFlagShift, 2);
+    Terminal *bottom = (Terminal *)win.firstResponder;
+    check(waitFor(3, ^BOOL {
+        return [bottom valueForKey:@"blink"] && ![rightPane valueForKey:@"blink"] &&
+               ![first valueForKey:@"blink"] && [[rightPane valueForKey:@"overlayRow"] integerValue] < 0 &&
+               [[first valueForKey:@"overlayRow"] integerValue] < 0;
+    }), @"嵌套分屏只有最新分屏闪烁");
+    shortcut(menu, win, @"w", NSEventModifierFlagCommand, 13);
+    check(win.firstResponder == rightPane, @"关闭嵌套分屏恢复相邻分屏");
+    NSView *survivingSurface = [first valueForKey:@"renderer"];
+    shortcut(menu, win, @"w", NSEventModifierFlagCommand, 13);
+    check(survivingSurface && survivingSurface == [first valueForKey:@"renderer"], @"合并时保留终端显示层");
+    check(win.firstResponder == first, @"⌘W 优先关闭活动分屏");
+    check(waitFor(3, ^BOOL {
+        return [first valueForKey:@"blink"] && [[first valueForKey:@"overlayRow"] integerValue] >= 0;
+    }), @"合并至单分屏后恢复光标");
+    verifyShellInput(win);
+    shortcut(menu, win, @"d", NSEventModifierFlagCommand, 2);
+    Terminal *second = (id)win.firstResponder;
+    check(second != first && second.cols > 8 && first.cols > 8 && second.superview == first.superview,
+          @"左右拆分");
+    shortcut(menu, win, @"D", NSEventModifierFlagCommand | NSEventModifierFlagShift, 2);
+    Terminal *third = (id)win.firstResponder;
+    check(third != second && third.rows > 3 && second.rows > 3 && second.superview == third.superview,
+          @"嵌套上下拆分");
+    shortcut(menu, win, @"t", NSEventModifierFlagCommand, 17);
+    Terminal *other = (id)win.firstResponder;
+    check(other != third && !third.window, @"后台标签脱离显示");
+    NSView *strip = [ws valueForKey:@"buttons"];
+    NSButton *left = strip.subviews.firstObject, *right = strip.subviews.lastObject;
+    NSPoint start = tabCenter(right), end = tabCenter(left);
+    end.x -= 3;
+    tabMouse(win, NSEventTypeLeftMouseDown, start, 1);
+    tabMouse(win, NSEventTypeLeftMouseDragged, end, 1);
+    tabMouse(win, NSEventTypeLeftMouseUp, end, 1);
+    check(right.tag == 0 && NSMinX(right.frame) < NSMinX(left.frame) && win.firstResponder == other,
+          @"拖动排序保留会话");
+    menuAction(menu, @"上一个标签页");
+    check(win.firstResponder == third, @"还原标签焦点");
+    menuAction(menu, @"上一个分屏");
+    check(win.firstResponder == second, @"分屏切换");
+    menuAction(menu, @"关闭当前分屏");
+    check(win.firstResponder == third && first.superview == third.superview, @"合并嵌套分屏");
+    menuAction(menu, @"下一个标签页");
+    tabMouse(win, NSEventTypeLeftMouseDown, tabCenter(left), 1);
+    tabMouse(win, NSEventTypeLeftMouseUp, tabCenter(left), 1);
+    check(win.firstResponder == third, @"单击选中待重命名标签");
+    tabMouse(win, NSEventTypeLeftMouseDown, tabCenter(left), 2);
+    NSTextField *field = [ws valueForKey:@"titleField"];
+    check(field.window == win && !win.attachedSheet && field.currentEditor != nil, [NSString stringWithFormat:@"双击进入标签内编辑：field=%@ win=%@ key=%d editor=%@ responder=%@",field,field.window,win.keyWindow,field.currentEditor,win.firstResponder]);
+    field.currentEditor.string = @"  开发  ";
+    [win makeFirstResponder:third];
+    check([win.title isEqual:@"开发"] && ![ws valueForKey:@"titleField"], @"移开焦点保存标签名称");
+    menuAction(menu, @"重命名标签页…");
+    field = [ws valueForKey:@"titleField"];
+    field.currentEditor.string = @"取消修改";
+    [(NSTextView *)field.currentEditor doCommandBySelector:@selector(cancelOperation:)];
+    check([win.title isEqual:@"开发"] && ![ws valueForKey:@"titleField"], @"Esc 保留原名");
+    menuAction(menu, @"下一个标签页");
+    check(win.firstResponder == other, @"切换到独立标签");
+    [third.session send:[@"exit\r" dataUsingEncoding:NSUTF8StringEncoding]];
+    check(waitFor(10,
+                  ^BOOL {
+                      return !third.superview && NSEqualSizes(first.frame.size, first.superview.bounds.size);
+                  }),
+          @"后台 shell 退出");
+    check(win.firstResponder == other, @"后台退出保留焦点");
+    menuAction(menu, @"关闭当前标签页");
+    check(win.firstResponder == first && [win.title isEqual:@"开发"], @"关闭标签恢复邻页");
+    [ws newTab:nil];
+    Terminal *fresh = (id)win.firstResponder;
+    NSButton *background =
+        [[strip subviews]
+            filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"title == %@", @"开发"]]
+            .firstObject;
+    [background mouseEntered:[NSEvent enterExitEventWithType:NSEventTypeMouseEntered
+                                                    location:tabCenter(background)
+                                               modifierFlags:0
+                                                   timestamp:NSProcessInfo.processInfo.systemUptime
+                                                windowNumber:win.windowNumber
+                                                     context:nil
+                                                 eventNumber:1
+                                              trackingNumber:0
+                                                    userData:NULL]];
+    NSButton *closeButton = [background valueForKey:@"closeButton"];
+    check(closeButton && !closeButton.hidden, @"悬停显示关闭按钮");
+    check(NSMidX(closeButton.frame) > NSMidX(background.bounds), @"关闭按钮位于标签右侧");
+    NSPoint hit = [background convertPoint:NSMakePoint(NSMidX(closeButton.frame), NSMidY(closeButton.frame))
+                                    toView:background.superview];
+    check([background hitTest:hit] == closeButton, @"右侧按钮单独接收点击");
+    [closeButton performClick:nil];
+    check(win.firstResponder == fresh && !first.window, @"关闭后台标签保留前台焦点");
+    __block BOOL empty = NO;
+    ws.empty = ^{
+        empty = YES;
+    };
+    menuAction(menu, @"关闭当前分屏");
+    check(empty, @"最后会话关闭");
+    [ws stop];
+    [win close];
+    NSLog(@"PASS 多标签嵌套分屏、重命名、后台退出与焦点恢复");
+}
+@interface Settings (RecordingTests)
+- (void)recordKey:(NSEvent *)event;
+- (void)resetShortcuts:(id)sender;
+@end
+static void verifyRecording(Settings *guide, Config *cfg) {
+    NSButton *button = [guide valueForKey:@"keyButtons"][@"newTab:"];
+    check(button != nil, @"录入控件");
+    check([button sendAction:button.action to:button.target], @"开始录入");
+    NSEvent * (^key)(NSString *, unsigned short) = ^NSEvent *(NSString *letter, unsigned short code) {
+        return [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                location:NSZeroPoint
+                           modifierFlags:NSEventModifierFlagCommand
+                               timestamp:NSProcessInfo.processInfo.systemUptime
+                            windowNumber:guide.window.windowNumber
+                                 context:nil
+                              characters:letter
+             charactersIgnoringModifiers:letter
+                               isARepeat:NO
+                                 keyCode:code];
+    };
+    [guide recordKey:key(@"w", 13)];
+    check(!cfg.values[@"shortcuts"][@"newTab:"], @"拒绝与关闭分屏冲突的快捷键");
+    [guide recordKey:key(@"j", 38)];
+    check([cfg.values[@"shortcuts"][@"newTab:"][@"key"] isEqual:@"j"],
+          [NSString stringWithFormat:@"快捷键写入：%@, %@, %@ / %@", cfg.values[@"shortcuts"],
+                                     cfg.errorMessage, [guide valueForKey:@"recording"],
+                                     [[guide valueForKey:@"status"] stringValue]]);
+    NSMenuItem *tab = [[NSApp.mainMenu itemWithTitle:@"File"].submenu itemWithTitle:@"New Tab"];
+    check([tab.keyEquivalent isEqual:@"j"], @"菜单即时采用新快捷键");
+    Config *reread = [[Config alloc] initWithDirectory:cfg.fileURL.URLByDeletingLastPathComponent];
+    check([reread.values[@"shortcuts"] isEqual:cfg.values[@"shortcuts"]], @"重新读取快捷键");
+    check([button sendAction:button.action to:button.target], @"开始录入");
+    [guide recordKey:key(@"\033", 53)];
+    check([tab.keyEquivalent isEqual:@"j"], @"取消录入");
+    [guide resetShortcuts:nil];
+    tab = [[NSApp.mainMenu itemWithTitle:@"File"].submenu itemWithTitle:@"New Tab"];
+    check([cfg.values[@"shortcuts"] count] == 0 && [tab.keyEquivalent isEqual:@"t"],
+          [NSString stringWithFormat:@"恢复默认键位：%@ / %@ / %@", cfg.values[@"shortcuts"],
+                                     tab.keyEquivalent, cfg.errorMessage]);
+}
+#import "SettingsProcess.h"
+@interface FixtureApplication : NSApplication
+@property(nonatomic) BOOL requestedExit;
+@end
+@implementation FixtureApplication
+- (void)terminate:(id)sender {
+    self.requestedExit = YES;
+}
+@end
+@interface FixtureApp : App
+@end
+@implementation FixtureApp
+- (NSURL *)settingsExecutable {
+    return [NSURL
+        fileURLWithPath:[NSFileManager.defaultManager.currentDirectoryPath
+                            stringByAppendingPathComponent:@"build/xst.app/Contents/Helpers/xst-settings.app/"
+                                                           @"Contents/MacOS/xst-settings"]];
+}
+@end
+static void dockTest(Config *cfg) {
+    App *app = [[FixtureApp alloc] initWithConfig:cfg];
+    [app applicationDidFinishLaunching:[NSNotification
+                                           notificationWithName:NSApplicationDidFinishLaunchingNotification
+                                                         object:NSApp]];
+    check([[NSApp.mainMenu.itemArray valueForKey:@"title"]
+              isEqual:@[ @"xst", @"文件", @"编辑", @"视图", @"窗口", @"帮助" ]],
+          @"中文菜单顺序");
+    NSWindow *first = NSApp.keyWindow;
+    NSMenu *dock = [app applicationDockMenu:NSApp];
+    menuAction(dock, @"新建窗口");
+    NSWindow *second = NSApp.keyWindow;
+    check(second && second != first, @"Dock 新建独立窗口");
+    menuAction(dock, @"新建标签页");
+    check(second == NSApp.keyWindow && [second.title isEqual:@"主目录 · 2"], @"Dock 新建标签路由");
+    [cfg setValueAt:@[ @"language" ] value:@"en"];
+    dock = [app applicationDockMenu:NSApp];
+    check([dock indexOfItemWithTitle:@"New Tab"] >= 0 &&
+              [[NSApp.mainMenu.itemArray valueForKey:@"title"]
+                  isEqual:@[ @"xst", @"File", @"Edit", @"View", @"Window", @"Help" ]],
+          @"切换英文菜单");
+    menuAction(NSApp.helpMenu, @"Keyboard Shortcuts…");
+    SettingsProcess *panel = [app valueForKey:@"settings"];
+    pid_t panelPID = panel.pid;
+    check(panelPID > 0, @"帮助入口启动独立设置进程");
+    [panel showPage:SettingsPageCurrent];
+    check(panel.pid == panelPID, @"重复打开复用同一个设置进程");
+    [panel stop];
+    check(waitFor(5,
+                  ^BOOL {
+                      return kill(panelPID, 0) == -1 && errno == ESRCH;
+                  }),
+          @"关闭通道后设置进程完全退出");
+    Settings *guide = [[Settings alloc] initWithConfig:cfg];
+    [guide showShortcuts];
+    [guide showWindow:nil];
+    check(guide.selectedPage == 3, @"快捷键页");
+    verifyRecording(guide, cfg);
+    [guide close];
+    [NSApp activateIgnoringOtherApps:YES];
+    [second makeKeyAndOrderFront:nil];
+    check(waitFor(3, ^BOOL { return NSApp.active && second.keyWindow; }), @"终端窗口重新获得键盘焦点");
+    NSInteger baseSize = [cfg.values[@"font"][@"size"] integerValue];
+    shortcut(NSApp.mainMenu, second, @"=", NSEventModifierFlagCommand, 24);
+    check([cfg.values[@"font"][@"size"] integerValue] == baseSize + 1, @"⌘= 放大字号");
+    shortcut(NSApp.mainMenu, second, @"+", NSEventModifierFlagCommand | NSEventModifierFlagShift, 24);
+    check([cfg.values[@"font"][@"size"] integerValue] == baseSize + 2, @"⌘+ 放大字号");
+    shortcut(NSApp.mainMenu, second, @"-", NSEventModifierFlagCommand, 27);
+    check([cfg.values[@"font"][@"size"] integerValue] == baseSize + 1, @"⌘− 缩小字号");
+    [cfg setValueAt:@[ @"font", @"size" ] value:@(baseSize)];
+    NSMenu *jump = [[NSApp.mainMenu itemWithTitle:@"Window"].submenu itemWithTitle:@"Go to Tab"].submenu;
+    shortcut(jump, second, @"1", NSEventModifierFlagCommand, 18);
+    check([second.title isEqual:@"Home"], @"按位置跳转第一个标签");
+    shortcut(jump, second, @"9", NSEventModifierFlagCommand, 25);
+    check([second.title hasSuffix:@" · 2"], @"跳转最后一个标签");
+    Terminal *closing = (Terminal *)second.firstResponder;
+    shortcut(NSApp.mainMenu, second, @"d", NSEventModifierFlagCommand, 2);
+    shortcut(NSApp.mainMenu, second, @"w", NSEventModifierFlagCommand, 13);
+    check(second.firstResponder == closing, @"⌘W 优先关闭活动分屏");
+    shortcut(NSApp.mainMenu, second, @"w", NSEventModifierFlagCommand, 13);
+    Terminal *survivor = (Terminal *)second.firstResponder;
+    check([survivor isKindOfClass:Terminal.class] && survivor != closing && survivor.window == second &&
+          !closing.window && [[survivor valueForKey:@"hasFocus"] boolValue] && [second.title isEqual:@"Home"],
+          @"关闭第二个标签后焦点回到仅剩的终端");
+    check(waitFor(3, ^BOOL {
+        return [survivor valueForKey:@"renderer"] && [[survivor valueForKey:@"overlayRow"] integerValue] >= 0;
+    }), @"剩余终端已绘制光标");
+    verifyShellInput(second);
+    NSRect original = second.frame;
+    NSPoint top = NSMakePoint(NSWidth(second.frame) / 2, NSMaxY(second.contentLayoutRect) + 8);
+    tabMouse(second, NSEventTypeLeftMouseDown, top, 2);
+    pump(.3);
+    check(!NSEqualRects(original, second.frame), @"标题栏双击缩放");
+    top = NSMakePoint(NSWidth(second.frame) / 2, NSMaxY(second.contentLayoutRect) + 8);
+    tabMouse(second, NSEventTypeLeftMouseDown, top, 2);
+    pump(.3);
+    check(NSEqualRects(original, second.frame), @"标题栏双击恢复");
+    [second close];
+    check(![(FixtureApplication *)NSApp requestedExit], @"其他窗口还有标签时继续运行");
+    [first close];
+    check([(FixtureApplication *)NSApp requestedExit], @"最后一个终端关闭时退出应用");
+    [cfg setValueAt:@[ @"language" ] value:@"zh-Hans"];
+    [app applicationWillTerminate:[NSNotification notificationWithName:NSApplicationWillTerminateNotification
+                                                                object:NSApp]];
+    cfg.changed = nil;
+    NSLog(@"PASS 数字切换、标题栏缩放、设置进程回收与最后标签退出");
+}
+@interface FontListFixture : Settings
+@end
+static BOOL hasMeslo;
+@implementation FontListFixture
+- (NSSet *)installedMonospaceFamilies {
+    return hasMeslo ? [NSSet setWithObjects:@"Menlo", @"MesloLGS Nerd Font Mono", nil]
+                    : [NSSet setWithObject:@"Menlo"];
+}
+@end
+static NSPopUpButton *fontPicker(NSView *view) {
+    if ([view.identifier isEqual:@"font.family"])
+        return (NSPopUpButton *)view;
+    for (NSView *child in view.subviews) {
+        NSPopUpButton *found = fontPicker(child);
+        if (found)
+            return found;
+    }
+    return nil;
+}
+static void fontMenuTest(Config *cfg) {
+    hasMeslo = NO;
+    FontListFixture *panel = [[FontListFixture alloc] initWithConfig:cfg];
+    NSPopUpButton *picker = fontPicker(panel.window.contentView);
+    check([picker.selectedItem.representedObject isEqual:@"System Mono"], @"默认系统等宽字体");
+    check(picker.numberOfItems == 1, @"展开字体菜单前只加载已选字体");
+    [NSNotificationCenter.defaultCenter postNotificationName:NSPopUpButtonWillPopUpNotification
+                                                      object:picker];
+    NSMenuItem *entry = [picker itemAtIndex:1];
+    check(entry.action == @selector(downloadMeslo:) && [entry.toolTip hasSuffix:@"/Meslo.zip"],
+          @"未安装时官方下载入口");
+    hasMeslo = YES;
+    [NSNotificationCenter.defaultCenter postNotificationName:NSFontSetChangedNotification object:nil];
+    [NSNotificationCenter.defaultCenter postNotificationName:NSPopUpButtonWillPopUpNotification
+                                                      object:picker];
+    entry = [picker itemAtIndex:1];
+    check([entry.title containsString:@"推荐"] &&
+              [entry.representedObject isEqual:@"MesloLGS Nerd Font Mono"],
+          @"安装后显示推荐标记");
+    check([picker.selectedItem.representedObject isEqual:@"System Mono"], @"安装不改变设置");
+}
+static void clipboardSelectionTest(Config *cfg) {
+    Session *session = [Session new];
+    Terminal *term = [[Terminal alloc] initWithConfig:cfg session:session];
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 400, 160)
+                                                styleMask:NSWindowStyleMaskTitled
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    win.releasedWhenClosed = NO;
+    win.contentView = term;
+    [win makeKeyAndOrderFront:nil];
+    [win makeFirstResponder:term];
+    pump(.1);
+    [term consume:[@"中文  A\r\n\r\nlast" dataUsingEncoding:NSUTF8StringEncoding]];
+    CGFloat ch = [[term valueForKey:@"ch"] doubleValue], cw = [[term valueForKey:@"cw"] doubleValue];
+    NSPoint start = [term convertPoint:NSMakePoint(12, NSHeight(term.bounds) - 12 - ch / 2) toView:nil];
+    NSPoint end = [term convertPoint:NSMakePoint(12 + 4 * cw, NSHeight(term.bounds) - 12 - 2.5 * ch)
+                              toView:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    [win makeKeyAndOrderFront:nil];
+    pump(.2);
+    tabMouse(win, NSEventTypeLeftMouseDown, start, 1);
+    tabMouse(win, NSEventTypeLeftMouseDragged, end, 1);
+    tabMouse(win, NSEventTypeLeftMouseUp, end, 1);
+    NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
+    [term copyToBoard:board];
+    check([[board stringForType:NSPasteboardTypeString] isEqual:@"中文  A\n\nlast"],
+          [NSString stringWithFormat:@"选择复制一次，起点 %@ 终点 %@，文本 %@", [term valueForKey:@"anchor"],
+                                     [term valueForKey:@"head"],
+                                     [board stringForType:NSPasteboardTypeString]]);
+    NSPoint word = NSMakePoint(start.x + cw * 3.8, start.y);
+    tabMouse(win, NSEventTypeLeftMouseDown, word, 2);
+    tabMouse(win, NSEventTypeLeftMouseUp, word, 2);
+    [term copyToBoard:board];
+    check([[board stringForType:NSPasteboardTypeString] isEqual:@"中文"], @"双击宽字符右半格选择并复制词块");
+    NSMutableString *log = [NSMutableString stringWithString:@"\033[H\033[2J\033[3J"];
+    for (int i = 0; i < 120; i++)
+        [log appendFormat:@"line %03d\r\n", i];
+    [term consume:[log dataUsingEncoding:NSUTF8StringEncoding]];
+    NSString *(^firstRow)(void) = ^{
+        [term setValue:@0 forKey:@"anchor"];
+        [term setValue:@(term.cols) forKey:@"head"];
+        [term copyToBoard:board];
+        return [board stringForType:NSPasteboardTypeString];
+    };
+    NSControl *outputBar = [term valueForKey:@"scroller"];
+    check(outputBar.window == win, @"日志自动滚动时也显示滑块");
+    NSBitmapImageRep *rep = [outputBar bitmapImageRepForCachingDisplayInRect:outputBar.bounds];
+    [outputBar cacheDisplayInRect:outputBar.bounds toBitmapImageRep:rep];
+    NSColor *thumb = [rep colorAtX:rep.pixelsWide / 2 y:rep.pixelsHigh - 12];
+    NSColor *opposite = [rep colorAtX:rep.pixelsWide / 2 y:12];
+    check(fabs(thumb.alphaComponent - opposite.alphaComponent) > .3, @"滑块和轨道实际绘制不同透明度");
+    NSString *latest = firstRow();
+    CGEventRef wheel = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 1, 500);
+    [term scrollWheel:[NSEvent eventWithCGEvent:wheel]];
+    CFRelease(wheel);
+    NSControl *indicator = [term valueForKey:@"scroller"];
+    check(indicator.window == win && indicator.doubleValue == 0 && [[indicator valueForKey:@"knobProportion"] doubleValue] < 1 &&
+          NSHeight([[indicator valueForKey:@"knobRect"] rectValue]) >= 28, @"滚动到顶部显示滑块");
+    check([firstRow() isEqual:@"line 000"] && ![latest isEqual:@"line 000"], @"滚轮可向上查看并复制最早输出");
+    indicator.doubleValue = .5;
+    [indicator sendAction:indicator.action to:indicator.target];
+    NSString *middle = firstRow();
+    check(![middle isEqual:@"line 000"] && ![middle isEqual:latest], @"滑块可定位中间历史");
+    wheel = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 1, -10000);
+    [term scrollWheel:[NSEvent eventWithCGEvent:wheel]];
+    CFRelease(wheel);
+    check([firstRow() isEqual:latest] && indicator.doubleValue == 1, @"连续像素滚动返回底部");
+    check(waitFor(2, ^BOOL { return !indicator.superview; }), @"停止滚动后隐藏滑块");
+    [board releaseGlobally];
+    [win close];
+}
+static void presetTest(Config *cfg) {
+    [cfg setValueAt:@[ @"appearance" ] value:@"dark"];
+    NSDictionary *custom = cfg.colors;
+    [cfg setValueAt:@[ @"dark", @"preset" ] value:@"Catppuccin"];
+    check([cfg.colors[@"background"] isEqual:@"#1E1E2E"] && [cfg.colors[@"ansi"][4] isEqual:@"#89B4FA"],
+          @"Codex 源配色映射");
+    [cfg setValueAt:@[ @"dark", @"preset" ] value:@""];
+    check([cfg.colors[@"foreground"] isEqual:custom[@"foreground"]], @"恢复自定义配色");
+    [cfg setValueAt:@[ @"dark", @"preset" ] value:@"Dracula"];
+    [cfg setValueAt:@[ @"dark", @"accent" ] value:@"#123456"];
+    check([cfg.colors[@"background"] isEqual:@"#282A36"] && [cfg.colors[@"accent"] isEqual:@"#123456"] &&
+              ![cfg.values[@"dark"][@"preset"] length],
+          @"编辑预设派生自定义主题");
+    [cfg setValueAt:@[ @"appearance" ] value:@"system"];
+}
+int main(void) {
+    @autoreleasepool {
+        [FixtureApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [NSApp finishLaunching];
+        NSURL *dir = [NSURL
+            fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
+        Config *cfg = [[Config alloc] initWithDirectory:dir];
+        NSURL *file = [dir URLByAppendingPathComponent:@"config.json"];
+        NSDictionary *defaults = cfg.values;
+        NSArray *cases = @[
+            @[ @"v0.2.0", @(NSOrderedDescending) ], @[ @"0.0.9", @(NSOrderedAscending) ],
+            @[ @"0.1.0", @(NSOrderedSame) ], @[ @"v0.10.0", @(NSOrderedDescending) ]
+        ];
+        for (NSArray *tc in cases) {
+            BOOL valid;
+            check(XCompareRelease(tc[0], @"0.1.0", &valid) == [tc[1] integerValue] && valid, @"版本比较");
+        }
+        updateTests();
+        BOOL valid;
+        XCompareRelease(@"v1.2.beta", @"0.1.0", &valid);
+        check(!valid, @"无效标签");
+        [cfg setValueAt:@[ @"opacity" ] value:@.75];
+        check([readFile(file.path) containsString:@"0.75"], @"设置写入磁盘");
+        [@"{" writeToURL:file atomically:NO encoding:NSUTF8StringEncoding error:nil];
+        check(waitFor(2,
+                      ^BOOL {
+                          return cfg.errorMessage.length > 0;
+                      }),
+              @"原地编辑触发无效 JSON 提示");
+        [cfg setValueAt:@[ @"opacity" ] value:@1];
+        check([readFile(file.path) isEqual:@"{"] && [cfg.values[@"opacity"] isEqual:@.75], @"无效文件保留");
+        [[NSJSONSerialization dataWithJSONObject:defaults options:0
+                                           error:nil] writeToURL:file atomically:YES];
+        check(waitFor(2,
+                      ^BOOL {
+                          return !cfg.errorMessage && [cfg.values isEqual:defaults];
+                      }),
+              @"原子替换恢复");
+        clipboardSelectionTest(cfg);
+        presetTest(cfg);
+        fontMenuTest(cfg);
+        Settings *settings = [[Settings alloc] initWithConfig:cfg];
+        [settings showWindow:nil];
+        NSWindow *preferences = settings.window;
+        NSTextField *hexField = [settings valueForKey:@"cursorHex"];
+        check(!hexField.currentEditor, @"打开设置不聚焦色值");
+        [preferences makeFirstResponder:hexField];
+        check(hexField.currentEditor != nil, @"色值可主动编辑");
+        NSTextView *editor = (NSTextView *)hexField.currentEditor;
+        NSRect editorRect = [hexField convertRect:editor.bounds fromView:editor];
+        check(fabs(NSMidY(editorRect) - NSMidY(hexField.bounds)) <= 1, @"编辑文字垂直居中");
+        settings.selectedPage = SettingsPageTerminal;
+        settings.selectedPage = SettingsPageAppearance;
+        check(!hexField.currentEditor && NSWidth(hexField.bounds) >= 120 && NSHeight(hexField.bounds) >= 28,
+              @"切回外观保留留白并移开色值焦点");
+        [preferences setContentSize:NSMakeSize(800, 490)];
+        NSRect chosen = preferences.frame;
+        settings.selectedPage = SettingsPageShortcuts;
+        NSScrollView *scroll = [settings valueForKey:@"scroll"];
+        check(NSEqualRects(chosen, preferences.frame) &&
+              fabs(NSWidth(scroll.documentView.frame) - scroll.contentSize.width) < 1 &&
+              NSHeight(scroll.documentView.frame) > scroll.contentSize.height, @"设置调整大小后切页保留尺寸并可滚动");
+        for (int i = 0; i < 2; i++) {
+            NSPoint top = NSMakePoint(NSWidth(preferences.frame) * .75, NSMaxY(preferences.contentLayoutRect) + 8);
+            tabMouse(preferences, NSEventTypeLeftMouseDown, top, 2);
+            pump(.3);
+            check(NSEqualRects(chosen, preferences.frame) == (i == 1), [NSString stringWithFormat:@"设置标题栏双击缩放与恢复 %d %@ -> %@",i,NSStringFromRect(chosen),NSStringFromRect(preferences.frame)]);
+        }
+        [preferences performMiniaturize:nil];
+        check(waitFor(2, ^BOOL { return preferences.miniaturized; }), @"设置最小化");
+        [preferences deminiaturize:nil];
+        check(waitFor(2, ^BOOL { return !preferences.miniaturized; }), @"设置还原");
+        settings.selectedPage = SettingsPageTerminal;
+        NSArray *controls = [settings valueForKey:@"controls"];
+        for (NSString *key in @[ @"cursor.follow", @"cursor.blink", @"menuBarExtra" ]) {
+            NSSwitch *toggle = [controls filteredArrayUsingPredicate:
+                [NSPredicate predicateWithFormat:@"identifier == %@", key]].firstObject;
+            check([toggle isKindOfClass:NSSwitch.class], key);
+            [settings.window.contentView layoutSubtreeIfNeeded];
+            NSRect visibleFrame = [toggle convertRect:toggle.bounds toView:nil];
+            check(NSWidth(visibleFrame) > 0 && NSWidth(visibleFrame) < toggle.intrinsicContentSize.width &&
+                  NSHeight(visibleFrame) > 0 && NSHeight(visibleFrame) < toggle.intrinsicContentSize.height,
+                  @"设置开关宽高均小于原生默认尺寸");
+            NSControlStateValue original = toggle.state;
+            for (NSNumber *state in @[ @(!original), @(original) ]) {
+                toggle.state = state.integerValue;
+                [toggle sendAction:toggle.action to:toggle.target];
+                id saved = [key isEqual:@"cursor.follow"]
+                    ? @([cfg.values[@"cursor"][@"color"] isEqual:@"accent"])
+                    : [cfg.values valueForKeyPath:key];
+                check([saved boolValue] == state.boolValue, @"开关写入配置");
+                [settings refresh];
+                check(toggle.state == state.integerValue, @"开关回显配置");
+            }
+        }
+        [settings refresh];
+        pump(.15);
+        settings.selectedPage = SettingsPageAppearance;
+        [preferences makeFirstResponder:hexField];
+        NSPoint blank = NSMakePoint(90, 80);
+        tabMouse(preferences, NSEventTypeLeftMouseDown, blank, 1);
+        tabMouse(preferences, NSEventTypeLeftMouseUp, blank, 1);
+        check(!hexField.currentEditor, @"点击空白处结束色值编辑");
+        NSColorWell *well = [[settings valueForKey:@"controls"] filteredArrayUsingPredicate:
+            [NSPredicate predicateWithFormat:@"identifier == 'cursor.color'"]].firstObject;
+        [well scrollRectToVisible:well.bounds];
+        [NSApp sendAction:well.pulldownAction to:well.pulldownTarget from:well];
+        NSPopover *palette = [settings valueForKey:@"palettePopover"];
+        NSArray *chips = [palette.contentViewController.view.subviews filteredArrayUsingPredicate:
+            [NSPredicate predicateWithBlock:^BOOL(id item, NSDictionary *bindings) {
+                return [item respondsToSelector:NSSelectorFromString(@"chosen")];
+            }]];
+        check(palette.shown && [[chips filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"chosen == YES"]] count] == 1,
+              @"色盘用单个标记显示当前选色");
+        NSButton *chip = chips.lastObject;
+        [chip performClick:nil];
+        check([cfg.values[@"cursor"][@"color"] isEqual:chip.toolTip], @"点击色块保存光标颜色");
+        [settings close];
+        check([cfg.fileURL.path isEqual:file.path], @"配置文件实际路径");
+        workspaceTest(cfg);
+        dockTest(cfg);
+        shellTest(@"/bin/zsh", cfg, dir);
+        NSString *fish = NSProcessInfo.processInfo.environment[@"XST_TEST_FISH"] ?: @"/opt/homebrew/bin/fish";
+        if ([NSFileManager.defaultManager isExecutableFileAtPath:fish])
+            shellTest(fish, cfg, dir);
+        else
+            NSLog(@"SKIP fish 未安装");
+        [NSFileManager.defaultManager removeItemAtURL:dir error:nil];
+        NSLog(@"PASS 配置、设置面板、版本比较及 AppKit/PTY 集成");
+    }
+    return 0;
+}

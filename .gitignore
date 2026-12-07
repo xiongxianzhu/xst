@@ -1,0 +1,58 @@
+# Rust 和原生客户端的构建目录
+target/
+build/
+/dist/
+/apps/*/dist/
+
+# macOS / Xcode
+.DS_Store
+._*
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.dSYM/
+*.xcarchive/
+*.app/
+*.dmg
+*.pkg
+
+# Windows / Visual Studio
+[Tt]humbs.db
+[Dd]esktop.ini
+.vs/
+*.suo
+*.vcxproj.user
+*.pdb
+*.ilk
+*.obj
+/apps/windows/**/[Dd]ebug/
+/apps/windows/**/[Rr]elease/
+*.msi
+*.msix
+*.msixbundle
+
+# CMake / Meson（Windows 和 Linux）
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CMakeUserPresets.json
+compile_commands.json
+meson-private/
+meson-logs/
+meson-info/
+build.ninja
+.ninja_deps
+.ninja_log
+
+# Linux 本地编译和打包产物
+*.o
+*.so
+*.so.[0-9]*
+*.AppImage
+*.deb
+*.rpm
+
+# 本地脚本缓存
+__pycache__/
+.venv/

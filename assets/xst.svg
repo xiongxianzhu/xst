@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">xst · 终端提示符</title>
+  <rect width="128" height="128" fill="#FFFFFF"/>
+  <path d="m27 43 26 21-26 21m40 0h33" fill="none" stroke="#25282D" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

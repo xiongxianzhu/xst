@@ -1,0 +1,964 @@
+#import <QuartzCore/QuartzCore.h>
+#import "Language.h"
+#import "Terminal.h"
+#import "xst_core.h"
+#import <CoreText/CoreText.h>
+
+static const CGFloat Pad = 12;
+static id<MTLCommandQueue> SharedQueue(void) {
+    static id<MTLCommandQueue> queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
+    });
+    return queue;
+}
+static void Text(CGContextRef c, NSString *s, NSFont *font, NSColor *color, CGPoint pt, CGRect cell) {
+    if (!s.length)
+        return;
+    NSDictionary *attrs = @{
+        (__bridge id)kCTFontAttributeName : font,
+        (__bridge id)kCTForegroundColorAttributeName : (__bridge id)color.CGColor
+    };
+    NSAttributedString *a = [[NSAttributedString alloc] initWithString:s attributes:attrs];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)a);
+    // Nerd Font icons can have ink wider than their single terminal column.
+    // Powerline separators intentionally bleed to the edge of their cell.
+    unichar ch = [s characterAtIndex:0];
+    BOOL icon = ch >= 0xe000 && ch <= 0xf8ff && !(ch >= 0xe0b0 && ch <= 0xe0d7);
+    CGContextSaveGState(c);
+    if (icon && !CGRectIsEmpty(cell)) {
+        CGRect ink = CTLineGetBoundsWithOptions(line, kCTLineBoundsUseGlyphPathBounds);
+        CGRect room = CGRectInset(cell, .5, .5);
+        if (!CGRectIsEmpty(ink) && !CGRectIsEmpty(room) &&
+            !CGRectContainsRect(room, CGRectOffset(ink, pt.x, pt.y))) {
+            CGFloat factor = MIN(1, MIN(room.size.width / ink.size.width, room.size.height / ink.size.height));
+            CGFloat x = CGRectGetMidX(room) - factor * CGRectGetMidX(ink);
+            CGFloat y = MAX(CGRectGetMinY(room) - factor * CGRectGetMinY(ink),
+                            MIN(pt.y, CGRectGetMaxY(room) - factor * CGRectGetMaxY(ink)));
+            CGContextTranslateCTM(c, x, y);
+            CGContextScaleCTM(c, factor, factor);
+            pt = CGPointZero;
+        }
+    }
+    CGContextSetTextPosition(c, pt.x, pt.y);
+    CTLineDraw(line, c);
+    CGContextRestoreGState(c);
+    CFRelease(line);
+}
+typedef struct {
+    CGContextRef c;
+    __unsafe_unretained NSFont *font;
+    __unsafe_unretained NSColor *ink;
+    CGPoint point;
+    CGRect cell;
+} CursorPaint;
+static void CursorGlyph(void *ctx, uint32_t x, const uint8_t *bytes, size_t length, uint8_t width,
+                        XStyle style) {
+    CursorPaint *p = ctx;
+    Text(p->c, [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding], p->font,
+         p->ink, p->point, p->cell);
+}
+static void XDrawCursorGlyph(Grid *grid, uint32_t x, uint32_t y, CGContextRef c, NSFont *font,
+                             NSColor *cursor, CGFloat left, CGFloat base, CGRect rect, CGRect cell) {
+    CGFloat l = .2126 * cursor.redComponent + .7152 * cursor.greenComponent + .0722 * cursor.blueComponent;
+    CursorPaint paint = {c, font, l > .5 ? NSColor.blackColor : NSColor.whiteColor, CGPointMake(left, base), cell};
+    CGContextSaveGState(c);
+    CGContextClipToRect(c, rect);
+    xst_cell(grid, x, y, &paint, CursorGlyph);
+    CGContextRestoreGState(c);
+}
+// A shell session can outlive its visible Metal layer by hours.
+@interface Terminal (Rendering)
+- (void)paintTerminal;
+- (void)scrollWheelDidEndTracking;
+@end
+@interface TerminalSurface : MTKView
+@property(nonatomic, weak) Terminal *terminal;
+@end
+@implementation TerminalSurface
+- (void)drawRect:(NSRect)dirty {
+    [self.terminal paintTerminal];
+}
+- (NSView *)hitTest:(NSPoint)point {
+    return nil;
+}
+- (BOOL)acceptsFirstResponder {
+    return NO;
+}
+@end
+
+@interface HistoryScroller : NSControl
+@property(nonatomic) BOOL trackingKnob;
+@property(nonatomic) CGFloat knobProportion;
+@property(nonatomic, strong) NSColor *ink;
+- (NSRect)knobRect;
+@end
+@implementation HistoryScroller {
+    CGFloat _grab;
+    double _position;
+}
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return NO; }
+- (double)doubleValue { return _position; }
+- (void)setDoubleValue:(double)value {
+    _position = MAX(0, MIN(1, value));
+    self.needsDisplay = YES;
+}
+- (NSRect)knobRect {
+    CGFloat height = NSHeight(self.bounds);
+    CGFloat thumb = MIN(height, MAX(28, round(height * self.knobProportion)));
+    return NSMakeRect(floor((NSWidth(self.bounds) - 7) / 2), round((height - thumb) * _position), 7, thumb);
+}
+- (void)drawRect:(NSRect)dirty {
+    NSRect knob = self.knobRect;
+    NSRect rail = NSMakeRect(NSMinX(knob), 0, NSWidth(knob), NSHeight(self.bounds));
+    [[self.ink colorWithAlphaComponent:.12] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:rail xRadius:3.5 yRadius:3.5] fill];
+    [[self.ink colorWithAlphaComponent:.76] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:knob xRadius:3.5 yRadius:3.5] fill];
+}
+- (void)mouseDown:(NSEvent *)event {
+    self.trackingKnob = YES;
+    [self.layer removeAnimationForKey:@"fade"];
+    NSRect knob = self.knobRect;
+    CGFloat y = [self convertPoint:event.locationInWindow fromView:nil].y;
+    _grab = y >= NSMinY(knob) && y <= NSMaxY(knob) ? y - NSMinY(knob) : NSHeight(knob)/2;
+    [self mouseDragged:event];
+}
+- (void)mouseDragged:(NSEvent *)event {
+    CGFloat travel = NSHeight(self.bounds) - NSHeight(self.knobRect);
+    if (travel <= 0) return;
+    self.doubleValue = ([self convertPoint:event.locationInWindow fromView:nil].y - _grab) / travel;
+    [self sendAction:self.action to:self.target];
+}
+- (void)mouseUp:(NSEvent *)event {
+    self.trackingKnob = NO;
+    [(Terminal *)self.superview scrollWheelDidEndTracking];
+}
+- (void)scrollWheel:(NSEvent *)event { [self.superview scrollWheel:event]; }
+@end
+
+@implementation Terminal {
+    Config *_config;
+    Session *_session;
+    Grid *_grid;
+    NSFont *_font, *_bold, *_symbols;
+    BOOL _searchedSymbols;
+    NSDictionary *_appliedFont, *_appliedTheme, *_appliedCursor;
+    NSArray<NSColor *> *_palette;
+    CGGlyph _ascii[2][95];
+    NSColor *_fg, *_bg, *_cursor;
+    CGFloat _cw, _ch, _baseline, _advance, _barMid;
+    CGFloat _scrollRemainder;
+    HistoryScroller *_scroller;
+    BOOL _blinkOn, _hasFocus, _force, _inFlight, _drawAgain, _suspended;
+    id<MTLBuffer> _pixels;
+    size_t _width, _height, _stride;
+    CGContextRef _surface;
+    id<MTLCommandQueue> _queue;
+    TerminalSurface *_renderer;
+    NSInteger _overlayRow;
+    NSUInteger _anchor, _head;
+    int _paintingRow;
+    dispatch_source_t _blink;
+    pid_t _sshPID;
+    NSString *_sshHost;
+    NSString *_marked;
+    NSRange _selection;
+    CGContextRef _rowContext;
+}
+- (instancetype)initWithConfig:(Config *)cfg session:(Session *)session {
+    if (!(self = [super initWithFrame:NSMakeRect(0, 0, 800, 480)]))
+        return nil;
+    _config = cfg;
+    _session = session;
+    _cols = 80;
+    _rows = 24;
+    _grid = xst_new(_cols, _rows);
+    _overlayRow = -1;
+    _marked = @"";
+    _blinkOn = YES;
+    [self applyConfig];
+    return self;
+}
+- (void)attachRenderer {
+    if (_renderer || !self.window || self.window.miniaturized || NSApp.hidden)
+        return;
+    _queue = SharedQueue();
+    _renderer = [[TerminalSurface alloc] initWithFrame:self.bounds device:_queue.device];
+    _renderer.terminal = self;
+    _renderer.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    _renderer.paused = YES;
+    _renderer.enableSetNeedsDisplay = YES;
+    _renderer.framebufferOnly = NO;
+    _renderer.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
+    _renderer.layer.opaque = NO;
+    ((CAMetalLayer *)_renderer.layer).maximumDrawableCount = 2;
+    [self addSubview:_renderer];
+    _force = YES;
+    [_renderer setNeedsDisplay:YES];
+}
+- (void)detachRenderer {
+    [self releaseSurface];
+    _renderer.terminal = nil;
+    [_renderer releaseDrawables];
+    [_renderer removeFromSuperview];
+    _renderer = nil;
+}
+- (Session *)session {
+    return _session;
+}
+- (BOOL)becomeFirstResponder {
+    if (![super becomeFirstResponder])
+        return NO;
+    _hasFocus = YES;
+    if (_focused)
+        _focused();
+    [self resetBlink];
+    return YES;
+}
+- (BOOL)resignFirstResponder {
+    if (![super resignFirstResponder])
+        return NO;
+    _hasFocus = NO;
+    if (_marked.length) {
+        [self.inputContext discardMarkedText];
+        [self unmarkText];
+    }
+    [self resetBlink];
+    return YES;
+}
+- (BOOL)mouseDownCanMoveWindow {
+    return NO;
+}
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    return YES;
+}
+- (NSUInteger)boundaryForMouse:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    NSInteger row = MAX(0, MIN(_rows - 1, floor((NSHeight(self.bounds) - Pad - p.y) / _ch)));
+    NSInteger col = MAX(0, MIN(_cols, round((p.x - Pad) / _cw)));
+    return row * (_cols + 1) + col;
+}
+- (void)mouseDown:(NSEvent *)event {
+    [self.window makeFirstResponder:self];
+    _head = [self boundaryForMouse:event];
+    if (!(event.modifierFlags & NSEventModifierFlagShift)) {
+        _anchor = _head;
+        if (event.clickCount == 2) {
+            NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+            NSInteger row = floor((NSHeight(self.bounds) - Pad - point.y) / _ch);
+            NSInteger col = floor((point.x - Pad) / _cw);
+            uint32_t start, end;
+            if (row >= 0 && row < _rows && col >= 0 && col < _cols &&
+                xst_word_range(_grid, (uint32_t)row, (uint32_t)col, &start, &end)) {
+                _anchor = start;
+                _head = end;
+            }
+        }
+    }
+    _force = YES;
+    [_renderer setNeedsDisplay:YES];
+}
+- (void)hideScroller {
+    if (_scroller.trackingKnob) return;
+    [_scroller removeFromSuperview];
+    _scroller = nil;
+}
+- (void)scrollWheelDidEndTracking {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(hideScroller) object:nil];
+    if (_scroller.trackingKnob) return;
+    BOOL animate = !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+    if (animate) {
+        CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        fade.fromValue = @1;
+        fade.toValue = @0;
+        fade.beginTime = [_scroller.layer convertTime:CACurrentMediaTime() fromLayer:nil] + 1.0;
+        fade.duration = .18;
+        fade.fillMode = kCAFillModeForwards;
+        fade.removedOnCompletion = NO;
+        [_scroller.layer addAnimation:fade forKey:@"fade"];
+    }
+    [self performSelector:@selector(hideScroller) withObject:nil afterDelay:animate ? 1.18 : 1.0
+                  inModes:@[ NSRunLoopCommonModes ]];
+}
+- (void)updateScroller {
+    uint32_t offset;
+    uint32_t history = xst_scroll_position(_grid, &offset);
+    if (!history) { [self hideScroller]; return; }
+    _scroller.knobProportion = (CGFloat)_rows / (_rows + history);
+    _scroller.doubleValue = 1.0 - (double)offset / history;
+    _scroller.ink = _fg;
+    _scroller.needsDisplay = YES;
+}
+- (void)trackHistory:(HistoryScroller *)sender {
+    uint32_t offset;
+    uint32_t history = xst_scroll_position(_grid, &offset);
+    NSInteger delta = lround((1 - sender.doubleValue) * history) - (NSInteger)offset;
+    [self scrollLines:(int32_t)delta];
+    [self updateScroller];
+}
+- (void)showScroller {
+    uint32_t offset;
+    if (!self.window || !xst_scroll_position(_grid, &offset)) return;
+    if (!_scroller) {
+        _scroller = [[HistoryScroller alloc] initWithFrame:NSMakeRect(NSWidth(self.bounds)-12, 3, 12,
+                                                                     MAX(1, NSHeight(self.bounds)-6))];
+        _scroller.wantsLayer = YES;
+        _scroller.layer.zPosition = 1;
+        [_scroller setAccessibilityRole:NSAccessibilityScrollBarRole];
+        _scroller.autoresizingMask = NSViewMinXMargin | NSViewHeightSizable;
+        _scroller.target = self;
+        _scroller.action = @selector(trackHistory:);
+        _scroller.enabled = YES;
+        [_scroller setAccessibilityLabel:XText(@"滚动历史输出", @"Scroll terminal history")];
+        [self addSubview:_scroller positioned:NSWindowAbove relativeTo:nil];
+    }
+    [self updateScroller];
+    [self scrollWheelDidEndTracking];
+}
+- (void)scrollLines:(int32_t)lines {
+    if (xst_scroll(_grid, lines)) {
+        _anchor = _head = 0;
+        _force = YES;
+        [_renderer setNeedsDisplay:YES];
+        [self resetBlink];
+    }
+}
+- (void)scrollWheel:(NSEvent *)event {
+    if (event.phase == NSEventPhaseBegan)
+        _scrollRemainder = 0;
+    CGFloat delta = event.scrollingDeltaY;
+    if (!delta) return;
+    CGFloat lines = event.hasPreciseScrollingDeltas ? delta / MAX(1, _ch) : delta * 3;
+    _scrollRemainder += lines;
+    int32_t whole = (int32_t)_scrollRemainder;
+    _scrollRemainder -= whole;
+    if (whole) [self scrollLines:whole];
+    [self showScroller];
+}
+- (void)returnToPrompt {
+    _scrollRemainder = 0;
+    [self scrollLines:INT32_MIN];
+    if (_scroller) [self hideScroller];
+}
+- (void)mouseDragged:(NSEvent *)event {
+    _head = [self boundaryForMouse:event];
+    _force = YES;
+    [_renderer setNeedsDisplay:YES];
+}
+static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
+    [(NSMutableData *)(__bridge id)ctx appendBytes:p length:len];
+}
+- (NSString *)remoteTitle {
+    pid_t pid = _session.foregroundSSH;
+    if (pid != _sshPID) {
+        _sshPID = pid;
+        _sshHost = pid ? [_session sshDestinationForPID:pid] : nil;
+    }
+    if (!pid) return nil;
+    // Nested SSH lives on the remote machine. Its interactive prompt can identify the next hop.
+    static NSRegularExpression *prompt;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        prompt = [NSRegularExpression regularExpressionWithPattern:
+            @"^\\s*\\[?[A-Za-z0-9_.-]+@([A-Za-z0-9_.-]{1,255})(?:[ :][^#$%]*)?\\]?[#$%](?:\\s|$)"
+                                                           options:0 error:nil];
+    });
+    NSMutableData *bytes = [NSMutableData data];
+    xst_prompt_line(_grid, (__bridge void *)bytes, CopyBytes);
+    NSString *line = [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
+    NSTextCheckingResult *match = [prompt firstMatchInString:line options:0 range:NSMakeRange(0, line.length)];
+    if (match) _sshHost = [line substringWithRange:[match rangeAtIndex:1]];
+    return _sshHost ?: @"SSH";
+}
+- (void)copy:(id)sender {
+    [self copyToBoard:NSPasteboard.generalPasteboard];
+}
+- (NSString *)selectionText {
+    NSMutableData *bytes = [NSMutableData data];
+    xst_selection(_grid, (uint32_t)_anchor, (uint32_t)_head, (__bridge void *)bytes, CopyBytes);
+    return [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
+}
+- (void)copyToBoard:(NSPasteboard *)board {
+    if (_anchor == _head)
+        return;
+    NSString *text = self.selectionText;
+    if (text.length) {
+        [board clearContents];
+        [board setString:text forType:NSPasteboardTypeString];
+    }
+}
+- (void)paste:(id)sender {
+    [self pasteFromBoard:NSPasteboard.generalPasteboard];
+}
+- (void)pasteFromBoard:(NSPasteboard *)board {
+    NSString *text = [board stringForType:NSPasteboardTypeString];
+    if (!text.length)
+        return;
+    if (_marked.length) {
+        [self.inputContext discardMarkedText];
+        [self unmarkText];
+    }
+    text = [[text stringByReplacingOccurrencesOfString:@"\r\n"
+                                            withString:@"\n"] stringByReplacingOccurrencesOfString:@"\r"
+                                                                                        withString:@"\n"];
+    // Clipboard text is data. Never let pasted escape bytes terminate the bracketed payload.
+    text = [text stringByReplacingOccurrencesOfString:@"\033" withString:@""];
+    uint32_t x, y;
+    if (xst_cursor(_grid, &x, &y) & 4)
+        text = [NSString stringWithFormat:@"\033[200~%@\033[201~", text];
+    else
+        text = [text stringByReplacingOccurrencesOfString:@"\n" withString:@"\r"];
+    [self sendText:text];
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(copy:))
+        return _anchor != _head;
+    if (item.action == @selector(paste:))
+        return [NSPasteboard.generalPasteboard availableTypeFromArray:@[ NSPasteboardTypeString ]] != nil;
+    return YES;
+}
+- (BOOL)isOpaque {
+    return NO;
+}
+- (BOOL)acceptsFirstResponder {
+    return YES;
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    if (_config)
+        [self applyConfig];
+}
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    _suspended = NO;
+    if (!self.window) {
+        [self hideScroller];
+        _hasFocus = NO;
+        [self detachRenderer];
+    }
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    if (self.window) {
+        if (_advance > 0) [self updateSize];
+        for (NSString *name in @[
+                 NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
+                 NSWindowDidChangeOcclusionStateNotification
+             ])
+            [NSNotificationCenter.defaultCenter addObserver:self
+                                                   selector:@selector(focusChanged:)
+                                                       name:name
+                                                     object:self.window];
+    }
+    [self attachRenderer];
+    [self resetBlink];
+}
+- (void)releaseSurface {
+    if (_surface) {
+        CGContextRelease(_surface);
+        _surface = NULL;
+    }
+    _pixels = nil;
+    _force = YES;
+}
+- (void)releaseInactiveStorage {
+    if (!self.window || self.window.miniaturized || NSApp.hidden ||
+        !(self.window.occlusionState & NSWindowOcclusionStateVisible)) {
+        _suspended = YES;
+        [self detachRenderer];
+    } else if (!self.window.keyWindow) {
+        // The presented frame remains on screen. Rebuild the CPU side on the next change.
+        [self releaseSurface];
+    }
+}
+- (void)focusChanged:(NSNotification *)n {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                             selector:@selector(releaseInactiveStorage)
+                                               object:nil];
+    if (!NSApp.hidden && !self.window.miniaturized &&
+        (self.window.occlusionState & NSWindowOcclusionStateVisible)) {
+        _suspended = NO;
+        [self attachRenderer];
+        [_renderer setNeedsDisplay:YES];
+    }
+    if (!self.window.keyWindow || !(self.window.occlusionState & NSWindowOcclusionStateVisible)) {
+        [self performSelector:@selector(releaseInactiveStorage) withObject:nil afterDelay:0.4];
+    }
+    [self resetBlink];
+}
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    _force = YES;
+    if (_advance > 0)
+        [self updateSize];
+    [_renderer setNeedsDisplay:YES];
+}
+- (NSRect)lineRect:(NSInteger)row {
+    return NSMakeRect(0, NSHeight(self.bounds) - Pad - (row + 1) * _ch, NSWidth(self.bounds), _ch);
+}
+- (void)invalidateOverlay {
+    if (!self.window || !_grid)
+        return;
+    uint32_t x, y;
+    xst_cursor(_grid, &x, &y);
+    if (_overlayRow >= 0)
+        [_renderer setNeedsDisplayInRect:[self lineRect:_overlayRow]];
+    [_renderer setNeedsDisplayInRect:[self lineRect:y]];
+}
+- (void)resetBlink {
+    _blinkOn = YES;
+    uint32_t x = 0, y = 0;
+    BOOL active = _grid && _hasFocus && self.window.keyWindow &&
+                  (self.window.occlusionState & NSWindowOcclusionStateVisible) &&
+                  [_config.values[@"cursor"][@"blink"] boolValue] && (xst_cursor(_grid, &x, &y) & 1) &&
+                  !_marked.length;
+    if (active) {
+        if (!_blink) {
+            _blink = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            __weak Terminal *weak = self;
+            dispatch_source_set_event_handler(_blink, ^{
+                Terminal *t = weak;
+                if (t && t.window.firstResponder == t) {
+                    t->_blinkOn = !t->_blinkOn;
+                    [t invalidateOverlay];
+                }
+            });
+            dispatch_resume(_blink);
+        }
+        dispatch_source_set_timer(_blink, dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_MSEC),
+                                  600 * NSEC_PER_MSEC, 25 * NSEC_PER_MSEC);
+    } else if (_blink) {
+        dispatch_source_cancel(_blink);
+        _blink = nil;
+    }
+    [self invalidateOverlay];
+}
+- (NSFont *)symbolFont {
+    // Some shell prompts use private-use characters for powerline separators.
+    if (_searchedSymbols)
+        return _symbols;
+    _searchedSymbols = YES;
+    for (NSString *family in @[
+             @"Symbols Nerd Font Mono", @"MesloLGM Nerd Font Mono", @"Menlo for Powerline",
+             @"DejaVu Sans Mono for Powerline"
+         ]) {
+        _symbols = [NSFontManager.sharedFontManager fontWithFamily:family
+                                                            traits:0
+                                                            weight:5
+                                                              size:_font.pointSize];
+        if (_symbols)
+            break;
+    }
+    return _symbols;
+}
+- (void)applyConfig {
+    NSDictionary *v = _config.values, *theme = _config.colors, *f = v[@"font"];
+    if ([_appliedFont isEqual:f] && [_appliedTheme isEqual:theme] && [_appliedCursor isEqual:v[@"cursor"]])
+        return;
+    _appliedFont = f;
+    _appliedTheme = theme;
+    _appliedCursor = v[@"cursor"];
+    CGFloat size = [f[@"size"] doubleValue];
+    _font = [f[@"family"] isEqual:@"System Mono"]
+                ? nil
+                : [NSFontManager.sharedFontManager fontWithFamily:f[@"family"]
+                                                           traits:NSFixedPitchFontMask
+                                                           weight:5
+                                                             size:size];
+    if (!_font)
+        _font = [NSFont monospacedSystemFontOfSize:size weight:NSFontWeightRegular];
+    _symbols = nil;
+    _searchedSymbols = NO;
+    _bold = [NSFontManager.sharedFontManager convertFont:_font toHaveTrait:NSBoldFontMask] ?: _font;
+    UniChar latin[95];
+    for (int i = 0; i < 95; i++)
+        latin[i] = 32 + i;
+    CTFontGetGlyphsForCharacters((__bridge CTFontRef)_font, latin, _ascii[0], 95);
+    CTFontGetGlyphsForCharacters((__bridge CTFontRef)_bold, latin, _ascii[1], 95);
+    CGSize advance;
+    CTFontGetAdvancesForGlyphs((__bridge CTFontRef)_font, kCTFontOrientationHorizontal, &_ascii[0]['M' - 32],
+                               &advance, 1);
+    _advance = advance.width;
+    _ch = ceil(_font.ascender - _font.descender + _font.leading + 2);
+    _baseline = ceil(-_font.descender + 1);
+    NSAttributedString *chevron = [[NSAttributedString alloc] initWithString:@"❯"
+                                                                  attributes:@{NSFontAttributeName : _bold}];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)chevron);
+    CGRect ink = CTLineGetBoundsWithOptions(line, kCTLineBoundsUseGlyphPathBounds);
+    CFRelease(line);
+    _barMid = _baseline + (CGRectIsEmpty(ink) ? _font.capHeight / 2 : CGRectGetMidY(ink));
+    _fg = XColor(theme[@"foreground"]);
+    _bg = XColor(theme[@"background"]);
+    NSString *cursor = v[@"cursor"][@"color"];
+    _cursor = XColor([cursor isEqual:@"accent"] ? theme[@"accent"] : cursor);
+    NSMutableArray *colors = [NSMutableArray array];
+    for (NSString *hex in theme[@"ansi"])
+        [colors addObject:XColor(hex)];
+    int levels[] = {0, 95, 135, 175, 215, 255};
+    for (int i = 16; i < 256; i++) {
+        int j = i - 16, k = 8 + (i - 232) * 10;
+        int r = i < 232 ? levels[j / 36] : k, g = i < 232 ? levels[j / 6 % 6] : k,
+            b = i < 232 ? levels[j % 6] : k;
+        [colors addObject:[NSColor colorWithSRGBRed:r / 255. green:g / 255. blue:b / 255. alpha:1]];
+    }
+    _palette = colors;
+    _force = YES;
+    [self updateSize];
+    [self resetBlink];
+}
+- (void)setFrameSize:(NSSize)size {
+    [super setFrameSize:size];
+    if (_grid && _cw > 0)
+        [self updateSize];
+}
+- (void)updateSize {
+    // A detached tab has no backing scale. Resizing the live grid at a fallback
+    // scale here would discard its last columns before it returns to the screen.
+    if (!self.window || NSWidth(self.bounds) <= 2 * Pad || NSHeight(self.bounds) <= 2 * Pad) return;
+    CGFloat scale = self.window.backingScaleFactor;
+    _cw = MAX(1, ceil(_advance * scale) / scale);
+    int cols = MAX(1, MIN(1024, floor((self.bounds.size.width - 2 * Pad) / _cw)));
+    int rows = MAX(1, MIN(1024, floor((self.bounds.size.height - 2 * Pad) / _ch)));
+    if (cols != _cols || rows != _rows) {
+        _anchor = _head = 0;
+        _force = YES;
+        _cols = cols;
+        _rows = rows;
+        xst_resize(_grid, cols, rows);
+        [_session resizeCols:cols rows:rows];
+        if (_scroller) [self updateScroller];
+    }
+    [self.inputContext invalidateCharacterCoordinates];
+    [_renderer setNeedsDisplay:YES];
+}
+static void Reply(void *ctx, const uint8_t *p, size_t n) {
+    [(__bridge Session *)ctx send:[NSData dataWithBytes:p length:n]];
+}
+- (void)consume:(NSData *)data {
+    NSString *selected = _anchor != _head ? self.selectionText : nil;
+    BOOL scrolled = xst_feed(_grid, data.bytes, data.length);
+    if (scrolled && _renderer && !_suspended) [self showScroller];
+    else if (_scroller) [self updateScroller];
+    if (selected && ![selected isEqual:self.selectionText]) {
+        _anchor = _head = 0;
+        _force = YES;
+        [_renderer setNeedsDisplay:YES];
+    }
+    xst_reply(_grid, (__bridge void *)_session, Reply);
+    if (self.window && !_suspended && !self.window.miniaturized) {
+        for (int row = 0; row < _rows; row++)
+            if (xst_row_dirty(_grid, row))
+                [_renderer setNeedsDisplayInRect:[self lineRect:row]];
+    }
+    [self.inputContext invalidateCharacterCoordinates];
+    [self resetBlink];
+}
+- (NSColor *)color:(uint32_t)value fallback:(NSColor *)fallback {
+    if (value == UINT32_MAX)
+        return fallback;
+    if (value < 256)
+        return _palette[value];
+    return [NSColor colorWithSRGBRed:((value >> 16) & 255) / 255.
+                               green:((value >> 8) & 255) / 255.
+                                blue:(value & 255) / 255.
+                               alpha:1];
+}
+- (void)cell:(uint32_t)x bytes:(const uint8_t *)p length:(size_t)n width:(uint8_t)width style:(XStyle)s {
+    NSUInteger pos = _paintingRow * (_cols + 1) + x;
+    BOOL selected = _anchor != _head && pos < MAX(_anchor, _head) && pos + width > MIN(_anchor, _head);
+    if (!selected && !n && s.bg == UINT32_MAX && !(s.flags & 6))
+        return;
+    CGContextRef c = _rowContext;
+    NSColor *fg = [self color:s.fg fallback:_fg], *bg = [self color:s.bg fallback:_bg];
+    BOOL inverse = s.flags & 4;
+    CGRect rect = CGRectMake(x * _cw, 0, width * _cw, _ch);
+    if (selected || inverse || s.bg != UINT32_MAX) {
+        CGContextSetFillColorWithColor(
+            c, (selected ? NSColor.selectedTextBackgroundColor : (inverse ? fg : bg)).CGColor);
+        CGContextFillRect(c, rect);
+    }
+    NSColor *ink = selected ? NSColor.selectedTextColor : (inverse ? bg : fg);
+    if (n == 1 && *p >= 32 && *p < 127 && _ascii[s.flags & 1][*p - 32]) {
+        CGPoint position = CGPointMake(rect.origin.x, _baseline);
+        CGContextSetFillColorWithColor(c, ink.CGColor);
+        CGContextSaveGState(c);
+        CGContextClipToRect(c, rect);
+        CGContextSetTextMatrix(c, CGAffineTransformIdentity);
+        CTFontDrawGlyphs((__bridge CTFontRef)(s.flags & 1 ? _bold : _font), &_ascii[s.flags & 1][*p - 32],
+                         &position, 1, c);
+        CGContextRestoreGState(c);
+    } else if (n == 3 && p[0] == 0xEE && p[1] == 0x82 && (p[2] == 0xB6 || p[2] == 0xB4)) {
+        // The flat edge of a Powerline round cap must meet the cell boundary.
+        // Font side bearings can leave a one-pixel gap beside the next background.
+        CGRect oval = CGRectMake(p[2] == 0xB6 ? CGRectGetMinX(rect) : CGRectGetMinX(rect) - rect.size.width,
+                                 0, rect.size.width * 2, rect.size.height);
+        CGContextSaveGState(c);
+        CGContextClipToRect(c, rect);
+        CGContextSetFillColorWithColor(c, ink.CGColor);
+        CGContextFillEllipseInRect(c, oval);
+        CGContextRestoreGState(c);
+    } else if (n) {
+        CGContextSaveGState(c);
+        CGContextClipToRect(c, rect);
+        NSString *str = [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
+        NSFont *face = s.flags & 1 ? _bold : _font;
+        unichar first = [str characterAtIndex:0];
+        CGGlyph glyph = 0;
+        if (first >= 0xe000 && first <= 0xf8ff &&
+            !CTFontGetGlyphsForCharacters((__bridge CTFontRef)face, &first, &glyph, 1))
+            face = self.symbolFont ?: face;
+        Text(c, str, face, ink, CGPointMake(rect.origin.x, _baseline), rect);
+        CGContextRestoreGState(c);
+    }
+    if (s.flags & 2) {
+        CGContextSetFillColorWithColor(c, ink.CGColor);
+        CGContextFillRect(c, CGRectMake(rect.origin.x, 1, rect.size.width, 1));
+    }
+}
+static void Cell(void *ctx, uint32_t x, const uint8_t *p, size_t n, uint8_t w, XStyle s) {
+    [(__bridge Terminal *)ctx cell:x bytes:p length:n width:w style:s];
+}
+- (BOOL)prepareSurface:(size_t)width height:(size_t)height {
+    if (_surface && _width == width && _height == height)
+        return YES;
+    [self releaseSurface];
+    _width = width;
+    _height = height;
+    _stride = (4 * width + 255) & ~(size_t)255;
+    _pixels = [_queue.device newBufferWithLength:_stride * height options:MTLResourceStorageModeShared];
+    if (!_pixels)
+        return NO;
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    _surface =
+        CGBitmapContextCreate(_pixels.contents, width, height, 8, _stride, space,
+                              (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(space);
+    return _surface != NULL;
+}
+- (void)paintTerminal {
+    if (!_grid || !_queue || _suspended || !self.window || self.window.miniaturized || NSApp.hidden ||
+        !_rows || _renderer.drawableSize.width < 1 || _renderer.drawableSize.height < 1)
+        return;
+    if (_inFlight) {
+        _drawAgain = YES;
+        return;
+    }
+    id<CAMetalDrawable> drawable = _renderer.currentDrawable;
+    if (!drawable)
+        return;
+    size_t w = drawable.texture.width, h = drawable.texture.height;
+    if (![self prepareSurface:w height:h])
+        return;
+    CGFloat scale = self.window.backingScaleFactor ?: 1, height = h / scale;
+    CGContextRef c = _surface;
+    CGContextSaveGState(c);
+    CGContextScaleCTM(c, scale, scale);
+    if (_force)
+        CGContextClearRect(c, CGRectMake(0, 0, w / scale, height));
+    uint32_t x, y;
+    uint32_t mode = xst_cursor(_grid, &x, &y);
+    CGFloat left = Pad + x * _cw, bottom = height - Pad - (y + 1) * _ch;
+    BOOL focused = self.window.firstResponder == self && self.window.keyWindow;
+    BOOL drawMarked = focused && _marked.length;
+    BOOL drawCursor = focused && (mode & 1) && _blinkOn;
+    NSInteger nextOverlay = (drawMarked || drawCursor) ? (NSInteger)y : -1;
+    _rowContext = c;
+    for (int row = 0; row < _rows; row++) {
+        if (!_force && row != _overlayRow && row != nextOverlay && !xst_row_dirty(_grid, row))
+            continue;
+        CGFloat base = height - Pad - (row + 1) * _ch;
+        CGContextSaveGState(c);
+        CGContextClearRect(c, CGRectMake(0, base, w / scale, _ch));
+        CGContextTranslateCTM(c, Pad, base);
+        _paintingRow = row;
+        xst_row(_grid, row, true, (__bridge void *)self, Cell);
+        CGContextRestoreGState(c);
+    }
+    _rowContext = NULL;
+    _force = NO;
+    _overlayRow = nextOverlay;
+    CGContextClipToRect(c, CGRectMake(Pad, bottom, _cols * _cw, _ch));
+    if (drawMarked) {
+        NSDictionary *attrs = @{NSFontAttributeName : _font};
+        CGFloat mw = ceil([_marked sizeWithAttributes:attrs].width);
+        CGContextSetFillColorWithColor(c, _bg.CGColor);
+        CGContextFillRect(c, CGRectMake(left, bottom, mw, _ch));
+        Text(c, _marked, _font, _fg, CGPointMake(left, bottom + _baseline), CGRectZero);
+        CGContextSetFillColorWithColor(c, _cursor.CGColor);
+        CGContextFillRect(c, CGRectMake(left, bottom, mw, 1));
+    } else if (drawCursor) {
+        NSString *shape = _config.values[@"cursor"][@"shape"];
+        CGRect r = CGRectMake(left, bottom, _cw, [shape isEqual:@"underline"] ? 2 : _ch);
+        if ([shape isEqual:@"block"]) {
+            // Keep the insertion column fixed and trim only the trailing edge.
+            r.size.width = MAX(1, round(_cw * 0.82 * scale) / scale);
+        }
+        if (![shape isEqual:@"underline"]) {
+            // Cap height excludes ascenders and understates the height of CJK glyphs.
+            CGFloat height = MIN(_ch - 2, ceil((_font.pointSize + 1) * scale) / scale);
+            CGFloat low = MIN(_ch - height - 1, MAX(1, round((_barMid - height / 2) * scale) / scale));
+            r.origin.y = bottom + low;
+            r.size.height = height;
+            if ([shape isEqual:@"bar"])
+                r.size.width = 2;
+        }
+        CGContextSetFillColorWithColor(c, _cursor.CGColor);
+        CGContextFillRect(c, r);
+        if ([shape isEqual:@"block"]) {
+            // Use cursor-relative ink with high contrast, independent of the palette.
+            XDrawCursorGlyph(_grid, x, y, c, _font, _cursor, left, bottom + _baseline, r, CGRectMake(left, bottom, _cw, _ch));
+        }
+    }
+    CGContextRestoreGState(c);
+    CGContextFlush(c);
+    id<MTLCommandBuffer> cmd = [_queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    [blit copyFromBuffer:_pixels
+               sourceOffset:0
+          sourceBytesPerRow:_stride
+        sourceBytesPerImage:_stride * h
+                 sourceSize:MTLSizeMake(w, h, 1)
+                  toTexture:drawable.texture
+           destinationSlice:0
+           destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    _inFlight = YES;
+    __weak Terminal *weak = self;
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            Terminal *t = weak;
+            if (!t)
+                return;
+            t->_inFlight = NO;
+            if (finished.status == MTLCommandBufferStatusError)
+                t->_force = YES;
+            if (t->_drawAgain) {
+                t->_drawAgain = NO;
+                [t->_renderer setNeedsDisplay:YES];
+            }
+        });
+    }];
+    [cmd presentDrawable:drawable];
+    [cmd commit];
+}
+- (void)keyDown:(NSEvent *)e {
+    [self returnToPrompt];
+    if (_marked.length && e.keyCode == 53) {
+        [self.inputContext discardMarkedText];
+        [self unmarkText];
+        return;
+    }
+    if (!_marked.length) {
+        NSString *s = e.charactersIgnoringModifiers;
+        if (!s.length)
+            return;
+        unichar k = [s characterAtIndex:0];
+        if (e.modifierFlags & NSEventModifierFlagControl && k < 128) {
+            if (k == '?')
+                k = 127;
+            else
+                k = k == ' ' ? 0 : (k & 31);
+            uint8_t byte = k;
+            [_session send:[NSData dataWithBytes:&byte length:1]];
+            return;
+        }
+        uint32_t x, y;
+        BOOL app = xst_cursor(_grid, &x, &y) & 2;
+        NSDictionary *keys = @{
+            @(NSUpArrowFunctionKey) : @"A",
+            @(NSDownArrowFunctionKey) : @"B",
+            @(NSRightArrowFunctionKey) : @"C",
+            @(NSLeftArrowFunctionKey) : @"D",
+            @(NSHomeFunctionKey) : @"H",
+            @(NSEndFunctionKey) : @"F"
+        };
+        if (keys[@(k)]) {
+            [self sendText:[(app ? @"\033O" : @"\033[") stringByAppendingString:keys[@(k)]]];
+            return;
+        }
+        if (k == NSDeleteFunctionKey) {
+            [self sendText:@"\033[3~"];
+            return;
+        }
+    }
+    if (![self.inputContext handleEvent:e])
+        [self interpretKeyEvents:@[ e ]];
+}
+- (void)sendText:(NSString *)text {
+    [self returnToPrompt];
+    [_session send:[text dataUsingEncoding:NSUTF8StringEncoding]];
+}
+- (void)doCommandBySelector:(SEL)s {
+    if (s == @selector(insertNewline:) || s == @selector(insertLineBreak:))
+        [self sendText:@"\r"];
+    else if (s == @selector(deleteBackward:))
+        [self sendText:@"\177"];
+    else if (s == @selector(insertTab:))
+        [self sendText:@"\t"];
+    else if (s == @selector(cancelOperation:)) {
+        if (_marked.length) {
+            [self.inputContext discardMarkedText];
+            [self unmarkText];
+        } else
+            [self sendText:@"\033"];
+    }
+}
+- (BOOL)hasMarkedText {
+    return _marked.length > 0;
+}
+- (NSRange)markedRange {
+    return _marked.length ? NSMakeRange(0, _marked.length) : NSMakeRange(NSNotFound, 0);
+}
+- (NSRange)selectedRange {
+    return _marked.length ? _selection : NSMakeRange(0, 0);
+}
+- (void)setMarkedText:(id)s selectedRange:(NSRange)r replacementRange:(NSRange)unused {
+    _marked = [[s isKindOfClass:NSAttributedString.class] ? [s string] : s copy];
+    _selection = r;
+    [self.inputContext invalidateCharacterCoordinates];
+    [self resetBlink];
+}
+- (void)unmarkText {
+    _marked = @"";
+    _selection = NSMakeRange(0, 0);
+    [self resetBlink];
+}
+- (void)insertText:(id)s replacementRange:(NSRange)unused {
+    [self unmarkText];
+    [self sendText:[s isKindOfClass:NSAttributedString.class] ? [s string] : s];
+}
+- (NSArray *)validAttributesForMarkedText {
+    return @[];
+}
+- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)r actualRange:(NSRangePointer)a {
+    if (!_marked.length || r.location >= _marked.length)
+        return nil;
+    NSRange part = NSIntersectionRange(r, self.markedRange);
+    if (a)
+        *a = part;
+    return [[NSAttributedString alloc] initWithString:[_marked substringWithRange:part]];
+}
+- (NSUInteger)characterIndexForPoint:(NSPoint)p {
+    return NSNotFound;
+}
+- (NSRect)firstRectForCharacterRange:(NSRange)r actualRange:(NSRangePointer)a {
+    uint32_t x, y;
+    xst_cursor(_grid, &x, &y);
+    NSUInteger index = MIN(r.location, _marked.length);
+    CGFloat offset =
+        [[_marked substringToIndex:index] sizeWithAttributes:@{NSFontAttributeName : _font}].width;
+    NSRect rect = NSMakeRect(MIN(Pad + x * _cw + offset, self.bounds.size.width - Pad),
+                             self.bounds.size.height - Pad - (y + 1) * _ch, _cw, _ch);
+    if (a)
+        *a = NSMakeRange(index, 0);
+    return [self.window convertRectToScreen:[self convertRect:rect toView:nil]];
+}
+- (void)dealloc {
+    if (_blink)
+        dispatch_source_cancel(_blink);
+    [self releaseSurface];
+    xst_free(_grid);
+}
+@end

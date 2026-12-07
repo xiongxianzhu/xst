@@ -1,0 +1,1105 @@
+#import "XSTWindow.h"
+#import "Wallpaper.h"
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <CoreText/CoreText.h>
+#import "Shortcuts.h"
+#import "Language.h"
+#import "Settings.h"
+#import "Session.h"
+
+// One window-wide ground; sections gain a single, small step in brightness.
+static NSColor *SettingsSurface(BOOL raised) {
+    return
+        [NSColor colorWithName:nil
+               dynamicProvider:^NSColor *(NSAppearance *appearance) {
+                   BOOL dark = [[appearance
+                       bestMatchFromAppearancesWithNames:@[ NSAppearanceNameDarkAqua, NSAppearanceNameAqua ]]
+                       isEqual:NSAppearanceNameDarkAqua];
+                   if (dark)
+                       return raised ? XColor(@"#1B1C1E") : XColor(@"#101113");
+                   return raised ? XColor(@"#F4F5F6") : NSColor.windowBackgroundColor;
+               }];
+}
+
+static NSString *const RecommendedFamily = @"MesloLGS Nerd Font Mono";
+static NSString *const MesloDownload =
+    @"https://github.com/ryanoasis/nerd-fonts/releases/latest/download/Meslo.zip";
+
+@interface HexFieldCell : NSTextFieldCell
+@end
+@implementation HexFieldCell {
+    BOOL _positioningEditor;
+}
+- (NSRect)textFrame:(NSRect)rect {
+    CGFloat h = MIN(NSHeight(rect), ceil(self.font.ascender - self.font.descender + 2));
+    return NSMakeRect(NSMinX(rect) + 8, floor(NSMidY(rect) - h / 2), MAX(0, NSWidth(rect) - 16), h);
+}
+- (NSRect)drawingRectForBounds:(NSRect)bounds {
+    return [super drawingRectForBounds:_positioningEditor ? bounds : [self textFrame:bounds]];
+}
+- (void)selectWithFrame:(NSRect)frame inView:(NSView *)view editor:(NSText *)editor delegate:(id)delegate
+                  start:(NSInteger)start length:(NSInteger)length {
+    _positioningEditor = YES;
+    [super selectWithFrame:[self textFrame:frame] inView:view editor:editor delegate:delegate start:start length:length];
+    _positioningEditor = NO;
+}
+- (void)editWithFrame:(NSRect)frame inView:(NSView *)view editor:(NSText *)editor delegate:(id)delegate
+                event:(NSEvent *)event {
+    _positioningEditor = YES;
+    [super editWithFrame:[self textFrame:frame] inView:view editor:editor delegate:delegate event:event];
+    _positioningEditor = NO;
+}
+@end
+@interface HexField : NSTextField
+@end
+@implementation HexField
++ (Class)cellClass { return HexFieldCell.class; }
+- (BOOL)becomeFirstResponder {
+    BOOL accepted = [super becomeFirstResponder];
+    self.needsDisplay = YES;
+    return accepted;
+}
+- (void)textDidEndEditing:(NSNotification *)note {
+    [super textDidEndEditing:note];
+    self.needsDisplay = YES;
+}
+- (void)drawRect:(NSRect)dirty {
+    NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, .5, .5)
+                                                         xRadius:4 yRadius:4];
+    [NSColor.textBackgroundColor setFill];
+    [shape fill];
+    if (self.window.keyWindow && self.currentEditor && self.window.firstResponder == self.currentEditor) {
+        [NSColor.controlAccentColor setStroke];
+        shape.lineWidth = 1;
+        [shape stroke];
+    }
+    [super drawRect:dirty];
+}
+@end
+
+@interface SettingsWindow : XSTWindow
+@property(nonatomic, weak) NSTextField *hexField;
+@end
+@implementation SettingsWindow
+- (void)sendEvent:(NSEvent *)event {
+    NSTextField *field = self.hexField;
+    if (event.type == NSEventTypeLeftMouseDown && field.currentEditor &&
+        !NSPointInRect([field convertPoint:event.locationInWindow fromView:nil], field.visibleRect)) {
+        [self makeFirstResponder:nil];
+    }
+    [super sendEvent:event];
+}
+@end
+
+@interface PaletteChip : NSButton
+@property(nonatomic, strong) NSColor *swatch;
+@property(nonatomic) BOOL chosen;
+@end
+@implementation PaletteChip
+- (void)drawRect:(NSRect)dirty {
+    NSRect tile = NSInsetRect(self.bounds, 1, 1);
+    [self.swatch setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:tile xRadius:4 yRadius:4] fill];
+    if (!self.chosen) return;
+    NSColor *rgb = [self.swatch colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    CGFloat light = .2126 * rgb.redComponent + .7152 * rgb.greenComponent + .0722 * rgb.blueComponent;
+    [(light > .52 ? NSColor.blackColor : NSColor.whiteColor) setStroke];
+    NSBezierPath *tick = [NSBezierPath bezierPath];
+    CGFloat x = NSMidX(tile), y = NSMidY(tile), up = self.isFlipped ? -1 : 1;
+    [tick moveToPoint:NSMakePoint(x-5, y)];
+    [tick lineToPoint:NSMakePoint(x-1.5, y-3.5*up)];
+    [tick lineToPoint:NSMakePoint(x+5, y+4*up)];
+    tick.lineWidth = 1.8;
+    tick.lineCapStyle = NSLineCapStyleRound;
+    tick.lineJoinStyle = NSLineJoinStyleRound;
+    [tick stroke];
+}
+@end
+
+// Keep the navigation text on one grid, regardless of the SF Symbol's aspect ratio.
+@interface SidebarButton : NSButton
+@property(nonatomic) BOOL current;
+@property(nonatomic, strong) NSImage *symbol;
+@end
+@implementation SidebarButton
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)becomeFirstResponder {
+    BOOL accepted = [super becomeFirstResponder];
+    self.needsDisplay = YES;
+    return accepted;
+}
+- (BOOL)resignFirstResponder {
+    BOOL resigned = [super resignFirstResponder];
+    self.needsDisplay = YES;
+    return resigned;
+}
+- (void)drawRect:(NSRect)dirty {
+    BOOL focused = self.window.firstResponder == self;
+    if (self.current || focused || self.highlighted) {
+        CGFloat opacity = self.highlighted ? .22 : (focused ? .16 : .10);
+        [[NSColor.labelColor colorWithAlphaComponent:opacity] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:7 yRadius:7] fill];
+    }
+    NSColor *ink = self.current ? NSColor.labelColor : NSColor.secondaryLabelColor;
+    NSImageSymbolConfiguration *style = [NSImageSymbolConfiguration configurationWithPaletteColors:@[ ink ]];
+    NSImage *image = [self.symbol imageWithSymbolConfiguration:style];
+    CGFloat factor = MIN(17 / MAX(1, image.size.width), 17 / MAX(1, image.size.height));
+    NSSize size = NSMakeSize(image.size.width * factor, image.size.height * factor);
+    [image drawInRect:NSMakeRect(22 - size.width / 2, round((NSHeight(self.bounds) - size.height) / 2),
+                                 size.width, size.height)
+              fromRect:NSZeroRect
+             operation:NSCompositingOperationSourceOver
+              fraction:1
+        respectFlipped:YES
+                 hints:nil];
+    NSDictionary *attrs = @{NSFontAttributeName : self.font, NSForegroundColorAttributeName : ink};
+    CGFloat height = [self.title sizeWithAttributes:attrs].height;
+    [self.title drawAtPoint:NSMakePoint(40, round((NSHeight(self.bounds) - height) / 2))
+             withAttributes:attrs];
+}
+@end
+
+@interface SampleBox : NSBox
+@property(nonatomic, strong) Wallpaper *photo;
+@property(nonatomic) CGFloat strength;
+@end
+@implementation SampleBox
+- (void)drawRect:(NSRect)dirty {
+    [super drawRect:dirty];
+    [NSGraphicsContext saveGraphicsState];
+    [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:self.cornerRadius
+                                     yRadius:self.cornerRadius] addClip];
+    [self.photo drawInRect:self.bounds fraction:self.strength operation:NSCompositingOperationSourceOver];
+    [NSGraphicsContext restoreGraphicsState];
+}
+@end
+@interface SettingsDocument : NSView
+@end
+@implementation SettingsDocument
+- (BOOL)isFlipped {
+    return YES;
+}
+@end
+
+@interface Settings () <NSPopoverDelegate>
+@end
+@implementation Settings {
+    NSPopUpButton *_fonts, *_preset;
+    NSString *_presetMode;
+    Config *_config;
+    NSPopover *_palettePopover;
+    __weak NSColorWell *_paletteWell;
+    NSMutableArray<NSControl *> *_controls;
+    NSStackView *_section, *_content;
+    NSMutableArray<NSStackView *> *_sections;
+    NSMutableIndexSet *_loadedPages;
+    NSStackView *_navigation;
+    NSMutableArray<NSView *> *_pages;
+    NSView *_canvas;
+    NSScrollView *_scroll;
+    BOOL _fontsLoaded;
+    SampleBox *_sampleBox;
+    NSButton *_removePhoto;
+    NSTextField *_photoName, *_photoPercent;
+    NSTextField *_cursorHex;
+    NSTextField *_sample, *_samplePath, *_sampleBranch;
+    NSMutableDictionary<NSString *, NSButton *> *_keyButtons;
+    id _keyMonitor;
+    NSString *_recording;
+    NSMutableDictionary<NSString *, NSTextField *> *_hexValues;
+    NSMutableArray<NSButton *> *_navButtons;
+    NSTextField *_status, *_opacityLabel;
+}
+- (void)addPage:(NSString *)name symbol:(NSString *)symbol {
+    SidebarButton *button = [SidebarButton buttonWithTitle:name target:self action:@selector(choosePage:)];
+    button.focusRingType = NSFocusRingTypeNone;
+    button.symbol = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
+    button.alignment = NSTextAlignmentLeft;
+    button.bordered = NO;
+    button.tag = _pages.count;
+    button.wantsLayer = YES;
+    button.layer.cornerRadius = 6;
+    [button.widthAnchor constraintEqualToConstant:150].active = YES;
+    [button.heightAnchor constraintEqualToConstant:36].active = YES;
+    [_navigation addArrangedSubview:button];
+    [_navButtons addObject:button];
+    NSView *page = [NSView new];
+    page.frame = _canvas.bounds;
+    page.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [_canvas addSubview:page];
+    [_pages addObject:page];
+    _section = [NSStackView new];
+    [_sections addObject:_section];
+    _content = _section;
+    _section.orientation = NSUserInterfaceLayoutOrientationVertical;
+    _section.alignment = NSLayoutAttributeLeading;
+    _section.spacing = 8;
+    _section.translatesAutoresizingMaskIntoConstraints = NO;
+    [page addSubview:_section];
+    [NSLayoutConstraint activateConstraints:@[
+        [_section.topAnchor constraintEqualToAnchor:page.topAnchor constant:28],
+        [_section.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:32],
+        [_section.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-32]
+    ]];
+    NSTextField *heading = [NSTextField labelWithString:name];
+    heading.font = [NSFont systemFontOfSize:23 weight:NSFontWeightSemibold];
+    [_section addArrangedSubview:heading];
+    [_section setCustomSpacing:24 afterView:heading];
+}
+- (void)choosePage:(NSButton *)sender {
+    self.selectedPage = sender.tag;
+}
+- (void)setSelectedPage:(NSUInteger)index {
+    if (index >= _pages.count)
+        return;
+    [self cancelRecording];
+    NSButton *navigation = _navButtons[index];
+    self.window.initialFirstResponder = navigation;
+    [self.window makeFirstResponder:navigation];
+    _selectedPage = index;
+    if (![_loadedPages containsIndex:index]) {
+        [_loadedPages addIndex:index];
+        _section = _sections[index];
+        _content = _section;
+        switch (index) {
+        case 0:
+            [self buildAppearance];
+            break;
+        case 1:
+            [self buildColors];
+            break;
+        case 2:
+            [self buildTerminal];
+            break;
+        case SettingsPageAbout:
+            [self buildAbout];
+            break;
+        case SettingsPageShortcuts:
+            [self addShortcuts];
+            break;
+        }
+        [self refresh];
+    }
+    for (NSUInteger i = 0; i < _pages.count; i++) {
+        BOOL selected = i == index;
+        _pages[i].hidden = !selected;
+        NSButton *b = _navButtons[i];
+        b.font = [NSFont systemFontOfSize:13 weight:selected ? NSFontWeightSemibold : NSFontWeightRegular];
+        ((SidebarButton *)b).current = selected;
+        [b setNeedsDisplay:YES];
+        b.contentTintColor = selected ? NSColor.labelColor : NSColor.secondaryLabelColor;
+        [b setAccessibilityValue:selected ? @1 : @0];
+    }
+    [self resizeDocument:nil];
+    [_scroll.contentView scrollToPoint:NSZeroPoint];
+    [_scroll reflectScrolledClipView:_scroll.contentView];
+}
+- (void)resizeDocument:(NSNotification *)notification {
+    NSSize viewport = _scroll.contentSize;
+    [_canvas setFrameSize:NSMakeSize(viewport.width, NSHeight(_canvas.frame))];
+    [self.window.contentView layoutSubtreeIfNeeded];
+    CGFloat height = ceil(_sections[_selectedPage].fittingSize.height + 56);
+    [_canvas setFrameSize:NSMakeSize(viewport.width, MAX(viewport.height, height))];
+}
+- (void)showShortcuts {
+    self.selectedPage = SettingsPageShortcuts;
+}
+- (void)cancelRecording {
+    if (_keyMonitor) {
+        [NSEvent removeMonitor:_keyMonitor];
+        _keyMonitor = nil;
+    }
+    if (_recording) {
+        _recording = nil;
+        [self refresh];
+    }
+}
+- (void)windowLostFocus:(NSNotification *)n {
+    if (_cursorHex.currentEditor) [self.window makeFirstResponder:nil];
+    [self cancelRecording];
+}
+- (void)changeShortcut:(NSButton *)button {
+    [self cancelRecording];
+    _recording = button.identifier;
+    button.title = XText(@"请按键…", @"Press keys…");
+    _status.stringValue = XText(@"按下新组合键，Esc 取消。", @"Press the new shortcut, or Esc to cancel.");
+    __weak Settings *weak = self;
+    _keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                        handler:^NSEvent *(NSEvent *event) {
+                                                            Settings *panel = weak;
+                                                            if (!panel || !panel.window.keyWindow)
+                                                                return event;
+                                                            [panel recordKey:event];
+                                                            return nil;
+                                                        }];
+}
+- (void)recordKey:(NSEvent *)e {
+    if (!_recording)
+        return;
+    if (e.keyCode == 53) {
+        [self cancelRecording];
+        return;
+    }
+    NSUInteger flags = e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption |
+                                          NSEventModifierFlagControl | NSEventModifierFlagShift);
+    NSString *key = e.charactersIgnoringModifiers.lowercaseString ?: @"";
+    NSMutableDictionary *all = [(_config.values[@"shortcuts"] ?: @{}) mutableCopy];
+    NSDictionary *proposed = @{@"key" : key, @"modifiers" : @(flags)};
+    for (NSArray *cmd in XShortcutCommands()) {
+        if (![cmd[1] isEqual:_recording] && [XBinding(cmd, all) isEqual:proposed]) {
+            _status.stringValue =
+                [NSString stringWithFormat:XText(@"%@ 已用于「%@」。", @"%@ is assigned to %@."),
+                                           XKeyLabel(proposed), cmd[0]];
+            NSBeep();
+            return;
+        }
+    }
+    all[_recording] = proposed;
+    NSString *error = XBindingError(all);
+    if (error) {
+        _status.stringValue = error;
+        NSBeep();
+        return;
+    }
+    [_config setValueAt:@[ @"shortcuts" ] value:all];
+    [self cancelRecording];
+}
+- (void)resetShortcuts:(id)sender {
+    [self cancelRecording];
+    [_config setValueAt:@[ @"shortcuts" ] value:@{}];
+}
+- (void)addShortcuts {
+    _section.spacing = 3;
+    _keyButtons = [NSMutableDictionary dictionary];
+    NSArray *commands = XShortcutCommands();
+    for (NSString *group in @[ @"general", @"tabs", @"panes" ]) {
+        [self group:[group isEqual:@"general"]
+                        ? XText(@"窗口与应用", @"Window and application")
+                        : ([group isEqual:@"tabs"] ? XText(@"标签页", @"Tabs") : XText(@"分屏", @"Panes"))];
+        _content.spacing = 7;
+        for (NSArray *cmd in commands) {
+            NSString *act = cmd[1];
+            NSString *category =
+                [act containsString:@"Tab"]
+                    ? @"tabs"
+                    : ([act containsString:@"Pane"] || [act hasPrefix:@"split"] ? @"panes" : @"general");
+            if (![category isEqual:group])
+                continue;
+            NSButton *button =
+                [NSButton buttonWithTitle:XKeyLabel(XBinding(cmd, _config.values[@"shortcuts"]))
+                                   target:self
+                                   action:@selector(changeShortcut:)];
+            button.identifier = act;
+            button.controlSize = NSControlSizeSmall;
+            button.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightMedium];
+            [button.widthAnchor constraintEqualToConstant:96].active = YES;
+            [button setAccessibilityLabel:[NSString stringWithFormat:XText(@"更改%@的快捷键",
+                                                                           @"Change shortcut for %@"),
+                                                                     cmd[0]]];
+            _keyButtons[act] = button;
+            NSStackView *row = [NSStackView
+                stackViewWithViews:@[ [NSTextField labelWithString:cmd[0]], [NSView new], button ]];
+            [_content addArrangedSubview:row];
+            [row.widthAnchor constraintEqualToAnchor:_content.widthAnchor].active = YES;
+        }
+    }
+    NSButton *reset = [NSButton buttonWithTitle:XText(@"恢复默认快捷键", @"Restore Default Shortcuts")
+                                         target:self
+                                         action:@selector(resetShortcuts:)];
+    [_section addArrangedSubview:reset];
+}
+- (void)dealloc {
+    if (_keyMonitor)
+        [NSEvent removeMonitor:_keyMonitor];
+}
+- (void)group:(NSString *)name {
+    NSView *previous = _section.arrangedSubviews.lastObject;
+    if (previous)
+        [_section setCustomSpacing:24 afterView:previous];
+    NSTextField *label = [NSTextField labelWithString:name];
+    label.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+    label.textColor = NSColor.secondaryLabelColor;
+    [_section addArrangedSubview:label];
+    [_section setCustomSpacing:9 afterView:label];
+    NSBox *surface = [NSBox new];
+    surface.boxType = NSBoxCustom;
+    surface.titlePosition = NSNoTitle;
+    surface.borderWidth = 0;
+    surface.cornerRadius = 9;
+    surface.fillColor = SettingsSurface(YES);
+    surface.contentViewMargins = NSZeroSize;
+    [_section addArrangedSubview:surface];
+    [surface.widthAnchor constraintEqualToAnchor:_section.widthAnchor].active = YES;
+    _content = [NSStackView new];
+    _content.orientation = NSUserInterfaceLayoutOrientationVertical;
+    _content.alignment = NSLayoutAttributeLeading;
+    _content.spacing = 9;
+    _content.translatesAutoresizingMaskIntoConstraints = NO;
+    [surface.contentView addSubview:_content];
+    [NSLayoutConstraint activateConstraints:@[
+        [_content.topAnchor constraintEqualToAnchor:surface.contentView.topAnchor constant:16],
+        [_content.bottomAnchor constraintEqualToAnchor:surface.contentView.bottomAnchor constant:-16],
+        [_content.leadingAnchor constraintEqualToAnchor:surface.contentView.leadingAnchor constant:20],
+        [_content.trailingAnchor constraintEqualToAnchor:surface.contentView.trailingAnchor constant:-20]
+    ]];
+}
+- (void)row:(NSString *)label view:(NSView *)v {
+    NSTextField *l = [NSTextField labelWithString:label];
+    l.font = [NSFont systemFontOfSize:13 weight:NSFontWeightRegular];
+    [l.widthAnchor constraintEqualToConstant:128].active = YES;
+    NSStackView *row = [NSStackView stackViewWithViews:@[ l, v ]];
+    row.spacing = 8;
+    [_content addArrangedSubview:row];
+    [row.heightAnchor constraintGreaterThanOrEqualToConstant:34].active = YES;
+    if (label.length && [v isKindOfClass:NSControl.class])
+        [v setAccessibilityLabel:label];
+}
+- (void)switchRow:(NSString *)label key:(NSString *)key {
+    NSSwitch *toggle = [NSSwitch new];
+    // Scale the native switch in its own coordinate space. Some macOS versions
+    // report the regular intrinsic width even for a small NSSwitch.
+    NSSize nativeSize = toggle.intrinsicContentSize;
+    NSSize size = NSMakeSize(round(nativeSize.width * .75), round(nativeSize.height * .75));
+    NSView *container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height)];
+    container.boundsSize = nativeSize;
+    toggle.frame = container.bounds;
+    [container addSubview:toggle];
+    [container.widthAnchor constraintEqualToConstant:size.width].active = YES;
+    [container.heightAnchor constraintEqualToConstant:size.height].active = YES;
+    [toggle setAccessibilityLabel:label];
+    [self bind:toggle key:key];
+    [self row:label view:container];
+}
+- (void)addSample {
+    _sampleBox = [SampleBox new];
+    _sampleBox.photo = [Wallpaper new];
+    _sampleBox.boxType = NSBoxCustom;
+    _sampleBox.borderWidth = 0;
+    _sampleBox.titlePosition = NSNoTitle;
+    _sampleBox.cornerRadius = 8;
+    [_section addArrangedSubview:_sampleBox];
+    [_sampleBox.widthAnchor constraintEqualToAnchor:_section.widthAnchor].active = YES;
+    [_sampleBox.heightAnchor constraintEqualToConstant:116].active = YES;
+    _sample = [NSTextField labelWithString:@""];
+    _sample.maximumNumberOfLines = 3;
+    _sample.lineBreakMode = NSLineBreakByTruncatingTail;
+    _sample.translatesAutoresizingMaskIntoConstraints = NO;
+    [_sampleBox.contentView addSubview:_sample];
+    _samplePath = [NSTextField labelWithString:@"~/project"];
+    _sampleBranch = [NSTextField labelWithString:@"git · main"];
+    for (NSTextField *label in @[ _samplePath, _sampleBranch ]) {
+        label.translatesAutoresizingMaskIntoConstraints = NO;
+        label.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightMedium];
+        [_sampleBox.contentView addSubview:label];
+        [label.topAnchor constraintEqualToAnchor:_sampleBox.contentView.topAnchor constant:8].active = YES;
+    }
+    [_samplePath.leadingAnchor constraintEqualToAnchor:_sample.leadingAnchor].active = YES;
+    [_sampleBranch.trailingAnchor constraintEqualToAnchor:_sampleBox.contentView.trailingAnchor constant:-14]
+        .active = YES;
+    [NSLayoutConstraint activateConstraints:@[
+        [_sample.leadingAnchor constraintEqualToAnchor:_sampleBox.contentView.leadingAnchor constant:14],
+        [_sample.trailingAnchor constraintLessThanOrEqualToAnchor:_sampleBox.contentView.trailingAnchor
+                                                         constant:-8],
+        [_sample.centerYAnchor constraintEqualToAnchor:_sampleBox.contentView.centerYAnchor constant:12]
+    ]];
+    [_sample setAccessibilityLabel:XText(@"终端样式预览", @"Terminal style preview")];
+}
+- (void)updateSample {
+    NSDictionary *v = _config.values, *t = _config.colors, *f = v[@"font"];
+    CGFloat size = [f[@"size"] doubleValue];
+    NSFont *face = [NSFontManager.sharedFontManager fontWithFamily:f[@"family"]
+                                                            traits:NSFixedPitchFontMask
+                                                            weight:5
+                                                              size:size]
+                       ?: [NSFont monospacedSystemFontOfSize:size weight:NSFontWeightRegular];
+    NSString *prompt = @"❯ ";
+    NSString *line = [NSString stringWithFormat:@"%@ls\n文档/   src/   README.md\n%@", prompt, prompt];
+    NSColor *accent = XColor(t[@"accent"]);
+    _sampleBox.fillColor = [XColor(t[@"background"]) colorWithAlphaComponent:[v[@"opacity"] doubleValue]];
+    NSMutableAttributedString *sample = [[NSMutableAttributedString alloc]
+        initWithString:line
+            attributes:@{
+                NSFontAttributeName : face,
+                NSForegroundColorAttributeName : XColor(t[@"foreground"])
+            }];
+    [sample addAttribute:NSForegroundColorAttributeName value:accent range:NSMakeRange(0, 1)];
+    [sample addAttribute:NSForegroundColorAttributeName
+                   value:accent
+                   range:[line rangeOfString:@"❯" options:NSBackwardsSearch]];
+    NSString *shape = v[@"cursor"][@"shape"], *ink = v[@"cursor"][@"color"];
+    NSString *cursor = [shape isEqual:@"block"] ? @"▉" : ([shape isEqual:@"bar"] ? @"▏" : @"_");
+    [sample appendAttributedString:[[NSAttributedString alloc]
+                                       initWithString:cursor
+                                           attributes:@{
+                                               NSFontAttributeName : face,
+                                               NSForegroundColorAttributeName :
+                                                       [ink isEqual:@"accent"] ? accent : XColor(ink)
+                                           }]];
+    NSColor *fg = XColor(t[@"foreground"]);
+    _samplePath.textColor = [fg colorWithAlphaComponent:.72];
+    _sampleBranch.textColor = _samplePath.textColor;
+    [sample addAttribute:NSForegroundColorAttributeName
+                   value:XColor(t[@"ansi"][4])
+                   range:[line rangeOfString:@"文档/   src/"]];
+    _sample.attributedStringValue = sample;
+}
+- (void)bind:(NSControl *)c key:(NSString *)key {
+    c.identifier = key;
+    c.target = self;
+    c.action = @selector(edit:);
+    [_controls addObject:c];
+}
+- (void)popup:(NSString *)key label:(NSString *)label names:(NSArray *)names values:(NSArray *)values {
+    NSPopUpButton *p = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    for (NSUInteger i = 0; i < names.count; i++) {
+        [p addItemWithTitle:names[i]];
+        p.lastItem.representedObject = values[i];
+    }
+    [p.widthAnchor constraintEqualToConstant:[key isEqual:@"font.size"] ? 82 : 238].active = YES;
+    [self bind:p key:key];
+    [self row:label view:p];
+}
+- (NSColorWell *)well:(NSString *)key {
+    NSColorWell *well = [NSColorWell colorWellWithStyle:NSColorWellStyleMinimal];
+    [well.widthAnchor constraintEqualToConstant:38].active = YES;
+    well.pulldownTarget = self;
+    well.pulldownAction = @selector(showPalette:);
+    [self bind:well key:key];
+    return well;
+}
+- (void)showPalette:(NSColorWell *)well {
+    [_palettePopover close];
+    _paletteWell = well;
+    NSString *current = XHex(well.color);
+    // Keep the exact current color selectable alongside the preset shades.
+    NSArray *rows = @[
+        @[@"#FF9300", @"#FFFFFF", @"#D4D4D8", @"#A1A1AA", @"#71717A", @"#52525B", @"#27272A", @"#000000"],
+        @[@"#FECACA", @"#FED7AA", @"#FEF08A", @"#BBF7D0", @"#A5F3FC", @"#BFDBFE", @"#DDD6FE", @"#FBCFE8"],
+        @[@"#F87171", @"#FB923C", @"#FACC15", @"#4ADE80", @"#22D3EE", @"#60A5FA", @"#A78BFA", @"#F472B6"],
+        @[@"#DC2626", @"#EA580C", @"#CA8A04", @"#16A34A", @"#0891B2", @"#2563EB", @"#7C3AED", @"#DB2777"],
+        @[@"#7F1D1D", @"#7C2D12", @"#713F12", @"#14532D", @"#164E63", @"#1E3A8A", @"#4C1D95", @"#831843"]
+    ];
+    BOOL preset = NO;
+    for (NSArray *row in rows) if ([row containsObject:current]) preset = YES;
+    NSViewController *controller = [NSViewController new];
+    controller.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 232, 202)];
+    for (NSUInteger r = 0; r < rows.count; r++) {
+        for (NSUInteger col = 0; col < [rows[r] count]; col++) {
+            PaletteChip *chip = [[PaletteChip alloc] initWithFrame:NSMakeRect(12 + col*26, 164-r*27, 26, 26)];
+            NSString *hex = !preset && !r && !col ? current : rows[r][col];
+            chip.swatch = XColor(hex);
+            chip.chosen = [hex isEqual:current];
+            chip.bordered = NO;
+            chip.title = @"";
+            chip.toolTip = hex;
+            [chip setAccessibilityLabel:hex];
+            [chip setAccessibilityValue:@(chip.chosen)];
+            chip.target = self;
+            chip.action = @selector(chooseChip:);
+            [controller.view addSubview:chip];
+        }
+    }
+    NSButton *more = [NSButton buttonWithTitle:XText(@"更多颜色…", @"More Colors…") target:self action:@selector(openColorPanel:)];
+    more.frame = NSMakeRect(12, 10, 208, 28);
+    [controller.view addSubview:more];
+    _palettePopover = [NSPopover new];
+    _palettePopover.delegate = self;
+    _palettePopover.behavior = NSPopoverBehaviorTransient;
+    _palettePopover.contentViewController = controller;
+    [_palettePopover showRelativeToRect:well.bounds ofView:well preferredEdge:NSRectEdgeMinY];
+}
+- (void)popoverDidClose:(NSNotification *)note {
+    if (note.object == _palettePopover) {
+        _palettePopover = nil;
+        _paletteWell = nil;
+    }
+}
+- (void)chooseChip:(PaletteChip *)chip {
+    NSColorWell *well = _paletteWell;
+    well.color = chip.swatch;
+    [well sendAction:well.action to:well.target];
+    [_palettePopover close];
+}
+- (void)openColorPanel:(id)sender {
+    NSColorWell *well = _paletteWell;
+    [_palettePopover close];
+    [well activate:YES];
+    [NSColorPanel.sharedColorPanel orderFront:nil];
+}
+- (NSSet *)installedMonospaceFamilies {
+    // Filter font descriptors, without instantiating every installed font face.
+    NSDictionary *match = @{
+        (__bridge NSString *)
+        kCTFontTraitsAttribute : @{(__bridge NSString *)kCTFontSymbolicTrait : @(kCTFontMonoSpaceTrait)}
+    };
+    CTFontDescriptorRef query = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)match);
+    NSSet *required = [NSSet setWithObject:(__bridge NSString *)kCTFontTraitsAttribute];
+    NSArray *matches =
+        CFBridgingRelease(CTFontDescriptorCreateMatchingFontDescriptors(query, (__bridge CFSetRef)required));
+    CFRelease(query);
+    NSMutableSet *unique = [NSMutableSet set];
+    for (id desc in matches) {
+        NSString *family = CFBridgingRelease(
+            CTFontDescriptorCopyAttribute((__bridge CTFontDescriptorRef)desc, kCTFontFamilyNameAttribute));
+        if (family)
+            [unique addObject:family];
+    }
+    return unique;
+}
+- (void)fontsChanged:(NSNotification *)notification {
+    _fontsLoaded = NO;
+    [self selectFont];
+}
+- (void)reloadFonts:(NSNotification *)notification {
+    if (_fontsLoaded)
+        return;
+    _fontsLoaded = YES;
+    NSSet *installed = [self installedMonospaceFamilies];
+    [_fonts removeAllItems];
+    [_fonts addItemWithTitle:XText(@"系统等宽字体", @"System Monospace")];
+    _fonts.lastItem.representedObject = @"System Mono";
+    if ([installed containsObject:RecommendedFamily]) {
+        [_fonts addItemWithTitle:[RecommendedFamily
+                                     stringByAppendingString:XText(@"（推荐）", @" (Recommended)")]];
+        _fonts.lastItem.representedObject = RecommendedFamily;
+    } else {
+        [_fonts addItemWithTitle:XText(@"MesloLGS Nerd Font Mono（推荐）· 官方下载…",
+                                       @"MesloLGS Nerd Font Mono (Recommended) · Download…")];
+        _fonts.lastItem.toolTip = MesloDownload;
+        _fonts.lastItem.target = self;
+        _fonts.lastItem.action = @selector(downloadMeslo:);
+    }
+    for (NSString *family in
+         [installed.allObjects sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)]) {
+        if ([family isEqual:RecommendedFamily])
+            continue;
+        [_fonts addItemWithTitle:family];
+        _fonts.lastItem.representedObject = family;
+    }
+    [self selectFont];
+}
+- (void)selectFont {
+    if (!_fontsLoaded) {
+        NSString *family = _config.values[@"font"][@"family"];
+        if (![_fonts.selectedItem.representedObject isEqual:family]) {
+            [_fonts removeAllItems];
+            NSString *title =
+                [family isEqual:@"System Mono"] ? XText(@"系统等宽字体", @"System Monospace") : family;
+            if ([family isEqual:RecommendedFamily])
+                title = [title stringByAppendingString:XText(@"（推荐）", @" (Recommended)")];
+            [_fonts addItemWithTitle:title];
+            _fonts.lastItem.representedObject = family;
+        }
+        return;
+    }
+    NSInteger i = [_fonts indexOfItemWithRepresentedObject:_config.values[@"font"][@"family"]];
+    [_fonts selectItemAtIndex:i < 0 ? 0 : i];
+}
+- (void)downloadMeslo:(id)sender {
+    [self selectFont];
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:MesloDownload]];
+}
+- (void)buildAppearance {
+    [self addSample];
+    [self group:XText(@"文字", @"Typography")];
+    _fonts = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [self bind:_fonts key:@"font.family"];
+    [self row:XText(@"等宽字体", @"Font family") view:_fonts];
+    [_fonts.widthAnchor constraintEqualToConstant:275].active = YES;
+    [self selectFont];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(reloadFonts:)
+                                               name:NSPopUpButtonWillPopUpNotification
+                                             object:_fonts];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(fontsChanged:)
+                                               name:NSFontSetChangedNotification
+                                             object:nil];
+    NSMutableArray *sizes = [NSMutableArray array];
+    for (int i = 9; i <= 36; i++)
+        [sizes addObject:@(i).stringValue];
+    [self popup:@"font.size" label:XText(@"字号（pt）", @"Font size (pt)") names:sizes values:sizes];
+    [self group:XText(@"窗口", @"Window")];
+    NSSlider *slider = [NSSlider sliderWithValue:.94 minValue:.3 maxValue:1 target:nil action:NULL];
+    slider.continuous = YES;
+    [slider.widthAnchor constraintEqualToConstant:200].active = YES;
+    [self bind:slider key:@"opacity"];
+    _opacityLabel = [NSTextField labelWithString:@""];
+    [self row:XText(@"背景不透明度", @"Background opacity")
+         view:[NSStackView stackViewWithViews:@[ slider, _opacityLabel ]]];
+    [self popup:@"appearance"
+          label:XText(@"主题", @"Theme")
+          names:@[ XText(@"跟随系统", @"System Default"), XText(@"浅色", @"Light"), XText(@"深色", @"Dark") ]
+         values:@[ @"system", @"light", @"dark" ]];
+    NSButton *choose = [NSButton buttonWithTitle:XText(@"选择图片…", @"Choose Image…")
+                                          target:self
+                                          action:@selector(choosePhoto:)];
+    _removePhoto = [NSButton buttonWithTitle:XText(@"移除", @"Remove")
+                                      target:self
+                                      action:@selector(removePhoto:)];
+    _photoName = [NSTextField labelWithString:@""];
+    _photoName.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    _photoName.textColor = NSColor.secondaryLabelColor;
+    [_photoName.widthAnchor constraintLessThanOrEqualToConstant:115].active = YES;
+    [self row:XText(@"背景图片", @"Background image")
+         view:[NSStackView stackViewWithViews:@[ choose, _removePhoto, _photoName ]]];
+    NSSlider *strength = [NSSlider sliderWithValue:.22 minValue:0 maxValue:1 target:nil action:NULL];
+    [strength.widthAnchor constraintEqualToConstant:200].active = YES;
+    [self bind:strength key:@"backgroundImageOpacity"];
+    _photoPercent = [NSTextField labelWithString:@""];
+    [self row:XText(@"图片强度", @"Image opacity")
+         view:[NSStackView stackViewWithViews:@[ strength, _photoPercent ]]];
+    [self group:XText(@"输入光标", @"Text cursor")];
+    [self popup:@"cursor.shape"
+          label:XText(@"光标", @"Cursor")
+          names:@[ XText(@"方块", @"Block"), XText(@"竖线", @"Bar"), XText(@"下划线", @"Underline") ]
+         values:@[ @"block", @"bar", @"underline" ]];
+    _cursorHex = [HexField textFieldWithString:@""];
+    ((SettingsWindow *)self.window).hexField = _cursorHex;
+    _cursorHex.bordered = NO;
+    _cursorHex.bezeled = NO;
+    _cursorHex.drawsBackground = NO;
+    _cursorHex.focusRingType = NSFocusRingTypeNone;
+    _cursorHex.alignment = NSTextAlignmentCenter;
+    _cursorHex.font = [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular];
+    _cursorHex.placeholderString = @"#RRGGBB";
+    _cursorHex.target = self;
+    _cursorHex.action = @selector(saveCursorHex:);
+    [_cursorHex setAccessibilityLabel:XText(@"自定义光标色值", @"Custom cursor hex color")];
+    [_cursorHex.widthAnchor constraintEqualToConstant:120].active = YES;
+    [_cursorHex.heightAnchor constraintEqualToConstant:28].active = YES;
+    [self row:XText(@"光标颜色", @"Cursor color")
+         view:[NSStackView stackViewWithViews:@[ [self well:@"cursor.color"], _cursorHex ]]];
+    [self switchRow:XText(@"跟随强调色", @"Use accent color") key:@"cursor.follow"];
+    [self switchRow:XText(@"光标闪烁", @"Blink cursor") key:@"cursor.blink"];
+}
+- (void)buildColors {
+    [self group:XText(@"主题预设", @"Theme preset")];
+    _preset = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    _preset.target = self;
+    _preset.action = @selector(selectPreset:);
+    [self row:XText(@"配色方案", @"Color scheme") view:_preset];
+    [self group:XText(@"界面颜色", @"Interface colors")];
+    for (NSArray *pair in @[
+             @[ XText(@"背景", @"Background"), @"background" ],
+             @[ XText(@"正文", @"Foreground"), @"foreground" ], @[ XText(@"强调色", @"Accent"), @"accent" ]
+         ]) {
+        NSTextField *hex = [NSTextField labelWithString:@""];
+        hex.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
+        hex.textColor = NSColor.secondaryLabelColor;
+        _hexValues[pair[1]] = hex;
+        NSColorWell *swatch = [self well:[@"theme." stringByAppendingString:pair[1]]];
+        [swatch setAccessibilityLabel:pair[0]];
+        [self row:pair[0] view:[NSStackView stackViewWithViews:@[ hex, swatch ]]];
+    }
+    [self group:XText(@"ANSI 调色板", @"ANSI palette")];
+    for (int base = 0; base < 16; base += 8) {
+        NSMutableArray *wells = [NSMutableArray array];
+        for (int i = base; i < base + 8; i++) {
+            NSColorWell *well = [self well:[NSString stringWithFormat:@"ansi.%d", i]];
+            well.toolTip = [NSString stringWithFormat:@"ANSI %d", i];
+            [well setAccessibilityLabel:well.toolTip];
+            [wells addObject:well];
+        }
+        NSStackView *strip = [NSStackView stackViewWithViews:wells];
+        strip.spacing = 3;
+        [self row:base ? @"ANSI 8–15" : @"ANSI 0–7" view:strip];
+    }
+}
+- (void)buildAbout {
+    [self group:@"xst"];
+    NSBundle *bundle = NSBundle.mainBundle;
+    NSString *version = [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"dev";
+    NSButton *update = [NSButton buttonWithTitle:XText(@"检查更新…", @"Check for Updates…")
+                                          target:NSApp.delegate
+                                          action:@selector(updates:)];
+    [self row:XText(@"版本", @"Version")
+         view:[NSStackView stackViewWithViews:@[ [NSTextField labelWithString:version], update ]]];
+    NSString *url = @"https://github.com/xiongxianzhu/xst";
+    NSTextField *link =
+        [NSTextField labelWithAttributedString:[[NSAttributedString alloc]
+                                                   initWithString:url
+                                                       attributes:@{
+                                                           NSLinkAttributeName : [NSURL URLWithString:url],
+                                                           NSFontAttributeName : [NSFont systemFontOfSize:13]
+                                                       }]];
+    link.selectable = YES;
+    link.allowsEditingTextAttributes = YES;
+    link.toolTip = url;
+    [self row:@"GitHub" view:link];
+}
+- (void)buildTerminal {
+    [self group:XText(@"通用", @"General")];
+    [self popup:@"language"
+          label:XText(@"界面语言", @"Language")
+          names:@[ @"简体中文", @"English" ]
+         values:@[ @"zh-Hans", @"en" ]];
+    [self switchRow:XText(@"显示菜单栏图标", @"Show menu bar icon") key:@"menuBarExtra"];
+    NSArray *shells = XShells();
+    [self popup:@"shell"
+          label:XText(@"登录 shell", @"Login shell")
+          names:[@[ XText(@"跟随系统", @"System Default") ] arrayByAddingObjectsFromArray:shells]
+         values:[@[ @"" ] arrayByAddingObjectsFromArray:shells]];
+    NSTextField *hint = [NSTextField
+        labelWithString:XText(@"更换 shell 后，新建窗口时生效。", @"Shell changes apply to new windows.")];
+    hint.textColor = NSColor.secondaryLabelColor;
+    hint.font = [NSFont systemFontOfSize:12];
+    [self row:@"" view:hint];
+    [self group:XText(@"配置文件", @"Configuration file")];
+    NSTextField *path = [NSTextField wrappingLabelWithString:_config.fileURL.path];
+    path.selectable = YES;
+    path.toolTip = _config.fileURL.path;
+    path.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
+    [_content addArrangedSubview:path];
+    [path.widthAnchor constraintEqualToAnchor:_content.widthAnchor].active = YES;
+    NSButton *open = [NSButton buttonWithTitle:XText(@"打开配置文件…", @"Open Config File…")
+                                        target:_config
+                                        action:@selector(openFile)];
+    NSButton *folder = [NSButton buttonWithTitle:XText(@"打开所在目录", @"Show in Finder")
+                                          target:_config
+                                          action:@selector(openDirectory)];
+    open.image = [NSImage imageWithSystemSymbolName:@"doc.text" accessibilityDescription:nil];
+    folder.image = [NSImage imageWithSystemSymbolName:@"folder" accessibilityDescription:nil];
+    open.imagePosition = NSImageLeading;
+    folder.imagePosition = NSImageLeading;
+    NSStackView *actions = [NSStackView stackViewWithViews:@[ open, folder ]];
+    actions.spacing = 10;
+    [_content setCustomSpacing:12 afterView:path];
+    [_content addArrangedSubview:actions];
+}
+- (instancetype)initWithConfig:(Config *)cfg {
+    NSWindow *w = [[SettingsWindow alloc] initWithContentRect:NSMakeRect(0, 0, 776, 560)
+                                              styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                                        NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
+                                                backing:NSBackingStoreBuffered
+                                                  defer:NO];
+    if (!(self = [super initWithWindow:w]))
+        return nil;
+    _config = cfg;
+    _controls = [NSMutableArray array];
+    w.contentMinSize = NSMakeSize(736, 375);
+    w.collectionBehavior |= NSWindowCollectionBehaviorFullScreenNone;
+    w.title = XText(@"xst 设置", @"xst Settings");
+    [w center];
+    w.backgroundColor = SettingsSurface(NO);
+    w.titlebarAppearsTransparent = YES;
+    w.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    _hexValues = [NSMutableDictionary dictionary];
+    _sections = [NSMutableArray array];
+    _loadedPages = [NSMutableIndexSet indexSet];
+    _pages = [NSMutableArray array];
+    _navButtons = [NSMutableArray array];
+    NSView *rail = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 174, 560)];
+    rail.autoresizingMask = NSViewHeightSizable;
+    [w.contentView addSubview:rail];
+    NSImage *mark = [NSBundle.mainBundle imageForResource:@"MenuPromptTemplate"];
+    mark.template = YES;
+    NSImageView *logo = [NSImageView new];
+    logo.image = mark;
+    logo.contentTintColor = NSColor.labelColor;
+    logo.imageScaling = NSImageScaleProportionallyUpOrDown;
+    logo.frame = NSMakeRect(24, 504, 26, 26);
+    logo.autoresizingMask = NSViewMinYMargin;
+    [rail addSubview:logo];
+    NSTextField *brand = [NSTextField labelWithString:@"xst"];
+    brand.font = [NSFont systemFontOfSize:20 weight:NSFontWeightSemibold];
+    [brand sizeToFit];
+    [brand setFrameOrigin:NSMakePoint(59, round(NSMidY(logo.frame) - NSHeight(brand.frame) / 2))];
+    brand.autoresizingMask = NSViewMinYMargin;
+    [rail addSubview:brand];
+    _navigation = [NSStackView new];
+    _navigation.orientation = NSUserInterfaceLayoutOrientationVertical;
+    _navigation.spacing = 5;
+    _navigation.translatesAutoresizingMaskIntoConstraints = NO;
+    [rail addSubview:_navigation];
+    [NSLayoutConstraint activateConstraints:@[
+        [_navigation.topAnchor constraintEqualToAnchor:rail.topAnchor constant:76],
+        [_navigation.leadingAnchor constraintEqualToAnchor:rail.leadingAnchor constant:12]
+    ]];
+    _scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(174, 30, 602, 530)];
+    _scroll.autoresizingMask = NSViewHeightSizable | NSViewWidthSizable;
+    _scroll.drawsBackground = NO;
+    _scroll.hasVerticalScroller = YES;
+    _scroll.autohidesScrollers = YES;
+    _scroll.scrollerStyle = NSScrollerStyleOverlay;
+    _canvas = [[SettingsDocument alloc] initWithFrame:_scroll.bounds];
+    _scroll.documentView = _canvas;
+    [w.contentView addSubview:_scroll];
+    [self addPage:XText(@"外观", @"Appearance") symbol:@"circle.lefthalf.filled"];
+    [self addPage:XText(@"配色", @"Colors") symbol:@"swatchpalette"];
+    [self addPage:XText(@"终端", @"Terminal") symbol:@"terminal"];
+    [self addPage:XText(@"快捷键", @"Shortcuts") symbol:@"keyboard"];
+    [self addPage:XText(@"关于", @"About") symbol:@"info.circle"];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(windowLostFocus:)
+                                               name:NSWindowDidResignKeyNotification
+                                             object:w];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(resizeDocument:)
+                                               name:NSWindowDidResizeNotification object:w];
+    [self choosePage:_navButtons.firstObject];
+    _status = [NSTextField wrappingLabelWithString:@""];
+    _status.frame = NSMakeRect(192, 3, 488, 30);
+    _status.autoresizingMask = NSViewWidthSizable;
+    _status.textColor = NSColor.systemRedColor;
+    [w.contentView addSubview:_status];
+    [self refresh];
+    return self;
+}
+- (NSArray *)path:(NSString *)key {
+    NSArray *p = [key componentsSeparatedByString:@"."];
+    if ([p[0] isEqual:@"theme"])
+        return @[ _config.themeName, p[1] ];
+    if ([p[0] isEqual:@"ansi"])
+        return @[ _config.themeName, @"ansi" ];
+    if ([key isEqual:@"cursor.follow"])
+        return @[ @"cursor", @"color" ];
+    return p;
+}
+- (void)edit:(NSControl *)sender {
+    NSString *key = sender.identifier;
+    NSArray *path = [self path:key];
+    id value;
+    if ([sender isKindOfClass:NSPopUpButton.class]) {
+        value = ((NSPopUpButton *)sender).selectedItem.representedObject;
+        if (sender == _fonts && !value) {
+            [self downloadMeslo:sender];
+            return;
+        }
+        if ([key isEqual:@"font.size"])
+            value = @([value integerValue]);
+    } else if ([sender isKindOfClass:NSColorWell.class]) {
+        value = XHex(((NSColorWell *)sender).color);
+        if ([key hasPrefix:@"ansi."]) {
+            NSMutableArray *colors = [_config.colors[@"ansi"] mutableCopy];
+            colors[[key.pathExtension integerValue]] = value;
+            value = colors;
+        }
+    } else if ([key isEqual:@"cursor.follow"])
+        value = ((NSSwitch *)sender).state == NSControlStateValueOn ? @"accent" : _config.colors[@"accent"];
+    else if ([sender isKindOfClass:NSSwitch.class])
+        value = ((NSSwitch *)sender).state == NSControlStateValueOn ? @YES : @NO;
+    else
+        value = @(round(sender.doubleValue * 100) / 100);
+    [_config setValueAt:path value:value];
+}
+- (void)choosePhoto:(id)sender {
+    NSOpenPanel *picker = [NSOpenPanel openPanel];
+    picker.allowedContentTypes = @[ UTTypeImage ];
+    picker.canChooseFiles = YES;
+    picker.canChooseDirectories = NO;
+    picker.allowsMultipleSelection = NO;
+    [picker beginSheetModalForWindow:self.window
+                   completionHandler:^(NSModalResponse r) {
+                       if (r == NSModalResponseOK)
+                           [self->_config setValueAt:@[ @"backgroundImagePath" ] value:picker.URL.path];
+                   }];
+}
+- (void)removePhoto:(id)sender {
+    [_config setValueAt:@[ @"backgroundImagePath" ] value:@""];
+}
+- (void)saveCursorHex:(NSTextField *)field {
+    NSString *hex =
+        [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+            .uppercaseString;
+    if ([hex hasPrefix:@"#"])
+        hex = [hex substringFromIndex:1];
+    if (hex.length != 6 ||
+        [hex rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789ABCDEF"]
+                                         invertedSet]]
+                .location != NSNotFound) {
+        _status.stringValue =
+            XText(@"请输入六位色值，例如 #95D9C2。", @"Enter a six-digit hex color, such as #95D9C2.");
+        NSBeep();
+        return;
+    }
+    field.stringValue = [@"#" stringByAppendingString:hex];
+    [_config setValueAt:@[ @"cursor", @"color" ] value:field.stringValue];
+}
+- (void)selectPreset:(NSPopUpButton *)sender {
+    [_config setValueAt:@[ _config.themeName, @"preset" ] value:sender.selectedItem.representedObject];
+}
+- (void)refresh {
+    NSString *mode = _config.themeName;
+    if (_preset && ![_presetMode isEqual:mode]) {
+        _presetMode = [mode copy];
+        [_preset removeAllItems];
+        [_preset addItemWithTitle:XText(@"自定义", @"Custom")];
+        _preset.lastItem.representedObject = @"";
+        for (NSString *name in
+             [XThemePresets(mode).allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) {
+            [_preset addItemWithTitle:name];
+            _preset.lastItem.representedObject = name;
+        }
+    }
+    [_preset
+        selectItemAtIndex:[_preset indexOfItemWithRepresentedObject:_config.values[mode][@"preset"] ?: @""]];
+    for (NSControl *c in _controls) {
+        NSString *key = c.identifier;
+        if ([c isKindOfClass:NSSlider.class])
+            ((NSSlider *)c).trackFillColor = XColor(_config.colors[@"accent"]);
+        id value = _config.values;
+        for (NSString *k in [self path:key])
+            value = value[k];
+        if ([key hasPrefix:@"theme."])
+            value = _config.colors[key.pathExtension];
+        if ([key hasPrefix:@"ansi."])
+            value = _config.colors[@"ansi"];
+        if ([key isEqual:@"backgroundImageOpacity"]) {
+            value = value ?: @.22;
+            c.enabled = [_config.values[@"backgroundImagePath"] length] > 0;
+        }
+        if ([c isKindOfClass:NSPopUpButton.class]) {
+            NSPopUpButton *p = (id)c;
+            if ([key isEqual:@"font.size"])
+                value = [value stringValue];
+            if (p == _fonts)
+                [self selectFont];
+            else
+                [p selectItemAtIndex:[p indexOfItemWithRepresentedObject:value]];
+        } else if ([c isKindOfClass:NSColorWell.class]) {
+            if ([key hasPrefix:@"ansi."])
+                value = value[[key.pathExtension integerValue]];
+            if ([value isEqual:@"accent"])
+                value = _config.colors[@"accent"];
+            ((NSColorWell *)c).color = XColor(value);
+        } else if ([c isKindOfClass:NSSwitch.class]) {
+            BOOL on = [key isEqual:@"cursor.follow"] ? [value isEqual:@"accent"] : [value boolValue];
+            ((NSSwitch *)c).state = on ? NSControlStateValueOn : NSControlStateValueOff;
+        } else
+            c.doubleValue = [value doubleValue];
+    }
+    NSString *cursor = _config.values[@"cursor"][@"color"];
+    if (!_cursorHex.currentEditor)
+        _cursorHex.stringValue = [cursor isEqual:@"accent"] ? _config.colors[@"accent"] : cursor;
+    _opacityLabel.stringValue =
+        [NSString stringWithFormat:@"%.0f%%", [_config.values[@"opacity"] doubleValue] * 100];
+    for (NSString *key in _hexValues)
+        _hexValues[key].stringValue = _config.colors[key];
+    NSString *photo = _config.values[@"backgroundImagePath"] ?: @"";
+    _photoName.stringValue = photo.lastPathComponent ?: @"";
+    _photoName.toolTip = photo;
+    _removePhoto.enabled = photo.length > 0;
+    _sampleBox.strength = [(_config.values[@"backgroundImageOpacity"] ?: @.22) doubleValue];
+    _photoPercent.stringValue = [NSString stringWithFormat:@"%.0f%%", 100 * _sampleBox.strength];
+    __weak Settings *weak = self;
+    [_sampleBox.photo loadPath:photo
+                    pixelLimit:640
+                       changed:^{
+                           Settings *s = weak;
+                           if (s) {
+                               [s->_sampleBox setNeedsDisplay:YES];
+                               if (s->_sampleBox.photo.unavailable)
+                                   s->_photoName.stringValue = XText(@"图片不可用", @"Image unavailable");
+                           }
+                       }];
+    if (_sampleBox.photo.unavailable)
+        _photoName.stringValue = XText(@"图片不可用", @"Image unavailable");
+    [_sampleBox setNeedsDisplay:YES];
+    [self updateSample];
+    for (NSArray *cmd in XShortcutCommands())
+        if (![_recording isEqual:cmd[1]])
+            _keyButtons[cmd[1]].title = XKeyLabel(XBinding(cmd, _config.values[@"shortcuts"]));
+    if (!_recording)
+        _status.stringValue = _config.errorMessage ?: @"";
+}
+@end

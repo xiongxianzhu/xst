@@ -1,0 +1,68 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mode=${1:-run}
+case "$mode" in build|run|dmg|pkg) ;; *) echo '用法：scripts/macos.sh [build|run|dmg|pkg]' >&2; exit 2;; esac
+cargo build --locked --release
+bundle="$PWD/build/xst.app"
+contents="$bundle/Contents"
+mkdir -p "$contents/MacOS" "$contents/Resources/terminfo" build/xst.iconset
+cp apps/macos/Info.plist "$contents/Info.plist"
+if [[ -n "${XST_RELEASE_REPOSITORY:-}" ]]; then
+  [[ "$XST_RELEASE_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || { echo '更新仓库应为 owner/repo' >&2; exit 2; }
+  /usr/libexec/PlistBuddy -c "Set :XSTReleaseRepository $XST_RELEASE_REPOSITORY" "$contents/Info.plist"
+fi
+for size in 16 32 128 256 512; do
+  for factor in 1 2; do
+    suffix=''
+    if [[ $factor == 2 ]]; then suffix='@2x'; fi
+    dest="build/xst.iconset/icon_${size}x${size}${suffix}.png"
+    sips -s format png -z "$((size*factor))" "$((size*factor))" assets/xst.svg --out "$dest" >/dev/null
+  done
+done
+icon_hash=$(shasum -a 256 assets/xst.svg | cut -c1-16)
+icon="TerminalPrompt-$icon_hash.icns"
+iconutil -c icns build/xst.iconset -o "$contents/Resources/$icon"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIconFile $icon" "$contents/Info.plist"
+for previous in "$contents/Resources"/TerminalPrompt*.icns "$contents/Resources/xst.icns"; do
+  if [[ -f "$previous" && "$previous" != "$contents/Resources/$icon" ]]; then unlink "$previous"; fi
+done
+for scale in 1 2; do
+  suffix=''
+  if [[ $scale == 2 ]]; then suffix='@2x'; fi
+  sips -s format png -z "$((18*scale))" "$((18*scale))" assets/MenuPromptTemplate.svg \
+    --out "$contents/Resources/MenuPromptTemplate${suffix}.png" >/dev/null
+done
+tic -o "$contents/Resources/terminfo" apps/macos/xst.terminfo
+xcrun clang -Icrates/xst-core/include -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 \
+  apps/macos/{main,App,Config,Language,Session,SettingsProcess,Shortcuts,Terminal,Updates,Wallpaper,Workspace,XSTWindow}.m target/release/libxst_core.a -framework MetalKit -framework Metal -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa \
+  -framework QuartzCore -framework CoreText -framework CoreGraphics -o "$contents/MacOS/xst"
+helper="$contents/Helpers/xst-settings.app"
+mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
+cp "$contents/Info.plist" "$helper/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier com.quwei.xst.settings' -c 'Set :CFBundleExecutable xst-settings' -c 'Set :CFBundleName xst Settings' -c 'Delete :CFBundleIconFile' -c 'Add :LSUIElement bool true' "$helper/Contents/Info.plist"
+cp "$contents"/Resources/MenuPromptTemplate*.png "$helper/Contents/Resources/"
+xcrun clang -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 -Iapps/macos \
+  apps/macos/settings-helper/main.m apps/macos/{Settings,Config,Language,Shortcuts,Session,Wallpaper,XSTWindow}.m \
+  -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa -framework CoreText -framework QuartzCore -o "$helper/Contents/MacOS/xst-settings"
+codesign --force --sign - "$helper"
+codesign --force --sign - "$bundle"
+echo "$bundle"
+if [[ $mode == run ]]; then open "$bundle"; fi
+
+if [[ $mode == pkg ]]; then python3 scripts/package-macos.py "$bundle"; fi
+
+if [[ $mode == dmg ]]; then
+  version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$contents/Info.plist")
+  arch=$(lipo -archs "$contents/MacOS/xst")
+  stage=$(mktemp -d "$PWD/build/.dmg.XXXXXX")
+  trap 'rm -rf "$stage"' EXIT
+  mkdir "$stage/payload"
+  ditto "$bundle" "$stage/payload/xst.app"
+  ln -s /Applications "$stage/payload/Applications"
+  image="build/xst-$version-$arch.dmg"
+  hdiutil create -quiet -format UDZO -volname "xst $version" -srcfolder "$stage/payload" "$stage/installer.dmg"
+  hdiutil verify -quiet "$stage/installer.dmg"
+  mv "$stage/installer.dmg" "$image"
+  echo "$PWD/$image"
+fi

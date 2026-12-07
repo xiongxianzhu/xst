@@ -1,0 +1,244 @@
+#import "Session.h"
+#import <util.h>
+#import <libproc.h>
+#import <sys/ioctl.h>
+#import <sys/sysctl.h>
+#import <pwd.h>
+#import <sys/wait.h>
+#import <fcntl.h>
+#import <poll.h>
+#import <signal.h>
+#import <stdatomic.h>
+
+NSArray *XShells(void) {
+    NSMutableArray *paths = [NSMutableArray array];
+    setusershell();
+    const char *p;
+    while ((p = getusershell()))
+        if (!access(p, X_OK))
+            [paths addObject:@(p)];
+    endusershell();
+    return paths;
+}
+NSString *XDefaultShell(void) {
+    struct passwd *pw = getpwuid(getuid());
+    return pw && pw->pw_shell[0] && !access(pw->pw_shell, X_OK) ? @(pw->pw_shell) : @"/bin/zsh";
+}
+@implementation Session {
+    int _master;
+    pid_t _pid;
+    dispatch_source_t _reader;
+    dispatch_queue_t _writer;
+    atomic_bool _closed;
+}
+- (instancetype)init {
+    if ((self = [super init])) {
+        _master = -1;
+        _writer = dispatch_queue_create("xst.pty.write", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+- (NSString *)start:(NSString *)shell cols:(int)cols rows:(int)rows {
+    NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+    env[@"TERM"] = @"xst";
+    env[@"COLORTERM"] = @"truecolor";
+    env[@"SHELL"] = shell;
+    env[@"TERM_PROGRAM"] = @"xst";
+    env[@"TERM_PROGRAM_VERSION"] =
+        [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"dev";
+    if (!env[@"LANG"])
+        env[@"LANG"] = @"en_US.UTF-8";
+    NSString *ti = [NSBundle.mainBundle pathForResource:@"terminfo" ofType:nil];
+    if (ti)
+        env[@"TERMINFO"] = ti;
+    char **envp = calloc(env.count + 1, sizeof(char *));
+    NSUInteger i = 0;
+    for (NSString *k in env)
+        envp[i++] = strdup([[NSString stringWithFormat:@"%@=%@", k, env[k]] UTF8String]);
+    char *path = strdup(shell.fileSystemRepresentation),
+         *home = strdup(NSHomeDirectory().fileSystemRepresentation);
+    char *name = strdup([[@"-" stringByAppendingString:shell.lastPathComponent] UTF8String]);
+    struct winsize sz = {.ws_row = rows, .ws_col = cols};
+    _pid = forkpty(&_master, NULL, NULL, &sz);
+    int saved = errno;
+    if (_pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+        char *argv[] = {name, "-i", NULL};
+        if (chdir(home) == 0)
+            execve(path, argv, envp);
+        const char msg[] = "xst: could not start the shell\r\n";
+        write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        _exit(127);
+    }
+    for (i = 0; envp[i]; i++)
+        free(envp[i]);
+    free(envp);
+    free(path);
+    free(home);
+    free(name);
+    if (_pid < 0)
+        return @(strerror(saved));
+    fcntl(_master, F_SETFD, FD_CLOEXEC);
+    fcntl(_master, F_SETFL, fcntl(_master, F_GETFL) | O_NONBLOCK);
+    int fd = dup(_master);
+    if (fd < 0) {
+        NSString *error = @(strerror(errno));
+        [self stop];
+        return error;
+    }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    _reader = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0,
+                                     dispatch_queue_create("xst.pty.read", DISPATCH_QUEUE_SERIAL));
+    __weak Session *weak = self;
+    dispatch_source_set_event_handler(_reader, ^{
+        char buf[32768];
+        NSMutableData *chunk = [NSMutableData data];
+        BOOL ended = NO;
+        while (chunk.length < 256 * 1024) {
+            ssize_t n = read(fd, buf, sizeof(buf));
+            if (n > 0) {
+                [chunk appendBytes:buf length:n];
+                continue;
+            }
+            if (n < 0 && errno == EINTR)
+                continue;
+            ended = n == 0 || errno != EAGAIN;
+            break;
+        }
+        if (!chunk.length && !ended)
+            return;
+        // At most one pending batch. Backpressure never drops shell bytes.
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            Session *s = weak;
+            if (!s || atomic_load(&s->_closed))
+                return;
+            if (chunk.length) {
+                if (s.output)
+                    s.output(chunk);
+            }
+            if (ended) {
+                [s stop];
+                if (s.ended)
+                    s.ended();
+            }
+        });
+    });
+    dispatch_source_set_cancel_handler(_reader, ^{
+        close(fd);
+    });
+    dispatch_resume(_reader);
+    return nil;
+}
+- (pid_t)foregroundSSH {
+    pid_t pid = _master >= 0 ? tcgetpgrp(_master) : -1;
+    char name[PROC_PIDPATHINFO_MAXSIZE];
+    return pid > 0 && proc_name(pid, name, sizeof(name)) > 0 && !strcmp(name, "ssh") ? pid : 0;
+}
+- (NSString *)sshDestinationForPID:(pid_t)pid {
+    int mib[] = { CTL_KERN, KERN_PROCARGS2, pid };
+    size_t size = 0;
+    if (sysctl(mib, 3, NULL, &size, NULL, 0) || size <= sizeof(int) || size > 4 * 1024 * 1024)
+        return nil;
+    NSMutableData *buffer = [NSMutableData dataWithLength:size];
+    if (sysctl(mib, 3, buffer.mutableBytes, &size, NULL, 0) || size <= sizeof(int))
+        return nil;
+    int argc;
+    memcpy(&argc, buffer.bytes, sizeof(argc));
+    const char *end = (const char *)buffer.bytes + size;
+    const char *p = (const char *)buffer.bytes + sizeof(argc);
+    p += strnlen(p, end - p);
+    while (p < end && !*p) p++;
+    BOOL skip = NO, options = YES;
+    for (int i = 0; i < argc && p < end; i++) {
+        size_t n = strnlen(p, end - p);
+        if (n == (size_t)(end - p)) break;
+        const char *arg = p;
+        p += n + 1;
+        if (!i || skip) { skip = NO; continue; }
+        if (options && !strcmp(arg, "--")) { options = NO; continue; }
+        if (options && *arg == '-') {
+            const char *value = strpbrk(arg + 1, "BbcDEeFIiJLlmOoPpQRSWw");
+            skip = value && !value[1];
+            continue;
+        }
+        NSString *dest = [[NSString alloc] initWithBytes:arg length:n encoding:NSUTF8StringEncoding];
+        if ([dest hasPrefix:@"ssh://"]) return [NSURL URLWithString:dest].host;
+        NSString *host = [dest componentsSeparatedByString:@"@"].lastObject;
+        NSCharacterSet *valid = [NSCharacterSet characterSetWithCharactersInString:
+            @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-:[]%"];
+        return host.length && host.length <= 255 && [host rangeOfCharacterFromSet:valid.invertedSet].location == NSNotFound ? host : nil;
+    }
+    return nil;
+}
+- (NSString *)workingDirectory {
+    struct proc_vnodepathinfo info;
+    if (_pid <= 0 || proc_pidinfo(_pid, PROC_PIDVNODEPATHINFO, 0, &info, sizeof(info)) != sizeof(info))
+        return nil;
+    const char *path = info.pvi_cdir.vip_path;
+    size_t n = strnlen(path, sizeof(info.pvi_cdir.vip_path));
+    return n ? [NSFileManager.defaultManager stringWithFileSystemRepresentation:path length:n] : nil;
+}
+- (void)send:(NSData *)bytes {
+    if (!bytes.length || _master < 0)
+        return;
+    int fd = dup(_master);
+    if (fd < 0)
+        return;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    dispatch_async(_writer, ^{
+        NSUInteger off = 0;
+        while (off < bytes.length && !atomic_load(&self->_closed)) {
+            ssize_t n = write(fd, (const char *)bytes.bytes + off, bytes.length - off);
+            if (n > 0)
+                off += n;
+            else if (n < 0 && errno == EINTR)
+                continue;
+            else if (n < 0 && errno == EAGAIN) {
+                struct pollfd p = {fd, POLLOUT, 0};
+                poll(&p, 1, 50);
+            } else
+                break;
+        }
+        close(fd);
+    });
+}
+- (void)resizeCols:(int)cols rows:(int)rows {
+    struct winsize sz = {.ws_row = rows, .ws_col = cols};
+    if (_master >= 0)
+        ioctl(_master, TIOCSWINSZ, &sz);
+}
+- (void)stop {
+    if (atomic_exchange(&_closed, true))
+        return;
+    if (_reader) {
+        dispatch_source_cancel(_reader);
+        _reader = nil;
+    }
+    if (_master >= 0) {
+        pid_t group = tcgetpgrp(_master);
+        if (group > 0 && _pid > 0 && getsid(group) == _pid)
+            kill(-group, SIGHUP);
+        close(_master);
+        _master = -1;
+    }
+    if (_pid > 0) {
+        pid_t child = _pid;
+        _pid = 0;
+        kill(child, SIGHUP);
+        // Closing the last PTY descriptor can require the read handler to
+        // finish on the main queue. Reaping here synchronously can deadlock.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            for (int i = 0; i < 25; i++) {
+                pid_t r = waitpid(child, NULL, WNOHANG);
+                if (r == child || (r < 0 && errno == ECHILD))
+                    return;
+                usleep(10000);
+            }
+            kill(child, SIGKILL);
+            while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
+            }
+        });
+    }
+}
+@end

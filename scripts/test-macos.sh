@@ -1,0 +1,9 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+scripts/macos.sh build
+xcrun clang -Icrates/xst-core/include -fobjc-arc -O1 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 -Iapps/macos \
+  apps/macos/tests/macos.m apps/macos/{App,Terminal,Config,Session,Settings,SettingsProcess,Updates,Language,Shortcuts,Wallpaper,Workspace,XSTWindow}.m target/release/libxst_core.a \
+  -framework MetalKit -framework Metal -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa -framework CoreText -framework CoreGraphics \
+  -framework QuartzCore -o build/test-macos
+TERMINFO="$PWD/build/xst.app/Contents/Resources/terminfo" build/test-macos

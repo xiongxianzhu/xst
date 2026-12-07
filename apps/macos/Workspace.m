@@ -1,0 +1,742 @@
+#import <malloc/malloc.h>
+#import "Shortcuts.h"
+#import "Language.h"
+#import "Workspace.h"
+
+// Both tab-strip actions share a circular hover treatment and a larger hit area.
+@interface TabIconButton : NSButton
+@property(nonatomic) BOOL closeIcon;
+@end
+@implementation TabIconButton {
+    NSTrackingArea *_area;
+    BOOL _over;
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_area)
+        [self removeTrackingArea:_area];
+    _area = [[NSTrackingArea alloc]
+        initWithRect:NSZeroRect
+             options:NSTrackingActiveInActiveApp | NSTrackingMouseEnteredAndExited | NSTrackingInVisibleRect
+               owner:self
+            userInfo:nil];
+    [self addTrackingArea:_area];
+    _over = self.window && NSPointInRect([self convertPoint:self.window.mouseLocationOutsideOfEventStream
+                                                   fromView:nil],
+                                         self.visibleRect);
+    [self setNeedsDisplay:YES];
+}
+- (void)mouseEntered:(NSEvent *)event {
+    _over = YES;
+    [self setNeedsDisplay:YES];
+}
+- (void)mouseExited:(NSEvent *)event {
+    _over = NO;
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirty {
+    if (_over && NSApp.active) {
+        CGFloat size = self.closeIcon ? 20 : 28;
+        NSRect circle =
+            NSMakeRect(NSMidX(self.bounds) - size / 2, NSMidY(self.bounds) - size / 2, size, size);
+        NSColor *ink = self.contentTintColor ?: NSColor.labelColor;
+        [[ink colorWithAlphaComponent:self.highlighted ? .22 : .16] setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:circle] fill];
+    }
+    [super drawRect:dirty];
+}
+@end
+
+@interface TabButton : NSButton
+@property(nonatomic, copy) void (^rename)(void);
+@property(nonatomic, copy) void (^drop)(void);
+@property(nonatomic, copy) void (^closeTab)(void);
+@property(nonatomic, strong) NSButton *closeButton;
+@property(nonatomic) BOOL current, editing;
+@property(nonatomic) NSRect slot;
+@property(nonatomic, copy) NSString *hint;
+@property(nonatomic, strong) NSColor *ink, *ground, *accent;
+@property(nonatomic, copy) void (^reorder)(NSEvent *);
+@end
+@implementation TabButton {
+    CGFloat _mouseDownX, _dragOffset;
+    BOOL _tracking, _dragging, _hover;
+    NSTrackingArea *_hoverArea;
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_hoverArea)
+        [self removeTrackingArea:_hoverArea];
+    _hoverArea = [[NSTrackingArea alloc]
+        initWithRect:NSZeroRect
+             options:NSTrackingActiveInActiveApp | NSTrackingMouseEnteredAndExited | NSTrackingInVisibleRect
+               owner:self
+            userInfo:nil];
+    [self addTrackingArea:_hoverArea];
+    _hover = self.window && NSApp.active &&
+             NSPointInRect([self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil],
+                           self.visibleRect);
+    [self updateCloseButton];
+    [self setNeedsDisplay:YES];
+}
+- (void)mouseEntered:(NSEvent *)event {
+    _hover = YES;
+    [self updateCloseButton];
+    [self setNeedsDisplay:YES];
+}
+- (void)mouseExited:(NSEvent *)event {
+    _hover = NO;
+    [self updateCloseButton];
+    [self setNeedsDisplay:YES];
+}
+- (void)updateCloseButton {
+    self.closeButton.hidden = self.editing || !_hover || _dragging || !NSApp.active;
+}
+- (NSView *)hitTest:(NSPoint)point {
+    if (!self.closeButton.hidden &&
+        NSPointInRect([self convertPoint:point fromView:self.superview], self.closeButton.frame))
+        return self.closeButton;
+    return [super hitTest:point];
+}
+- (void)closeFromButton:(id)sender {
+    self.closeTab();
+}
+- (void)drawRect:(NSRect)dirty {
+    NSRect r = NSInsetRect(self.bounds, 0, 1);
+    if (_hover && NSApp.active) {
+        NSColor *fill = [self.ground blendedColorWithFraction:_dragging ? .27 : .15 ofColor:self.ink];
+        [fill setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:r xRadius:6 yRadius:6] fill];
+    }
+    if (self.current) {
+        [self.accent setFill];
+        NSRectFill(NSMakeRect(NSMinX(r), self.isFlipped ? NSMaxY(r) - 2 : NSMinY(r), NSWidth(r), 2));
+    }
+    if (_dragging) {
+        [self.accent setStroke];
+        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(r, 1, 1) xRadius:5 yRadius:5] stroke];
+    }
+    if (self.editing)
+        return;
+    NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+    style.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSColor *color = self.ink;
+    NSDictionary *attrs = @{
+        NSFontAttributeName : self.font,
+        NSForegroundColorAttributeName : color,
+        NSParagraphStyleAttributeName : style
+    };
+    CGFloat hintWidth = 0;
+    if (self.hint.length) {
+        NSDictionary *small = @{
+            NSFontAttributeName : [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName : color
+        };
+        NSSize size = [self.hint sizeWithAttributes:small];
+        hintWidth = ceil(size.width) + 8;
+        if (self.closeButton.hidden)
+            [self.hint drawAtPoint:NSMakePoint(NSWidth(r) - 12 - size.width,
+                                               round((NSHeight(self.bounds) - size.height) / 2))
+                    withAttributes:small];
+    }
+    hintWidth = MAX(19, hintWidth);
+    style.alignment = NSTextAlignmentCenter;
+    CGFloat h = ceil([self.title sizeWithAttributes:attrs].height);
+    [self.title drawInRect:NSMakeRect(12 + hintWidth, floor((NSHeight(r) - h) / 2) + 1,
+                                      MAX(0, NSWidth(r) - 2 * (12 + hintWidth)), h)
+            withAttributes:attrs];
+}
+- (CGFloat)dragOffset {
+    return _dragOffset;
+}
+- (BOOL)mouseDownCanMoveWindow {
+    return NO;
+}
+- (void)mouseDown:(NSEvent *)event {
+    _dragOffset = [self convertPoint:event.locationInWindow fromView:nil].x;
+    _mouseDownX = event.locationInWindow.x;
+    _tracking = event.clickCount == 1;
+    _dragging = NO;
+    [self sendAction:self.action to:self.target];
+    if (event.clickCount == 2)
+        self.rename();
+}
+- (void)mouseDragged:(NSEvent *)event {
+    if (!_tracking)
+        return;
+    if (!_dragging && fabs(event.locationInWindow.x - _mouseDownX) < 4)
+        return;
+    _dragging = YES;
+    [self updateCloseButton];
+    [self autoscroll:event];
+    self.reorder(event);
+    [self setNeedsDisplay:YES];
+}
+- (void)mouseUp:(NSEvent *)event {
+    _tracking = NO;
+    if (_dragging) {
+        _dragging = NO;
+        self.drop();
+        [self updateCloseButton];
+        [self setNeedsDisplay:YES];
+    }
+}
+@end
+
+@interface SessionTab : NSObject
+@property(nonatomic, copy) NSString *name, *directory, *directoryLabel;
+@property(nonatomic) BOOL needsDirectoryCheck;
+@property(nonatomic, strong) TabButton *button;
+@property(nonatomic) BOOL renamed;
+@property(nonatomic, strong) NSView *root;
+@property(nonatomic, strong) Terminal *active;
+@end
+@implementation SessionTab
+@end
+
+static NSArray<Terminal *> *Leaves(NSView *node) {
+    if ([node isKindOfClass:Terminal.class])
+        return @[ (Terminal *)node ];
+    NSMutableArray *panes = [NSMutableArray array];
+    for (NSView *child in node.subviews)
+        [panes addObjectsFromArray:Leaves(child)];
+    return panes;
+}
+
+@interface Workspace () <NSTextFieldDelegate>
+@end
+@implementation Workspace {
+    SessionTab *_editingTab;
+    NSTextField *_titleField;
+    Config *_config;
+    NSString *_shell;
+    NSMutableArray<SessionTab *> *_tabs;
+    SessionTab *_current;
+    NSView *_body, *_buttons;
+    NSScrollView *_strip;
+    SessionTab *_dragTab;
+    NSBox *_dropMark;
+    NSButton *_add;
+}
+- (instancetype)initWithConfig:(Config *)config shell:(NSString *)shell {
+    if (!(self = [super initWithFrame:NSMakeRect(0, 0, 840, 480)]))
+        return nil;
+    _config = config;
+    _shell = [shell copy];
+    _tabs = [NSMutableArray array];
+    _body = [NSView new];
+    [self addSubview:_body];
+    _strip = [NSScrollView new];
+    _strip.drawsBackground = NO;
+    _strip.borderType = NSNoBorder;
+    _buttons = [NSView new];
+    _strip.documentView = _buttons;
+    [self addSubview:_strip];
+    _add = [TabIconButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"plus"
+                                                    accessibilityDescription:nil]
+                                   target:self
+                                   action:@selector(newTab:)];
+    _add.bordered = NO;
+    [self addSubview:_add];
+    return self;
+}
+- (void)layout {
+    [super layout];
+    CGFloat bar = _strip.hidden ? 0 : 38;
+    _body.frame = NSMakeRect(0, 0, self.bounds.size.width, MAX(0, self.bounds.size.height - bar));
+    _strip.frame = NSMakeRect(0, NSMaxY(_body.frame), MAX(0, self.bounds.size.width - 42), bar);
+    _add.frame = NSMakeRect(NSMaxX(_strip.frame) + 3, NSMaxY(_body.frame) + 3, 32, 32);
+    [self layoutTabFrames];
+    _current.root.frame = _body.bounds;
+}
+- (void)refreshTabs {
+    _strip.hidden = _tabs.count < 2 && !_current.renamed && !_editingTab;
+    _add.hidden = _strip.hidden;
+    _add.contentTintColor = XColor(_config.colors[@"foreground"]);
+    _add.toolTip = XText(@"新标签页", @"New Tab");
+    [_add setAccessibilityLabel:_add.toolTip];
+    NSArray *jumps = XTabJumpCommands();
+    for (SessionTab *tab in _tabs) {
+        TabButton *b = tab.button;
+        if (!b) {
+            b = [TabButton buttonWithTitle:tab.name target:self action:@selector(clickTab:)];
+            tab.button = b;
+            b.closeButton = [TabIconButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"xmark"
+                                                                     accessibilityDescription:nil]
+                                                    target:b
+                                                    action:@selector(closeFromButton:)];
+            b.closeButton.bordered = NO;
+            b.closeButton.hidden = YES;
+            ((TabIconButton *)b.closeButton).closeIcon = YES;
+            b.closeButton.image = [b.closeButton.image
+                imageWithSymbolConfiguration:[NSImageSymbolConfiguration
+                                                 configurationWithPointSize:10
+                                                                     weight:NSFontWeightSemibold]];
+            [b addSubview:b.closeButton];
+            __weak Workspace *workspace = self;
+            __weak SessionTab *owner = tab;
+            b.closeTab = ^{
+                [workspace removeTab:owner];
+            };
+            b.drop = ^{
+                [workspace endDrag];
+            };
+            b.rename = ^{
+                [workspace renameTab:nil];
+            };
+            b.reorder = ^(NSEvent *event) {
+                [workspace reorderTab:owner atEvent:event];
+            };
+            [_buttons addSubview:b];
+        }
+        b.title = tab.name;
+        NSString *closeTitle =
+            [NSString stringWithFormat:XText(@"关闭标签页“%@”", @"Close tab “%@”"), tab.name];
+        b.closeButton.toolTip = closeTitle;
+        [b.closeButton setAccessibilityLabel:closeTitle];
+        b.closeButton.contentTintColor = XColor(_config.colors[@"foreground"]);
+        b.bordered = NO;
+        b.current = (tab == _current);
+        b.ink = XColor(_config.colors[@"foreground"]);
+        b.ground = XColor(_config.colors[@"background"]);
+        b.accent = XColor(_config.colors[@"accent"]);
+        b.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+        b.tag = [_tabs indexOfObject:tab];
+        b.toolTip = tab.directory ?: tab.name;
+        [b setAccessibilityValue:@(b.current)];
+        NSInteger index = b.tag;
+        NSArray *jump = index < 8 ? jumps[index] : (tab == _tabs.lastObject ? jumps.lastObject : nil);
+        NSDictionary *binding = jump ? XBinding(jump, _config.values[@"shortcuts"]) : nil;
+        b.hint = [binding[@"key"] length] ? XKeyLabel(binding) : @"";
+        [b setNeedsDisplay:YES];
+    }
+    [self layoutTabFrames];
+    [self setNeedsLayout:YES];
+    [self layoutSubtreeIfNeeded];
+    if (_current && !_dragTab)
+        [_buttons scrollRectToVisible:_current.button.frame];
+    self.window.title = _current.name ?: @"xst";
+}
+- (void)layoutTabFrames {
+    if (!_tabs.count)
+        return;
+    CGFloat x = 8;
+    CGFloat width = MAX(112, floor((NSWidth(_strip.bounds) - 16 - 5 * (_tabs.count - 1)) / _tabs.count));
+    for (SessionTab *t in _tabs) {
+        t.button.slot = NSMakeRect(x, 3, width, 32);
+        t.button.closeButton.frame = NSMakeRect(width - 31, 4, 24, 24);
+        if (t != _dragTab)
+            t.button.frame = t.button.slot;
+        x += width + 5;
+    }
+    _buttons.frame = NSMakeRect(0, 0, x + 3, 38);
+    if (_editingTab)
+        _titleField.frame = NSInsetRect(_editingTab.button.slot, 6, 3);
+}
+- (void)jumpToTab:(NSMenuItem *)sender {
+    NSInteger index = sender.tag == 9 ? (NSInteger)_tabs.count - 1 : sender.tag - 1;
+    if (index >= 0 && index < (NSInteger)_tabs.count)
+        [self showTab:_tabs[index]];
+}
+- (void)reorderTab:(SessionTab *)tab atEvent:(NSEvent *)event {
+    NSUInteger from = [_tabs indexOfObject:tab];
+    if (from == NSNotFound || _tabs.count < 2)
+        return;
+    CGFloat x = [_buttons convertPoint:event.locationInWindow fromView:nil].x;
+    if (!_dragTab) {
+        _dragTab = tab;
+        _dropMark = [NSBox new];
+        _dropMark.boxType = NSBoxCustom;
+        _dropMark.titlePosition = NSNoTitle;
+        _dropMark.borderWidth = 0;
+        _dropMark.cornerRadius = 1;
+        _dropMark.fillColor = tab.button.accent;
+        [_buttons addSubview:tab.button positioned:NSWindowAbove relativeTo:nil];
+        [_buttons addSubview:_dropMark positioned:NSWindowAbove relativeTo:nil];
+    }
+    CGFloat offset = tab.button.dragOffset;
+    NSUInteger to = from;
+    while (to + 1 < _tabs.count && x > NSMidX(_tabs[to + 1].button.slot))
+        to++;
+    while (to > 0 && x < NSMidX(_tabs[to - 1].button.slot))
+        to--;
+    if (from != to) {
+        [_tabs removeObjectAtIndex:from];
+        [_tabs insertObject:tab atIndex:to];
+        [self refreshTabs];
+    }
+    NSRect floating = tab.button.slot;
+    floating.origin.x = MAX(0, MIN(NSWidth(_buttons.bounds) - NSWidth(floating), x - offset));
+    tab.button.frame = floating;
+    _dropMark.frame = NSMakeRect(NSMinX(tab.button.slot) - 3, 6, 2, 26);
+}
+- (void)endDrag {
+    [_dropMark removeFromSuperview];
+    _dropMark = nil;
+    _dragTab = nil;
+    [self refreshTabs];
+}
+- (void)showTab:(SessionTab *)tab {
+    if (_editingTab)
+        [self finishRename:YES];
+    Terminal *target = tab.active;
+    NSView *outgoing = _current != tab ? _current.root : nil;
+    if (_current != tab) {
+        _current = tab;
+        tab.root.frame = _body.bounds;
+        [_body addSubview:tab.root];
+    }
+    // Transfer keyboard ownership before AppKit removes the old responder or hides the tab strip.
+    self.window.initialFirstResponder = target;
+    [self.window makeFirstResponder:target];
+    [outgoing removeFromSuperview];
+    [self refreshTabs];
+    if (self.window.firstResponder != target)
+        [self.window makeFirstResponder:target];
+}
+- (void)clickTab:(NSButton *)b {
+    NSUInteger index = (NSUInteger)b.tag;
+    if (index < _tabs.count && _tabs[index].button == b)
+        [self showTab:_tabs[index]];
+}
+- (void)updateDirectory:(SessionTab *)tab {
+    if (!tab || tab.renamed || tab == _editingTab || ![_tabs containsObject:tab])
+        return;
+    NSString *path = tab.active.session.workingDirectory ?: tab.directory ?: NSHomeDirectory();
+    NSString *base =
+        ([path isEqual:NSHomeDirectory()] ||
+         [path.stringByResolvingSymlinksInPath isEqual:NSHomeDirectory().stringByResolvingSymlinksInPath])
+            ? XText(@"主目录", @"Home")
+            : path.lastPathComponent;
+    base = tab.active.remoteTitle ?: base;
+    if (!base.length)
+        base = @"/";
+    if ([tab.directory isEqual:path] && [tab.directoryLabel isEqual:base])
+        return;
+    tab.directoryLabel = base;
+    // Keep suffixes stable when dragging. Only disambiguate names in this window.
+    NSMutableSet *taken = [NSMutableSet set];
+    for (SessionTab *t in _tabs)
+        if (t != tab && t.name)
+            [taken addObject:t.name];
+    NSString *name = base;
+    for (NSUInteger n = 2; [taken containsObject:name]; n++)
+        name = [NSString stringWithFormat:@"%@ · %lu", base, (unsigned long)n];
+    if (![tab.name isEqual:name] || ![tab.directory isEqual:path]) {
+        tab.directory = path;
+        tab.name = name;
+        [self refreshTabs];
+    }
+}
+- (void)scheduleDirectoryCheck:(SessionTab *)tab {
+    if (!tab || tab.renamed || tab.needsDirectoryCheck)
+        return;
+    tab.needsDirectoryCheck = YES;
+    __weak Workspace *weak = self;
+    __weak SessionTab *owner = tab;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        SessionTab *entry = owner;
+        entry.needsDirectoryCheck = NO;
+        [weak updateDirectory:entry];
+    });
+}
+- (Terminal *)newPaneForTab:(SessionTab *)tab {
+    Session *session = [Session new];
+    Terminal *pane = [[Terminal alloc] initWithConfig:_config session:session];
+    pane.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    __weak Workspace *workspace = self;
+    __weak SessionTab *owner = tab;
+    __weak Terminal *view = pane;
+    pane.focused = ^{
+        SessionTab *t = owner;
+        if (t && view.window) {
+            t.active = view;
+            view.window.initialFirstResponder = view;
+        }
+        [workspace scheduleDirectoryCheck:t];
+    };
+    session.output = ^(NSData *bytes) {
+        [view consume:bytes];
+        if (owner.active == view)
+            [workspace scheduleDirectoryCheck:owner];
+    };
+    session.ended = ^{
+        [workspace removePane:view fromTab:owner];
+    };
+    return pane;
+}
+- (void)start:(Terminal *)pane {
+    NSString *error = [pane.session start:_shell cols:pane.cols rows:pane.rows];
+    if (error)
+        [pane consume:[[NSString stringWithFormat:XText(@"无法启动 %@：%@", @"Could not start %@: %@"),
+                                                  _shell, error] dataUsingEncoding:NSUTF8StringEncoding]];
+}
+- (void)newTab:(id)sender {
+    SessionTab *tab = [SessionTab new];
+    tab.directory = NSHomeDirectory();
+    Terminal *pane = [self newPaneForTab:tab];
+    tab.root = pane;
+    tab.active = pane;
+    [_tabs addObject:tab];
+    [self updateDirectory:tab];
+    [self showTab:tab];
+    [self start:pane];
+}
+- (void)replace:(NSView *)old with:(NSView *)replacement inTab:(SessionTab *)tab {
+    replacement.frame = old.frame;
+    replacement.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    if (old.superview)
+        [old.superview replaceSubview:old with:replacement];
+    if (tab.root == old)
+        tab.root = replacement;
+}
+- (void)splitVertical:(BOOL)vertical {
+    Terminal *original = _current.active;
+    CGFloat span = vertical ? original.bounds.size.width : original.bounds.size.height;
+    if (span < (vertical ? 140 : 85)) {
+        NSBeep();
+        return;
+    }
+    Terminal *pane = [self newPaneForTab:_current];
+    NSSplitView *split = (NSSplitView *)original.superview;
+    if (split == _current.root && split.subviews.count == 1) {
+        split.vertical = vertical;
+    } else {
+        split = [NSSplitView new];
+        split.vertical = vertical;
+        split.dividerStyle = NSSplitViewDividerStyleThin;
+        [self.window makeFirstResponder:nil];
+        [self replace:original with:split inTab:_current];
+        [split addSubview:original];
+    }
+    [split addSubview:pane];
+    [split adjustSubviews];
+    [split setPosition:floor((span - split.dividerThickness) / 2) ofDividerAtIndex:0];
+    _current.active = pane;
+    [self.window makeFirstResponder:pane];
+    [self start:pane];
+}
+- (void)adjustFontSize:(NSInteger)delta {
+    NSInteger size = [_config.values[@"font"][@"size"] integerValue];
+    NSInteger next = MAX(9, MIN(36, size + delta));
+    if (next != size) [_config setValueAt:@[ @"font", @"size" ] value:@(next)];
+}
+- (void)increaseFont:(id)sender { [self adjustFontSize:1]; }
+- (void)decreaseFont:(id)sender { [self adjustFontSize:-1]; }
+- (void)splitRight:(id)sender {
+    [self splitVertical:YES];
+}
+- (void)splitDown:(id)sender {
+    [self splitVertical:NO];
+}
+- (void)moveTab:(NSInteger)step {
+    NSInteger n = _tabs.count, i = [_tabs indexOfObject:_current];
+    if (n)
+        [self showTab:_tabs[(i + n + step) % n]];
+}
+- (void)nextTab:(id)sender {
+    [self moveTab:1];
+}
+- (void)previousTab:(id)sender {
+    [self moveTab:-1];
+}
+- (void)movePane:(NSInteger)step {
+    NSArray *panes = Leaves(_current.root);
+    NSInteger n = panes.count, i = [panes indexOfObject:_current.active];
+    if (n)
+        [self.window makeFirstResponder:panes[(i + n + step) % n]];
+}
+- (void)nextPane:(id)sender {
+    [self movePane:1];
+}
+- (void)previousPane:(id)sender {
+    [self movePane:-1];
+}
+- (void)renameTab:(id)sender {
+    if (!_current)
+        return;
+    if (!_titleField) {
+        _editingTab = _current;
+        _editingTab.button.editing = YES;
+        [_editingTab.button updateCloseButton];
+        _titleField = [NSTextField textFieldWithString:_current.name];
+        _titleField.delegate = self;
+        _titleField.alignment = NSTextAlignmentCenter;
+        _titleField.font = _current.button.font;
+        [_titleField setAccessibilityLabel:XText(@"标签标题", @"Tab title")];
+        [_buttons addSubview:_titleField positioned:NSWindowAbove relativeTo:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self
+                                               selector:@selector(renameWindowResigned:)
+                                                   name:NSWindowDidResignKeyNotification
+                                                 object:self.window];
+        [self refreshTabs];
+    }
+    [self.window makeFirstResponder:_titleField];
+    NSText *editor = _titleField.currentEditor;
+    [editor setSelectedRange:NSMakeRange(0, editor.string.length)];
+}
+- (void)finishRename:(BOOL)save {
+    if (!_titleField)
+        return;
+    NSTextField *field = _titleField;
+    SessionTab *tab = _editingTab;
+    NSString *name = [(field.currentEditor.string ?: field.stringValue)
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    _editingTab = nil;
+    _titleField = nil;
+    field.delegate = nil;
+    [NSNotificationCenter.defaultCenter removeObserver:self
+                                                  name:NSWindowDidResignKeyNotification
+                                                object:field.window];
+    if (save && name.length && ![name isEqual:tab.name]) {
+        tab.name = name;
+        tab.renamed = YES;
+    }
+    [field abortEditing];
+    [field removeFromSuperview];
+    tab.button.editing = NO;
+    [tab.button updateCloseButton];
+    [self refreshTabs];
+}
+- (void)renameWindowResigned:(NSNotification *)note {
+    [self finishRename:YES];
+}
+- (void)controlTextDidEndEditing:(NSNotification *)note {
+    if (note.object == _titleField)
+        [self finishRename:YES];
+}
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)editor doCommandBySelector:(SEL)action {
+    if (control != _titleField ||
+        (action != @selector(insertNewline:) && action != @selector(cancelOperation:)))
+        return NO;
+    if (editor.hasMarkedText)
+        return NO;
+    [self finishRename:action == @selector(insertNewline:)];
+    [self.window makeFirstResponder:_current.active];
+    return YES;
+}
+// Coalesce session teardown bursts. Give AppKit and pending Metal completions
+// one turn to drop their buffers before asking malloc to return free pages.
+static void ReclaimClosedSessions(void) {
+    static BOOL scheduled;
+    if (scheduled) return;
+    scheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        scheduled = NO;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            malloc_zone_pressure_relief(NULL, 0);
+        });
+    });
+}
+- (void)stopPane:(Terminal *)pane {
+    pane.session.ended = nil;
+    pane.session.output = nil;
+    pane.focused = nil;
+    [pane.session stop];
+    ReclaimClosedSessions();
+}
+- (void)removeTab:(SessionTab *)tab {
+    if (tab == _editingTab)
+        [self finishRename:NO];
+    NSUInteger i = [_tabs indexOfObject:tab];
+    if (i == NSNotFound)
+        return;
+    for (Terminal *pane in Leaves(tab.root))
+        [self stopPane:pane];
+    if (tab == _dragTab)
+        [self endDrag];
+    [tab.button removeFromSuperview];
+    [_tabs removeObjectAtIndex:i];
+    if (!_tabs.count) {
+        [tab.root removeFromSuperview];
+        _current = nil;
+        if (_empty)
+            _empty();
+        return;
+    }
+    if (tab == _current)
+        [self showTab:_tabs[MIN(i, _tabs.count - 1)]];
+    else
+        [self refreshTabs];
+}
+- (void)removePane:(Terminal *)pane fromTab:(SessionTab *)tab {
+    if (!pane || !tab || ![_tabs containsObject:tab])
+        return;
+    if (tab.root == pane || (pane.superview == tab.root && tab.root.subviews.count == 1)) {
+        [self removeTab:tab];
+        return;
+    }
+    NSSplitView *parent = (NSSplitView *)pane.superview;
+    if (![parent isKindOfClass:NSSplitView.class] || parent.subviews.count != 2)
+        return;
+    NSView *sibling = parent.subviews[parent.subviews[0] == pane ? 1 : 0];
+    Terminal *target = tab.active == pane ? Leaves(sibling).firstObject : tab.active;
+    NSWindow *window = tab == _current ? self.window : nil;
+    if (tab.root == parent && [sibling isKindOfClass:Terminal.class]) {
+        // Keep the surviving input client and its Metal surface attached throughout the merge.
+        tab.active = (Terminal *)sibling;
+        window.initialFirstResponder = sibling;
+        [window makeFirstResponder:sibling];
+        [self stopPane:pane];
+        [pane removeFromSuperview];
+        [parent adjustSubviews];
+        sibling.frame = parent.bounds;
+        return;
+    }
+    NSResponder *responder = window.firstResponder;
+    if ([responder isKindOfClass:NSView.class] && [(NSView *)responder isDescendantOf:parent])
+        [window makeFirstResponder:nil];
+    [self stopPane:pane];
+    [sibling removeFromSuperview];
+    [self replace:parent with:sibling inTab:tab];
+    tab.active = target;
+    [self layoutSubtreeIfNeeded];
+    window.initialFirstResponder = target;
+    [window makeFirstResponder:target];
+}
+- (void)closePane:(id)sender {
+    [self removePane:_current.active fromTab:_current];
+}
+- (void)closeTab:(id)sender {
+    [self removeTab:_current];
+}
+- (void)applyConfig {
+    for (SessionTab *tab in _tabs)
+        [self updateDirectory:tab];
+    for (SessionTab *tab in _tabs)
+        for (Terminal *pane in Leaves(tab.root))
+            [pane applyConfig];
+    if (_current)
+        [self refreshTabs];
+}
+- (void)stop {
+    [self finishRename:NO];
+    for (SessionTab *tab in _tabs)
+        for (Terminal *pane in Leaves(tab.root))
+            [self stopPane:pane];
+    [_tabs removeAllObjects];
+    _current = nil;
+}
+- (NSMenu *)sessionMenu {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:XText(@"会话", @"Session")];
+    for (NSArray *entry in XSessionCommands()) {
+        NSMenuItem *mi = [menu addItemWithTitle:entry[0]
+                                         action:NSSelectorFromString(entry[1])
+                                  keyEquivalent:entry[2]];
+        mi.keyEquivalentModifierMask = [entry[3] unsignedIntegerValue];
+        mi.target = self;
+    }
+    return menu;
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (!self.window.keyWindow || self.window.attachedSheet || !_current)
+        return NO;
+    if (item.action == @selector(jumpToTab:))
+        return item.tag == 9 || (item.tag > 0 && item.tag <= (NSInteger)_tabs.count);
+    if (item.action == @selector(previousTab:) || item.action == @selector(nextTab:))
+        return _tabs.count > 1;
+    if (item.action == @selector(previousPane:) || item.action == @selector(nextPane:))
+        return Leaves(_current.root).count > 1;
+    return YES;
+}
+@end

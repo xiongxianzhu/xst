@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/xst-core"]
+resolver = "3"
