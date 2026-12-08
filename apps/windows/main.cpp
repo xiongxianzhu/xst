@@ -380,8 +380,7 @@ struct Workspace {
         });
         if (!started) return;
         tab.name = wide(name.data(), int(name.size()));
-        pages.push_back(std::move(tab));
-        activate(pages.size() - 1);
+        insertTabAfterCurrent(std::move(tab));
     }
     void focusInput() {
         bindFind();
@@ -453,6 +452,11 @@ struct Workspace {
         focusInput();
         layout();
     }
+    void insertTabAfterCurrent(Page tab) {
+        size_t position = pages.empty() ? 0 : index + 1;
+        pages.insert(pages.begin() + position, std::move(tab));
+        activate(position);
+    }
     void addTab() {
         auto n = makePane();
         if (!n)
@@ -460,8 +464,7 @@ struct Workspace {
         Page p;
         p.active = n->pane.get();
         p.root = std::move(n);
-        pages.push_back(std::move(p));
-        activate(pages.size() - 1);
+        insertTabAfterCurrent(std::move(p));
     }
     void split(bool side) {
         auto child = makePane();

@@ -378,8 +378,61 @@ static void searchPanelTest(Config *cfg) {
     [ws stop];
     [win close];
 }
+@interface TabHoverTestWindow : NSWindow
+@property(nonatomic) NSPoint testMouse;
+@property(nonatomic) BOOL useTestMouse;
+@end
+@implementation TabHoverTestWindow
+- (NSPoint)mouseLocationOutsideOfEventStream {
+    return self.useTestMouse ? self.testMouse : super.mouseLocationOutsideOfEventStream;
+}
+@end
+static void pointAtTab(TabHoverTestWindow *win, Workspace *ws, NSButton *button) {
+    win.testMouse = tabCenter(button);
+    win.useTestMouse = YES;
+    [ws mouseMoved:[NSEvent mouseEventWithType:NSEventTypeMouseMoved location:win.testMouse
+        modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:win.windowNumber
+        context:nil eventNumber:0 clickCount:0 pressure:0]];
+}
+static void tabHoverTest(Config *cfg) {
+    TabHoverTestWindow *win = [[TabHoverTestWindow alloc] initWithContentRect:NSMakeRect(0, 0, 290, 180)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    win.releasedWhenClosed = NO;
+    Workspace *ws = [[Workspace alloc] initWithConfig:cfg shell:@"/bin/sh"];
+    win.contentView = ws;
+    [NSApp activateIgnoringOtherApps:YES];
+    [win makeKeyAndOrderFront:nil];
+    check(waitFor(3, ^BOOL { return NSApp.active && win.keyWindow; }), @"悬停测试窗口已激活");
+    for (NSUInteger i = 0; i < 4; i++) [ws newTab:nil];
+    [ws layoutSubtreeIfNeeded];
+    NSScrollView *scroll = [ws valueForKey:@"strip"];
+    NSClipView *clip = scroll.contentView;
+    NSArray *tabs = [[ws valueForKey:@"tabs"] valueForKey:@"button"];
+    NSResponder *focus = win.firstResponder;
+    for (NSAppearanceName mode in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
+        win.appearance = [NSAppearance appearanceNamed:mode];
+        [clip scrollToPoint:NSZeroPoint];
+        pointAtTab(win, ws, tabs[0]);
+        for (NSNumber *index in @[@0, @1, @0]) {
+            NSButton *target = tabs[index.unsignedIntegerValue];
+            NSButton *first = tabs[0];
+            [clip scrollToPoint:NSMakePoint(NSMinX(target.frame) - NSMinX(first.frame), 0)];
+            for (NSButton *button in tabs) {
+                BOOL expected = button == target;
+                check([[button valueForKey:@"hover"] boolValue] == expected &&
+                      [[button valueForKey:@"closeButton"] isHidden] != expected,
+                      [NSString stringWithFormat:@"期望标签 %@，实际标签 %ld hover=%@ hidden=%d clip=%@ mouse=%@",
+                       index, (long)button.tag, [button valueForKey:@"hover"], [[button valueForKey:@"closeButton"] isHidden],
+                       NSStringFromRect(clip.bounds), NSStringFromPoint(win.testMouse)]);
+            }
+        }
+        check(win.firstResponder == focus, @"滚动标签栏保留输入焦点");
+    }
+    [ws stop];
+    [win close];
+}
 static void workspaceTest(Config *cfg) {
-    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 840, 500)
+    TabHoverTestWindow *win = [[TabHoverTestWindow alloc] initWithContentRect:NSMakeRect(0, 0, 840, 500)
                                                 styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
@@ -405,6 +458,16 @@ static void workspaceTest(Config *cfg) {
     [NSApp activateIgnoringOtherApps:YES];
     pump(.1);
     [ws newTab:nil];
+    Terminal *rightNeighbor = (Terminal *)win.firstResponder;
+    menuAction(menu, @"上一个标签页");
+    shortcut(menu, win, @"t", NSEventModifierFlagCommand, 17);
+    Terminal *inserted = (Terminal *)win.firstResponder;
+    check(inserted != first && inserted != rightNeighbor, @"新建标签立即获得焦点");
+    menuAction(menu, @"下一个标签页");
+    check(win.firstResponder == rightNeighbor, @"原右侧标签顺延");
+    menuAction(menu, @"上一个标签页");
+    check(win.firstResponder == inserted, @"新标签位于当前标签和原右邻之间");
+    menuAction(menu, @"关闭当前标签页");
     menuAction(menu, @"上一个标签页");
     const int originalCols = first.cols;
     NSString *prefix = [@"" stringByPaddingToLength:originalCols - 5 withString:@"x" startingAtIndex:0];
@@ -516,15 +579,7 @@ static void workspaceTest(Config *cfg) {
         [[strip subviews]
             filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"title == %@", @"开发"]]
             .firstObject;
-    [background mouseEntered:[NSEvent enterExitEventWithType:NSEventTypeMouseEntered
-                                                    location:tabCenter(background)
-                                               modifierFlags:0
-                                                   timestamp:NSProcessInfo.processInfo.systemUptime
-                                                windowNumber:win.windowNumber
-                                                     context:nil
-                                                 eventNumber:1
-                                              trackingNumber:0
-                                                    userData:NULL]];
+    pointAtTab(win, ws, background);
     NSButton *closeButton = [background valueForKey:@"closeButton"];
     check(closeButton && !closeButton.hidden, @"悬停显示关闭按钮");
     check(NSMidX(closeButton.frame) > NSMidX(background.bounds), @"关闭按钮位于标签右侧");
@@ -1076,6 +1131,7 @@ int main(void) {
         [settings close];
         check([cfg.fileURL.path isEqual:file.path], @"配置文件实际路径");
         restartPromptTest();
+        tabHoverTest(cfg);
         workspaceTest(cfg);
         searchPanelTest(cfg);
         dockTest(cfg);

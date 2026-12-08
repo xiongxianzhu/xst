@@ -52,7 +52,7 @@
 @property(nonatomic, copy) void (^drop)(void);
 @property(nonatomic, copy) void (^closeTab)(void);
 @property(nonatomic, strong) NSButton *closeButton;
-@property(nonatomic) BOOL current, editing;
+@property(nonatomic) BOOL current, editing, hover;
 @property(nonatomic) NSRect slot;
 @property(nonatomic, copy) NSString *hint;
 @property(nonatomic, strong) NSColor *ink, *ground, *accent;
@@ -60,32 +60,11 @@
 @end
 @implementation TabButton {
     CGFloat _mouseDownX, _dragOffset;
-    BOOL _tracking, _dragging, _hover;
-    NSTrackingArea *_hoverArea;
+    BOOL _tracking, _dragging;
 }
-- (void)updateTrackingAreas {
-    [super updateTrackingAreas];
-    if (_hoverArea)
-        [self removeTrackingArea:_hoverArea];
-    _hoverArea = [[NSTrackingArea alloc]
-        initWithRect:NSZeroRect
-             options:NSTrackingActiveInActiveApp | NSTrackingMouseEnteredAndExited | NSTrackingInVisibleRect
-               owner:self
-            userInfo:nil];
-    [self addTrackingArea:_hoverArea];
-    _hover = self.window && NSApp.active &&
-             NSPointInRect([self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil],
-                           self.visibleRect);
-    [self updateCloseButton];
-    [self setNeedsDisplay:YES];
-}
-- (void)mouseEntered:(NSEvent *)event {
-    _hover = YES;
-    [self updateCloseButton];
-    [self setNeedsDisplay:YES];
-}
-- (void)mouseExited:(NSEvent *)event {
-    _hover = NO;
+- (void)setHover:(BOOL)hover {
+    if (_hover == hover) return;
+    _hover = hover;
     [self updateCloseButton];
     [self setNeedsDisplay:YES];
 }
@@ -240,6 +219,15 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
     _strip.borderType = NSNoBorder;
     _buttons = [NSView new];
     _strip.documentView = _buttons;
+    NSClipView *clip = _strip.contentView;
+    [clip addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingActiveInActiveApp | NSTrackingInVisibleRect | NSTrackingMouseMoved |
+                NSTrackingMouseEnteredAndExited owner:self userInfo:nil]];
+    clip.postsBoundsChangedNotifications = YES;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(tabHoverChanged:)
+        name:NSViewBoundsDidChangeNotification object:clip];
+    for (NSNotificationName name in @[NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification])
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(tabHoverChanged:) name:name object:NSApp];
     [self addSubview:_strip];
     _add = [TabIconButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"plus"
                                                     accessibilityDescription:nil]
@@ -341,6 +329,24 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
     if (_current && !_dragTab)
         [_buttons scrollRectToVisible:_current.button.frame];
 }
+- (void)syncTabHover {
+    TabButton *hovered = nil;
+    if (self.window && NSApp.active && !_strip.hidden) {
+        NSPoint mouse = self.window.mouseLocationOutsideOfEventStream;
+        NSPoint point = [_buttons convertPoint:mouse fromView:nil];
+        if (NSPointInRect(point, _buttons.visibleRect)) {
+            NSView *hit = [_buttons hitTest:[_buttons.superview convertPoint:mouse fromView:nil]];
+            while (hit && hit != _buttons && ![hit isKindOfClass:TabButton.class])
+                hit = hit.superview;
+            if ([hit isKindOfClass:TabButton.class]) hovered = (TabButton *)hit;
+        }
+    }
+    for (SessionTab *tab in _tabs) tab.button.hover = (tab.button == hovered);
+}
+- (void)tabHoverChanged:(NSNotification *)note { [self syncTabHover]; }
+- (void)mouseEntered:(NSEvent *)event { [self syncTabHover]; }
+- (void)mouseExited:(NSEvent *)event { [self syncTabHover]; }
+- (void)mouseMoved:(NSEvent *)event { [self syncTabHover]; }
 - (void)layoutTabFrames {
     if (!_strip || _strip.hidden || !_tabs.count)
         return;
@@ -356,6 +362,7 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
     _buttons.frame = NSMakeRect(0, 0, x + 3, 38);
     if (_editingTab)
         _titleField.frame = NSInsetRect(_editingTab.button.slot, 6, 3);
+    [self syncTabHover];
 }
 - (void)jumpToTab:(NSMenuItem *)sender {
     NSInteger index = sender.tag == 9 ? (NSInteger)_tabs.count - 1 : sender.tag - 1;
@@ -393,6 +400,7 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
     floating.origin.x = MAX(0, MIN(NSWidth(_buttons.bounds) - NSWidth(floating), x - offset));
     tab.button.frame = floating;
     _dropMark.frame = NSMakeRect(NSMinX(tab.button.slot) - 3, 6, 2, 26);
+    [self syncTabHover];
 }
 - (void)endDrag {
     [_dropMark removeFromSuperview];
@@ -499,13 +507,17 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
         [pane consume:[[NSString stringWithFormat:XText(@"无法启动 %@：%@", @"Could not start %@: %@"),
                                                   shell, error] dataUsingEncoding:NSUTF8StringEncoding]];
 }
+- (void)insertTabAfterCurrent:(SessionTab *)tab {
+    NSUInteger index = _current ? [_tabs indexOfObjectIdenticalTo:_current] + 1 : 0;
+    [_tabs insertObject:tab atIndex:index];
+}
 - (void)newTab:(id)sender {
     SessionTab *tab = [SessionTab new];
     tab.directory = NSHomeDirectory();
     Terminal *pane = [self newPaneForTab:tab];
     tab.root = pane;
     tab.active = pane;
-    [_tabs addObject:tab];
+    [self insertTabAfterCurrent:tab];
     [self updateDirectory:tab];
     [self showTab:tab];
     [self start:pane];
@@ -711,7 +723,7 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
     tab.active = leaves[MIN([layout[@"active"] unsignedIntegerValue], leaves.count-1)];
     tab.name = layout[@"name"];
     tab.renamed = tab.name.length > 0;
-    [_tabs addObject:tab];
+    [self insertTabAfterCurrent:tab];
     [self showTab:tab];
     [self layoutSubtreeIfNeeded];
     for (Terminal *pane in leaves)

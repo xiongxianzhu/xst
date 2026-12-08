@@ -144,9 +144,12 @@ try {
     Invoke-Action 4
     if ((Record-Shell 'original-layout')[0] -ne $bottom[0]) { throw '恢复操作影响了原标签' }
     Invoke-Action 1
-    $tab=Record-Shell 'tab'
-    Invoke-Action 1
     $third=Record-Shell 'third'
+    Invoke-Action 5
+    Invoke-Action 1
+    $tab=Record-Shell 'tab'
+    Invoke-Action 5
+    if ((Record-Shell 'right-neighbor')[0] -ne $third[0]) { throw '新建标签未插入当前标签右侧' }
     Invoke-Action 5
     if ((Record-Shell 'switched')[0] -ne $bottom[0]) { throw '标签切换后的输入目标错误' }
     Invoke-Action 5
