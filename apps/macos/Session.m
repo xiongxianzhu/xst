@@ -30,6 +30,7 @@ NSString *XDefaultShell(void) {
     dispatch_source_t _reader;
     dispatch_queue_t _writer;
     atomic_bool _closed;
+    atomic_uint _queuedWrites;
 }
 - (instancetype)init {
     if ((self = [super init])) {
@@ -182,12 +183,21 @@ NSString *XDefaultShell(void) {
 - (void)send:(NSData *)bytes {
     if (!bytes.length || _master < 0)
         return;
+    // UI-thread input and terminal replies are ordered. A short nonblocking
+    // write avoids a queue hop; never bypass bytes pending on the writer queue.
+    size_t sent = 0;
+    if (bytes.length <= 256 && atomic_load(&_queuedWrites) == 0) {
+        ssize_t n = write(_master, bytes.bytes, bytes.length);
+        if (n == (ssize_t)bytes.length) return;
+        if (n > 0) sent = (size_t)n;
+    }
     int fd = dup(_master);
     if (fd < 0)
         return;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
+    atomic_fetch_add(&_queuedWrites, 1);
     dispatch_async(_writer, ^{
-        NSUInteger off = 0;
+        NSUInteger off = sent;
         while (off < bytes.length && !atomic_load(&self->_closed)) {
             ssize_t n = write(fd, (const char *)bytes.bytes + off, bytes.length - off);
             if (n > 0)
@@ -201,6 +211,7 @@ NSString *XDefaultShell(void) {
                 break;
         }
         close(fd);
+        atomic_fetch_sub(&self->_queuedWrites, 1);
     });
 }
 - (void)resizeCols:(int)cols rows:(int)rows {

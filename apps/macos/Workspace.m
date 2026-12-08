@@ -224,8 +224,11 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
     _config = config;
     _shell = [shell copy];
     _tabs = [NSMutableArray array];
-    _body = [NSView new];
+    _body = [[NSView alloc] initWithFrame:self.bounds];
     [self addSubview:_body];
+    return self;
+}
+- (void)createTabStrip {
     _strip = [NSScrollView new];
     _strip.drawsBackground = NO;
     _strip.borderType = NSNoBorder;
@@ -238,11 +241,10 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
                                    action:@selector(newTab:)];
     _add.bordered = NO;
     [self addSubview:_add];
-    return self;
 }
 - (void)layout {
     [super layout];
-    CGFloat bar = _strip.hidden ? 0 : 38;
+    CGFloat bar = !_strip || _strip.hidden ? 0 : 38;
     _body.frame = NSMakeRect(0, 0, self.bounds.size.width, MAX(0, self.bounds.size.height - bar));
     _strip.frame = NSMakeRect(0, NSMaxY(_body.frame), MAX(0, self.bounds.size.width - 42), bar);
     _add.frame = NSMakeRect(NSMaxX(_strip.frame) + 3, NSMaxY(_body.frame) + 3, 32, 32);
@@ -250,8 +252,19 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
     _current.root.frame = _body.bounds;
 }
 - (void)refreshTabs {
-    _strip.hidden = _tabs.count < 2 && !_current.renamed && !_editingTab;
-    _add.hidden = _strip.hidden;
+    self.window.title = _current.name ?: @"xst";
+    if (_tabs.count < 2 && !_current.renamed && !_editingTab) {
+        if (_strip && !_strip.hidden) {
+            _strip.hidden = YES;
+            _add.hidden = YES;
+            [self setNeedsLayout:YES];
+        }
+        [self layoutSubtreeIfNeeded];
+        return;
+    }
+    if (!_strip) [self createTabStrip];
+    _strip.hidden = NO;
+    _add.hidden = NO;
     _add.contentTintColor = XColor(_config.colors[@"foreground"]);
     _add.toolTip = XText(@"新标签页", @"New Tab");
     [_add setAccessibilityLabel:_add.toolTip];
@@ -315,10 +328,9 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
     [self layoutSubtreeIfNeeded];
     if (_current && !_dragTab)
         [_buttons scrollRectToVisible:_current.button.frame];
-    self.window.title = _current.name ?: @"xst";
 }
 - (void)layoutTabFrames {
-    if (!_tabs.count)
+    if (!_strip || _strip.hidden || !_tabs.count)
         return;
     CGFloat x = 8;
     CGFloat width = MAX(112, floor((NSWidth(_strip.bounds) - 16 - 5 * (_tabs.count - 1)) / _tabs.count));
@@ -557,6 +569,7 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
         return;
     if (!_titleField) {
         _editingTab = _current;
+        if (!_editingTab.button) [self refreshTabs];
         _editingTab.button.editing = YES;
         [_editingTab.button updateCloseButton];
         _titleField = [NSTextField textFieldWithString:_current.name];

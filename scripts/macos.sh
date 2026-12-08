@@ -27,6 +27,18 @@ iconutil -c icns build/xst.iconset -o "$contents/Resources/$icon"
 for previous in "$contents/Resources"/TerminalPrompt*.icns "$contents/Resources/xst.icns"; do
   if [[ -f "$previous" && "$previous" != "$contents/Resources/$icon" ]]; then unlink "$previous"; fi
 done
+# Bake the Dock tile once. The running app still selects its own bundle's
+# artwork, without decoding the entire ICNS or drawing a large NSImage on launch.
+{
+  cat <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 512 512">
+  <defs><clipPath id="dockTile"><rect x="48" y="48" width="416" height="416" rx="90"/></clipPath></defs>
+  <g clip-path="url(#dockTile)"><g transform="translate(48 48) scale(0.8125)">
+SVG
+  cat assets/xst.svg
+  echo '  </g></g></svg>'
+} > build/DockPrompt.svg
+sips -s format png build/DockPrompt.svg --out "$contents/Resources/DockPrompt.png" >/dev/null
 for scale in 1 2; do
   suffix=''
   if [[ $scale == 2 ]]; then suffix='@2x'; fi
@@ -34,7 +46,7 @@ for scale in 1 2; do
     --out "$contents/Resources/MenuPromptTemplate${suffix}.png" >/dev/null
 done
 tic -o "$contents/Resources/terminfo" apps/macos/xst.terminfo
-xcrun clang -Icrates/xst-core/include -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 \
+xcrun clang -Icrates/xst-core/include -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 \
   apps/macos/{main,App,Config,Language,Session,SettingsProcess,Shortcuts,Terminal,Updates,Wallpaper,Workspace,XSTWindow}.m target/release/libxst_core.a -framework MetalKit -framework Metal -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa \
   -framework QuartzCore -framework CoreText -framework CoreGraphics -o "$contents/MacOS/xst"
 helper="$contents/Helpers/xst-settings.app"
@@ -42,7 +54,7 @@ mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
 cp "$contents/Info.plist" "$helper/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier com.quwei.xst.settings' -c 'Set :CFBundleExecutable xst-settings' -c 'Set :CFBundleName xst Settings' -c 'Delete :CFBundleIconFile' -c 'Add :LSUIElement bool true' "$helper/Contents/Info.plist"
 cp "$contents"/Resources/MenuPromptTemplate*.png "$helper/Contents/Resources/"
-xcrun clang -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 -Iapps/macos \
+xcrun clang -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 -Iapps/macos \
   apps/macos/settings-helper/main.m apps/macos/{Settings,Config,Language,Shortcuts,Session,Wallpaper,XSTWindow}.m \
   -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa -framework CoreText -framework QuartzCore -o "$helper/Contents/MacOS/xst-settings"
 codesign --force --sign - "$helper"

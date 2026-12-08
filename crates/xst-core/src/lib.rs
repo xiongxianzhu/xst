@@ -66,7 +66,7 @@ enum State {
     Ground,
     Escape,
     Charset,
-    Csi(Vec<u8>),
+    Csi,
     IgnoreCsi,
     String(bool),
 }
@@ -81,7 +81,7 @@ struct ArchivedRow {
 }
 impl ArchivedRow {
     fn new(cells: &[Cell], wrapped: bool) -> Self {
-        let mut glyphs = Vec::new();
+        let mut glyphs = Vec::with_capacity(cells.len());
         let mut styles = Vec::new();
         let mut style = Style::default();
         for (column, cell) in cells.iter().enumerate().filter(|(_, c)| c.width != 0) {
@@ -90,8 +90,15 @@ impl ArchivedRow {
                 style = cell.style;
             }
             let bytes = cell.text.bytes();
-            glyphs.extend([cell.width, bytes.len() as u8]);
-            glyphs.extend_from_slice(bytes);
+            match (cell.width, bytes) {
+                // Zero is an empty cell; a literal space remains selectable text.
+                (1, []) => glyphs.push(0),
+                (1, [ascii @ 32..=126]) => glyphs.push(*ascii),
+                (width, _) => {
+                    glyphs.extend([width, bytes.len() as u8]);
+                    glyphs.extend_from_slice(bytes);
+                }
+            }
         }
         Self {
             glyphs: glyphs.into(),
@@ -106,23 +113,39 @@ impl ArchivedRow {
         let mut style = Style::default();
         let mut x = 0;
         while !data.is_empty() {
-            let width = data[0];
-            let end = 2 + usize::from(data[1]);
+            let (width, bytes, end) = match data[0] {
+                0 => (1, &data[..0], 1),
+                width @ (1 | 2) => {
+                    let end = 2 + usize::from(data[1]);
+                    (width, &data[2..end], end)
+                }
+                _ => (1, &data[..1], 1),
+            };
             if x + usize::from(width) > cols {
                 break;
             }
             if styles.peek().is_some_and(|run| run.0 == x) {
                 style = styles.next().unwrap().1;
             }
-            visit(x, &data[2..end], width, style);
+            visit(x, bytes, width, style);
             x += usize::from(width);
             data = &data[end..];
         }
     }
 }
+#[repr(C)]
+#[derive(Default)]
+pub struct ScrollCopy {
+    source: u32,
+    destination: u32,
+    count: u32,
+}
 pub struct Grid {
     history: VecDeque<ArchivedRow>,
     history_cells: usize,
+    top_line: u64,
+    painted_origin: u64,
+    first_edited: u64,
     output_scrolled: bool,
     offset: usize,
     rows: Vec<Vec<Cell>>,
@@ -132,8 +155,12 @@ pub struct Grid {
     pending_wrap: bool,
     style: Style,
     state: State,
+    csi_bytes: Vec<u8>,
     utf8: Vec<u8>,
     dirty: Vec<bool>,
+    // Conservative right edge of painted content per live row. The PTY grid
+    // stays full-sized even when the renderer does not need all its pixels.
+    paint_cols: Vec<usize>,
     wrapped: Vec<bool>,
     reply: Vec<u8>,
     saved: (usize, usize),
@@ -172,6 +199,9 @@ impl Grid {
         Self {
             history: VecDeque::new(),
             history_cells: 0,
+            top_line: 0,
+            painted_origin: 0,
+            first_edited: 0,
             output_scrolled: false,
             offset: 0,
             rows: vec![vec![Cell::blank(Style::default()); cols]; h],
@@ -181,8 +211,10 @@ impl Grid {
             pending_wrap: false,
             style: Style::default(),
             state: State::Ground,
+            csi_bytes: Vec::new(),
             utf8: Vec::new(),
             dirty: vec![true; h],
+            paint_cols: vec![0; h],
             wrapped: vec![false; h],
             reply: Vec::new(),
             saved: (0, 0),
@@ -193,6 +225,7 @@ impl Grid {
         }
     }
     fn archive(&mut self, row: &mut Vec<Cell>, wrapped: bool) {
+        self.top_line += 1;
         while row.last().is_some_and(|c| {
             c.width == 1 && c.text.bytes().is_empty() && c.style.bg == DEFAULT && c.style.flags == 0
         }) {
@@ -246,6 +279,11 @@ impl Grid {
             self.archive(&mut row, self.wrapped[i]);
         }
         self.rows.drain(..skip);
+        self.paint_cols.drain(..skip);
+        self.paint_cols.resize(h, 0);
+        for extent in &mut self.paint_cols {
+            *extent = (*extent).min(w);
+        }
         self.wrapped.drain(..skip);
         self.wrapped.resize(h, false);
         if w != self.cols {
@@ -261,6 +299,7 @@ impl Grid {
         self.cols = w;
         self.x = self.x.min(w - 1);
         self.pending_wrap = false;
+        self.first_edited = 0;
         self.dirty = vec![true; h];
     }
     fn repair(row: &mut [Cell]) {
@@ -270,6 +309,32 @@ impl Grid {
             {
                 row[i] = Cell::blank(row[i].style);
             }
+        }
+    }
+    fn edited(&mut self, y: usize) {
+        self.dirty[y] = true;
+        self.first_edited = self.first_edited.min(self.top_line + y as u64);
+    }
+
+    // Reuse only the intersection of the previous and current viewport that
+    // precedes every intervening edit. A cursor jump or erase naturally shortens it.
+    fn begin_frame(&mut self, rows: u32, reuse: bool) -> ScrollCopy {
+        let rows = u64::from(rows).min(self.rows.len() as u64);
+        let origin = self.top_line - self.offset as u64;
+        let previous = mem::replace(&mut self.painted_origin, origin);
+        let edited = mem::replace(&mut self.first_edited, u64::MAX);
+        let first = previous.max(origin);
+        let end = (previous.min(origin) + rows).min(edited);
+        if !reuse || origin == previous || end <= first {
+            return ScrollCopy::default();
+        }
+        let dst = (first - origin) as usize;
+        let count = (end - first) as usize;
+        self.dirty[dst..dst + count].fill(false);
+        ScrollCopy {
+            source: (first - previous) as u32,
+            destination: dst as u32,
+            count: count as u32,
         }
     }
     fn clear(&mut self, y: usize, mut start: usize, mut end: usize) {
@@ -287,7 +352,12 @@ impl Grid {
             self.wrapped[y] = false;
         }
         r[start..end].fill(Cell::blank(self.style));
-        self.dirty[y] = true;
+        if self.style.bg != DEFAULT || self.style.flags & 6 != 0 {
+            self.paint_cols[y] = self.paint_cols[y].max(end);
+        } else if end >= self.paint_cols[y] {
+            self.paint_cols[y] = self.paint_cols[y].min(start);
+        }
+        self.edited(y);
     }
     fn lf(&mut self, soft: bool) {
         self.wrapped[self.y] = soft;
@@ -302,9 +372,56 @@ impl Grid {
             row.resize(self.cols, Cell::blank(self.style));
             self.rows[0] = row;
             self.rows.rotate_left(1);
+            self.paint_cols.rotate_left(1);
+            self.paint_cols[self.y] = if self.style.bg != DEFAULT || self.style.flags & 6 != 0 {
+                self.cols
+            } else {
+                0
+            };
             self.wrapped.rotate_left(1);
             self.wrapped[self.y] = false;
             self.dirty.fill(true);
+        }
+    }
+    // A printable ASCII span shares one style. Clear only the wide characters
+    // that straddle its boundaries; the cells inside it will all be replaced.
+    fn put_ascii(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.wrap && self.pending_wrap {
+                self.x = 0;
+                self.lf(true);
+            }
+            let count = bytes.len().min(self.cols - self.x);
+            let end = self.x + count;
+            let row = &mut self.rows[self.y];
+            if self.x > 0 && row[self.x].width == 0 {
+                row[self.x - 1] = Cell::blank(self.style);
+            }
+            let split_wide = row[end - 1].width == 2 && end < self.cols;
+            if split_wide {
+                row[end] = Cell::blank(self.style);
+            }
+            if end + usize::from(split_wide) == self.cols {
+                self.wrapped[self.y] = false;
+            }
+            for (cell, &byte) in row[self.x..end].iter_mut().zip(bytes) {
+                *cell = Cell {
+                    text: Glyph::Inline([byte, 0, 0, 0], 1),
+                    width: 1,
+                    style: self.style,
+                };
+            }
+            let painted_end =
+                if split_wide && (self.style.bg != DEFAULT || self.style.flags & 6 != 0) {
+                    end + 1
+                } else {
+                    end
+                };
+            self.paint_cols[self.y] = self.paint_cols[self.y].max(painted_end);
+            self.edited(self.y);
+            self.pending_wrap = end == self.cols;
+            self.x = end.min(self.cols - 1);
+            bytes = &bytes[count..];
         }
     }
     fn put(&mut self, c: char) {
@@ -323,8 +440,9 @@ impl Grid {
             }
             let cell = &mut self.rows[self.y][i];
             if cell.text.bytes().len() < 128 {
+                self.paint_cols[self.y] = self.paint_cols[self.y].max(i + usize::from(cell.width));
                 cell.text.append(c);
-                self.dirty[self.y] = true
+                self.edited(self.y)
             }
             return;
         }
@@ -344,6 +462,7 @@ impl Grid {
         if w == 2 {
             self.rows[self.y][self.x + 1].width = 0
         }
+        self.paint_cols[self.y] = self.paint_cols[self.y].max(self.x + w);
         self.x += w;
         self.pending_wrap = self.x == self.cols;
         self.x = self.x.min(self.cols - 1);
@@ -569,7 +688,9 @@ impl Grid {
                     r[self.x..self.x + k].fill(Cell::blank(self.style))
                 }
                 Self::repair(r);
-                self.dirty[self.y] = true
+                // Insert/delete can move text or introduce a styled blank at the right edge.
+                self.paint_cols[self.y] = self.cols;
+                self.edited(self.y)
             }
             b'X' => self.clear(self.y, self.x, (self.x + n).min(self.cols)),
             b'm' => {
@@ -594,8 +715,18 @@ impl Grid {
         }
         self.pending_wrap = false;
     }
-    fn feed(&mut self, data: &[u8]) {
-        for &c in data {
+    fn feed(&mut self, mut data: &[u8]) {
+        while let Some((&c, rest)) = data.split_first() {
+            if (32..=126).contains(&c)
+                && matches!(self.state, State::Ground)
+                && self.utf8.is_empty()
+            {
+                let len = 1 + rest.iter().take_while(|b| (32..=126).contains(*b)).count();
+                self.put_ascii(&data[..len]);
+                data = &data[len..];
+                continue;
+            }
+            data = rest;
             let state = mem::take(&mut self.state);
             match state {
                 State::Ground => {
@@ -638,7 +769,10 @@ impl Grid {
                     }
                 }
                 State::Escape => match c {
-                    b'[' => self.state = State::Csi(Vec::new()),
+                    b'[' => {
+                        self.csi_bytes.clear();
+                        self.state = State::Csi;
+                    }
                     b']' | b'P' | b'_' | b'^' => self.state = State::String(false),
                     b'(' | b')' => self.state = State::Charset,
                     b'7' => self.saved = (self.x, self.y),
@@ -649,12 +783,14 @@ impl Grid {
                     b'D' => self.lf(false),
                     _ => {}
                 },
-                State::Csi(mut v) => {
+                State::Csi => {
                     if (0x40..=0x7e).contains(&c) {
-                        self.csi(&v, c)
-                    } else if v.len() < 128 {
-                        v.push(c);
-                        self.state = State::Csi(v)
+                        let bytes = mem::take(&mut self.csi_bytes);
+                        self.csi(&bytes, c);
+                        self.csi_bytes = bytes;
+                    } else if self.csi_bytes.len() < 128 {
+                        self.csi_bytes.push(c);
+                        self.state = State::Csi
                     } else {
                         self.state = State::IgnoreCsi
                     }
@@ -712,6 +848,30 @@ mod abi {
     #[unsafe(no_mangle)]
     pub extern "C" fn xst_scroll(g: &mut Grid, lines: i32) -> bool {
         g.scroll(lines)
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn xst_paint_extent(g: &Grid, cols: &mut u32, rows: &mut u32) {
+        let mut right = 0;
+        let mut bottom = 0;
+        for y in 0..g.rows.len() {
+            let extent = if y < g.offset {
+                g.history[g.history.len() - g.offset + y]
+                    .columns
+                    .min(g.cols)
+            } else {
+                g.paint_cols[y - g.offset]
+            };
+            if extent > 0 {
+                right = right.max(extent);
+                bottom = y + 1;
+            }
+        }
+        *cols = right as u32;
+        *rows = bottom as u32;
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn xst_begin_frame(g: &mut Grid, rows: u32, reuse: bool) -> ScrollCopy {
+        g.begin_frame(rows, reuse)
     }
     #[unsafe(no_mangle)]
     pub extern "C" fn xst_row_dirty(g: &Grid, y: u32) -> bool {
@@ -887,6 +1047,135 @@ mod tests {
         assert!(g.word_range(0, 1).is_none());
         let (a, b) = g.word_range(2, 5).unwrap();
         assert_eq!(g.selection(a, b), "e\u{301}");
+    }
+    #[test]
+    fn ascii_spans_match_scalar_edits_across_chunk_boundaries() {
+        let input = concat!(
+            "中ab界cd",
+            "\x1b[2G",
+            "ABCDE",
+            "\x1b[6G",
+            "X",
+            "\x1b[1;31;44m",
+            "long_word_with_wrap",
+            "e\u{301}",
+            "\x1b[0m",
+            "\x1b[?7l",
+            "abcdefghijklmnopqrstuvwxyz",
+            "\r",
+            "xy",
+            "\x1b[?7h",
+            "\r\n中",
+            "\x1b[2G",
+            "12345678",
+            "\r\nend"
+        );
+        for chunk in [1, 2, 7, 31, input.len()] {
+            let mut batched = Grid::new(8, 3);
+            let mut scalar = Grid::new(8, 3);
+            for bytes in input.as_bytes().chunks(chunk) {
+                batched.feed(bytes);
+                for &b in bytes {
+                    if (32..=126).contains(&b)
+                        && matches!(scalar.state, State::Ground)
+                        && scalar.utf8.is_empty()
+                    {
+                        scalar.put(char::from(b));
+                    } else {
+                        scalar.feed(slice::from_ref(&b));
+                    }
+                }
+                assert_eq!(
+                    (batched.x, batched.y, batched.pending_wrap),
+                    (scalar.x, scalar.y, scalar.pending_wrap)
+                );
+                assert_eq!(batched.wrapped, scalar.wrapped);
+                for (a, b) in batched
+                    .rows
+                    .iter()
+                    .flatten()
+                    .zip(scalar.rows.iter().flatten())
+                {
+                    assert!(
+                        a.text.bytes() == b.text.bytes()
+                            && a.style == b.style
+                            && a.width == b.width
+                    );
+                }
+            }
+            batched.scroll(i32::MAX);
+            scalar.scroll(i32::MAX);
+            assert_eq!(
+                batched.selection(0, usize::MAX),
+                scalar.selection(0, usize::MAX)
+            );
+        }
+    }
+    #[test]
+    fn paint_extent_includes_wide_cells_and_styled_erases() {
+        let mut g = Grid::new(100, 30);
+        for input in [
+            "prompt",
+            "\x1b7\x1b[28;74H中\x1b8",
+            "\x1b[44m\x1b[29;90H\x1b[K",
+            "\x1b[30;1H\n",
+            "\x1b[1;1H\x1b[2P",
+            "\x1b[0m\x1b[2J",
+        ] {
+            g.feed(input.as_bytes());
+            let (mut cols, mut rows) = (0, 0);
+            abi::xst_paint_extent(&g, &mut cols, &mut rows);
+            for y in 0..g.rows.len() {
+                g.visit_row(y, |x, text, width, style| {
+                    if !text.is_empty() || style.bg != DEFAULT || style.flags & 6 != 0 {
+                        assert!(x + usize::from(width) <= cols as usize && y < rows as usize);
+                    }
+                });
+            }
+        }
+        let (mut cols, mut rows) = (100, 30);
+        abi::xst_paint_extent(&g, &mut cols, &mut rows);
+        assert_eq!((cols, rows), (0, 0));
+    }
+    #[test]
+    fn reused_rows_match_full_redraw_after_output_edits_and_scrolls() {
+        let mut g = Grid::new(10, 6);
+        let mut raster = vec![Vec::new(); 6];
+        let mut reused = false;
+        for (input, scroll) in [
+            ("0\r\n1\r\n2\r\n3\r\n4\r\n5", 0),
+            ("\r\n6", 0),
+            ("\x1b[2;2H中\x1b[6;1H\r\n7", 0),
+            ("", 1),
+            ("\r\n8", 0),
+            ("", -2),
+            ("", 1),
+            ("\x1b[3J", 0),
+            ("\x1b[1;1H\x1b[45m\x1b[2J\x1b[6;1H\r\n", 0),
+        ] {
+            unsafe { abi::xst_feed(&mut g, input.as_ptr(), input.len()) };
+            g.scroll(scroll);
+            let copy = g.begin_frame(6, true);
+            let old = raster.clone();
+            for i in 0..copy.count {
+                raster[(copy.destination + i) as usize] = old[(copy.source + i) as usize].clone();
+                reused = true;
+            }
+            for (y, pixels) in raster.iter_mut().enumerate() {
+                let mut expected = Vec::new();
+                g.visit_row(y, |x, b, w, style| {
+                    if !b.is_empty() || style.bg != DEFAULT || style.flags & 6 != 0 {
+                        expected.push((x, b.to_vec(), w, style.fg, style.bg, style.flags));
+                    }
+                });
+                if g.dirty[y] {
+                    *pixels = expected.clone();
+                    g.dirty[y] = false;
+                }
+                assert_eq!(*pixels, expected);
+            }
+        }
+        assert!(reused);
     }
     #[test]
     fn device_attributes() {

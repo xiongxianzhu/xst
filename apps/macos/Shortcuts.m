@@ -125,10 +125,10 @@ NSString *XBindingError(id overrides) {
             return @"shortcuts";
     return nil;
 }
-void XApplyShortcuts(NSMenu *menu, NSDictionary *overrides) {
+static void ApplyMenuBindings(NSMenu *menu, NSDictionary *bindings) {
     for (NSMenuItem *item in menu.itemArray) {
         if (item.submenu) {
-            XApplyShortcuts(item.submenu, overrides);
+            ApplyMenuBindings(item.submenu, bindings);
             continue;
         }
         if (!item.action)
@@ -138,13 +138,18 @@ void XApplyShortcuts(NSMenu *menu, NSDictionary *overrides) {
             action = [NSString stringWithFormat:@"gotoTab%ld", (long)item.tag];
         if ([action isEqual:@"dockTab:"])
             action = @"newTab:";
-        for (NSArray *cmd in XShortcutCommands())
-            if ([cmd[1] isEqual:action]) {
-                NSDictionary *b = XBinding(cmd, overrides);
-                NSUInteger m = [b[@"modifiers"] unsignedIntegerValue];
-                item.keyEquivalent = (m & NSEventModifierFlagShift) ? [b[@"key"] uppercaseString] : b[@"key"];
-                item.keyEquivalentModifierMask = m;
-                break;
-            }
+        NSDictionary *binding = bindings[action];
+        if (binding) {
+            NSUInteger flags = [binding[@"modifiers"] unsignedIntegerValue];
+            item.keyEquivalent = (flags & NSEventModifierFlagShift) ? [binding[@"key"] uppercaseString] : binding[@"key"];
+            item.keyEquivalentModifierMask = flags;
+        }
     }
+}
+void XApplyShortcuts(NSMenu *menu, NSDictionary *overrides) {
+    if (!menu) return;
+    NSMutableDictionary *bindings = [NSMutableDictionary dictionary];
+    for (NSArray *cmd in XShortcutCommands())
+        bindings[cmd[1]] = XBinding(cmd, overrides);
+    ApplyMenuBindings(menu, bindings);
 }

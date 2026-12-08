@@ -7,19 +7,7 @@
 #import "Settings.h"
 #import "Session.h"
 
-// One window-wide ground; sections gain a single, small step in brightness.
-static NSColor *SettingsSurface(BOOL raised) {
-    return
-        [NSColor colorWithName:nil
-               dynamicProvider:^NSColor *(NSAppearance *appearance) {
-                   BOOL dark = [[appearance
-                       bestMatchFromAppearancesWithNames:@[ NSAppearanceNameDarkAqua, NSAppearanceNameAqua ]]
-                       isEqual:NSAppearanceNameDarkAqua];
-                   if (dark)
-                       return raised ? XColor(@"#1B1C1E") : XColor(@"#101113");
-                   return raised ? XColor(@"#F4F5F6") : NSColor.windowBackgroundColor;
-               }];
-}
+static char SettingsAppearanceContext;
 
 static NSString *const RecommendedFamily = @"MesloLGS Nerd Font Mono";
 static NSString *const MesloDownload =
@@ -192,6 +180,7 @@ static NSString *const MesloDownload =
     NSMutableArray<NSControl *> *_controls;
     NSStackView *_section, *_content;
     NSMutableArray<NSStackView *> *_sections;
+    NSMutableArray<NSBox *> *_groupSurfaces;
     NSMutableIndexSet *_loadedPages;
     NSStackView *_navigation;
     NSMutableArray<NSView *> *_pages;
@@ -408,7 +397,15 @@ static NSString *const MesloDownload =
                                          action:@selector(resetShortcuts:)];
     [_section addArrangedSubview:reset];
 }
+- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if (context == &SettingsAppearanceContext) {
+        [self refresh];
+        return;
+    }
+    [super observeValueForKeyPath:path ofObject:object change:change context:context];
+}
 - (void)dealloc {
+    [NSApp removeObserver:self forKeyPath:@"effectiveAppearance" context:&SettingsAppearanceContext];
     if (_keyMonitor)
         [NSEvent removeMonitor:_keyMonitor];
 }
@@ -426,7 +423,7 @@ static NSString *const MesloDownload =
     surface.titlePosition = NSNoTitle;
     surface.borderWidth = 0;
     surface.cornerRadius = 9;
-    surface.fillColor = SettingsSurface(YES);
+    [_groupSurfaces addObject:surface];
     surface.contentViewMargins = NSZeroSize;
     [_section addArrangedSubview:surface];
     [surface.widthAnchor constraintEqualToAnchor:_section.widthAnchor].active = YES;
@@ -868,6 +865,9 @@ static NSString *const MesloDownload =
     [_content addArrangedSubview:actions];
 }
 - (instancetype)initWithConfig:(Config *)cfg {
+    return [self initWithConfig:cfg page:SettingsPageAppearance];
+}
+- (instancetype)initWithConfig:(Config *)cfg page:(SettingsPage)page {
     NSWindow *w = [[SettingsWindow alloc] initWithContentRect:NSMakeRect(0, 0, 776, 560)
                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                         NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
@@ -881,7 +881,7 @@ static NSString *const MesloDownload =
     w.collectionBehavior |= NSWindowCollectionBehaviorFullScreenNone;
     w.title = XText(@"xst 设置", @"xst Settings");
     [w center];
-    w.backgroundColor = SettingsSurface(NO);
+    _groupSurfaces = [NSMutableArray array];
     w.titlebarAppearsTransparent = YES;
     w.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
     _hexValues = [NSMutableDictionary dictionary];
@@ -936,13 +936,13 @@ static NSString *const MesloDownload =
                                              object:w];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(resizeDocument:)
                                                name:NSWindowDidResizeNotification object:w];
-    [self choosePage:_navButtons.firstObject];
     _status = [NSTextField wrappingLabelWithString:@""];
     _status.frame = NSMakeRect(192, 3, 488, 30);
     _status.autoresizingMask = NSViewWidthSizable;
     _status.textColor = NSColor.systemRedColor;
     [w.contentView addSubview:_status];
-    [self refresh];
+    [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:0 context:&SettingsAppearanceContext];
+    self.selectedPage = page >= SettingsPageAppearance && page <= SettingsPageAbout ? page : SettingsPageAppearance;
     return self;
 }
 - (NSArray *)path:(NSString *)key {
@@ -1019,6 +1019,15 @@ static NSString *const MesloDownload =
     [_config setValueAt:@[ _config.themeName, @"preset" ] value:sender.selectedItem.representedObject];
 }
 - (void)refresh {
+    NSDictionary *colors = _config.colors;
+    NSColor *ground = XColor(colors[@"background"]);
+    CGFloat brightness = .2126 * ground.redComponent + .7152 * ground.greenComponent + .0722 * ground.blueComponent;
+    BOOL dark = brightness < .48;
+    self.window.appearance = [NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    self.window.backgroundColor = ground;
+    NSColor *raised = [ground blendedColorWithFraction:dark ? .065 : .045
+                                               ofColor:dark ? NSColor.whiteColor : NSColor.blackColor];
+    for (NSBox *group in _groupSurfaces) group.fillColor = raised;
     NSString *mode = _config.themeName;
     if (_preset && ![_presetMode isEqual:mode]) {
         _presetMode = [mode copy];
@@ -1095,8 +1104,8 @@ static NSString *const MesloDownload =
     if (_sampleBox.photo.unavailable)
         _photoName.stringValue = XText(@"图片不可用", @"Image unavailable");
     [_sampleBox setNeedsDisplay:YES];
-    [self updateSample];
-    for (NSArray *cmd in XShortcutCommands())
+    if (_sample) [self updateSample];
+    for (NSArray *cmd in (_keyButtons ? XShortcutCommands() : nil))
         if (![_recording isEqual:cmd[1]])
             _keyButtons[cmd[1]].title = XKeyLabel(XBinding(cmd, _config.values[@"shortcuts"]));
     if (!_recording)

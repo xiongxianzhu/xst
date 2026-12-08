@@ -93,14 +93,14 @@
     }
     if (!_panel) {
         [self installMenus];
-        _panel = [[Settings alloc] initWithConfig:self.config];
-        _panel.selectedPage = self.page;
+        _panel = [[Settings alloc] initWithConfig:self.config page:self.page];
         _panel.window.delegate = self;
         [_panel showWindow:nil];
         [NSApp activateIgnoringOtherApps:YES];
+    } else {
+        [_panel refresh];
     }
     XApplyShortcuts(NSApp.mainMenu, self.config.values[@"shortcuts"]);
-    [_panel refresh];
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     __weak SettingsPanelApp *weak = self;
@@ -145,15 +145,18 @@ int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc != 4 || strcmp(argv[1], "--settings-panel") != 0)
             return 2;
-        NSString *directory = @(argv[2]);
-        NSUInteger initialPage = [@(argv[3]) integerValue];
-        [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        fcntl(STDOUT_FILENO, F_SETNOSIGPIPE, 1);
-        __attribute__((objc_precise_lifetime)) SettingsPanelApp *app = [SettingsPanelApp new];
-        app.config = [[Config alloc] initWithDirectory:[NSURL fileURLWithPath:directory isDirectory:YES]];
-        app.page = MIN(initialPage, SettingsPageAbout);
-        NSApp.delegate = app;
+        __attribute__((objc_precise_lifetime)) SettingsPanelApp *app;
+        @autoreleasepool {
+            NSString *directory = @(argv[2]);
+            NSUInteger initialPage = [@(argv[3]) integerValue];
+            [NSApplication sharedApplication];
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+            fcntl(STDOUT_FILENO, F_SETNOSIGPIPE, 1);
+            app = [SettingsPanelApp new];
+            app.config = [[Config alloc] initWithDirectory:[NSURL fileURLWithPath:directory isDirectory:YES]];
+            app.page = MIN(initialPage, SettingsPageAbout);
+            NSApp.delegate = app;
+        }
         [NSApp run];
         (void)app;
         return 0;

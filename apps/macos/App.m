@@ -1,3 +1,4 @@
+#import <QuartzCore/QuartzCore.h>
 #import "XSTWindow.h"
 #import "Wallpaper.h"
 #import <malloc/malloc.h>
@@ -12,19 +13,35 @@
 @property(nonatomic, strong) Config *config;
 @property(nonatomic, strong) Wallpaper *wallpaper;
 @end
-@implementation WindowTint
-- (void)drawRect:(NSRect)rect {
+@implementation WindowTint {
+    CALayer *_ground, *_photo;
+}
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer {
+    if (!_ground) {
+        _ground = [CALayer layer];
+        _ground.zPosition = -1;
+        _ground.frame = self.layer.bounds;
+        _ground.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        _ground.masksToBounds = YES;
+        _ground.allowsGroupOpacity = YES;
+        _photo = [CALayer layer];
+        _photo.frame = _ground.bounds;
+        _photo.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        _photo.contentsGravity = kCAGravityResizeAspectFill;
+        [_ground addSublayer:_photo];
+        [self.layer insertSublayer:_ground atIndex:0];
+    }
+    // Apply opacity to the composed background only. Text and controls above it stay opaque.
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     NSDictionary *v = self.config.values;
-    if (!v)
-        return;
-    CGFloat opacity = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency
-                          ? 1
-                          : [v[@"opacity"] doubleValue];
-    [[XColor(self.config.colors[@"background"]) colorWithAlphaComponent:opacity] setFill];
-    NSRectFillUsingOperation(rect, NSCompositingOperationCopy);
-    [self.wallpaper drawInRect:self.bounds
-                      fraction:[(v[@"backgroundImageOpacity"] ?: @0.22) doubleValue]
-                     operation:NSCompositingOperationSourceAtop];
+    _ground.backgroundColor = XColor(self.config.colors[@"background"]).CGColor;
+    _ground.opacity = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency
+                          ? 1 : [v[@"opacity"] floatValue];
+    _photo.contents = (__bridge id)[self.wallpaper.image CGImageForProposedRect:NULL context:nil hints:nil];
+    _photo.opacity = [(v[@"backgroundImageOpacity"] ?: @.22) floatValue];
+    [CATransaction commit];
 }
 - (void)viewDidChangeEffectiveAppearance {
     [super viewDidChangeEffectiveAppearance];
@@ -48,7 +65,10 @@
     SettingsProcess *_settings;
     Updates *_updates;
     NSStatusItem *_extra;
-    __weak NSMenu *_windowMenu;
+    __weak NSMenu *_windowMenu, *_installedMenu;
+    __weak Workspace *_menuWorkspace;
+    NSString *_menuLanguage;
+    NSDictionary *_menuShortcuts;
 }
 - (instancetype)initWithConfig:(Config *)config {
     if ((self = [super init]))
@@ -61,6 +81,11 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     return menu;
 }
 - (void)menus {
+    Workspace *workspace = _windows.lastObject.workspace;
+    NSDictionary *shortcuts = _config.values[@"shortcuts"] ?: @{};
+    NSString *language = _config.values[@"language"];
+    if (_installedMenu && NSApp.mainMenu == _installedMenu && _menuWorkspace == workspace &&
+        [_menuLanguage isEqual:language] && [_menuShortcuts isEqual:shortcuts]) return;
     NSMenu *bar = [NSMenu new];
     NSMenuItem *app = [bar addItemWithTitle:@"xst" action:NULL keyEquivalent:@""];
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"xst"];
@@ -87,7 +112,6 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     [file addItemWithTitle:XText(@"新建标签页", @"New Tab") action:@selector(dockTab:) keyEquivalent:@"t"]
         .target = self;
     [file addItem:NSMenuItem.separatorItem];
-    Workspace *workspace = _windows.lastObject.workspace;
     NSDictionary *destinations = @{
         @"increaseFont:" : view,
         @"decreaseFont:" : view,
@@ -163,6 +187,10 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
         }
     }
     NSApp.mainMenu = bar;
+    _installedMenu = bar;
+    _menuWorkspace = workspace;
+    _menuLanguage = language;
+    _menuShortcuts = shortcuts;
 }
 - (void)closeKeyWindow:(id)sender {
     [NSApp.keyWindow performClose:sender];
@@ -251,41 +279,29 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
                              [win.tint setNeedsDisplay:YES];
                  }];
     BOOL reduced = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
-    BOOL languageChanged = XSetLanguage(_config.values[@"language"]);
+    XSetLanguage(_config.values[@"language"]);
     for (TerminalWindow *win in _windows) {
         ((NSVisualEffectView *)win.contentView).state =
             reduced ? NSVisualEffectStateInactive : NSVisualEffectStateFollowsWindowActiveState;
         [win.tint setNeedsDisplay:YES];
         [win.workspace applyConfig];
     }
-    if (languageChanged)
-        [self menus];
+    if (_windows.count) [self menus];
     [self updateStatusItem];
-    XApplyShortcuts(NSApp.mainMenu, _config.values[@"shortcuts"]);
 }
 - (void)displaySettings:(NSNotification *)n {
     [self apply];
 }
+- (void)loadDockIcon {
+    NSURL *url = [NSBundle.mainBundle URLForResource:@"DockPrompt" withExtension:@"png"];
+    if (!url) return;
+    NSImage *art = [[NSImage alloc] initByReferencingURL:url];
+    art.size = NSMakeSize(512, 512);
+    art.cacheMode = NSImageCacheNever;
+    NSApp.applicationIconImage = art;
+}
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
-    // Use the artwork shipped in this running bundle, including when another
-    // copy with the same bundle identifier is registered from a disk image.
-    NSString *iconFile = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleIconFile"];
-    NSURL *url = iconFile ? [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:iconFile] : nil;
-    NSImage *art = url ? [[NSImage alloc] initWithContentsOfURL:url] : nil;
-    if (art) {
-        NSApp.applicationIconImage = [NSImage imageWithSize:NSMakeSize(512, 512)
-                                                    flipped:NO
-                                             drawingHandler:^BOOL(NSRect canvas) {
-                                                 NSRect tile = NSInsetRect(canvas, 48, 48);
-                                                 [[NSBezierPath bezierPathWithRoundedRect:tile
-                                                                                  xRadius:90
-                                                                                  yRadius:90] addClip];
-                                                 [art drawInRect:tile];
-                                                 return YES;
-                                             }];
-    }
     _wallpaper = [Wallpaper new];
-    _updates = [Updates new];
     if (!_config)
         _config = [Config new];
     _windows = [NSMutableArray array];
@@ -301,6 +317,7 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
              object:nil];
     [self apply];
     [self newWindow:nil];
+    [self loadDockIcon];
     if (_config.errorMessage)
         [self settings:nil];
 }
@@ -359,16 +376,17 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     win.tint = tint;
     win.tabbingMode = NSWindowTabbingModeDisallowed;
     [_windows addObject:win];
-    [self menus];
     [win center];
     if (_windows.count > 1) {
         NSRect last = _windows[_windows.count - 2].frame;
         [win cascadeTopLeftFromPoint:NSMakePoint(NSMinX(last) + 20, NSMaxY(last) - 20)];
     }
-    [win makeKeyAndOrderFront:nil];
-    [NSApp activateIgnoringOtherApps:YES];
+    // Start the PTY at its actual size while AppKit finishes activating the window.
+    [win.contentView layoutSubtreeIfNeeded];
     [workspace newTab:nil];
     [self apply];
+    [win makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
 }
 - (void)dockTab:(id)sender {
     TerminalWindow *win = _windows.lastObject;
@@ -443,6 +461,7 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     [_config openFile];
 }
 - (void)updates:(id)sender {
+    if (!_updates) _updates = [Updates new];
     [_updates check];
 }
 - (void)windowWillClose:(NSNotification *)n {

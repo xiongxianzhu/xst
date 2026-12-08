@@ -9,6 +9,7 @@ typedef NS_ENUM(NSInteger, SettingsPage) {
 };
 @interface Settings : NSWindowController
 - (instancetype)initWithConfig:(Config *)config;
+- (instancetype)initWithConfig:(Config *)config page:(SettingsPage)page;
 @property(nonatomic) NSUInteger selectedPage;
 - (void)showShortcuts;
 - (void)refresh;

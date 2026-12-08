@@ -15,6 +15,11 @@ bool xst_feed(Grid *, const uint8_t *, size_t);
 void xst_resize(Grid *, uint32_t, uint32_t);
 uint32_t xst_scroll_position(const Grid *, uint32_t *offset);
 bool xst_scroll(Grid *, int32_t lines);
+void xst_paint_extent(const Grid *, uint32_t *cols, uint32_t *rows);
+/* Before visiting dirty rows, move count raster rows from source to destination.
+   Pass reuse=false for a new backing, resize, selection, or font/palette change. */
+typedef struct { uint32_t source, destination, count; } XScrollCopy;
+XScrollCopy xst_begin_frame(Grid *, uint32_t visible_rows, bool reuse);
 bool xst_row_dirty(const Grid *, uint32_t);
 bool xst_row(Grid *, uint32_t, bool, void *,
              void (*)(void *, uint32_t, const uint8_t *, size_t, uint8_t, XStyle));

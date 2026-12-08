@@ -262,6 +262,11 @@ static void workspaceTest(Config *cfg) {
     NSMenu *menu = ws.sessionMenu;
     Terminal *first = (id)win.firstResponder;
     check([first isKindOfClass:Terminal.class], @"首个会话焦点");
+    // The first tab does not allocate a hidden strip; rename must still create a working field.
+    menuAction(menu, @"重命名标签页…");
+    NSTextField *initialTitle = [ws valueForKey:@"titleField"];
+    check(initialTitle.window == win && initialTitle.currentEditor, @"首个隐藏标签栏按需进入重命名");
+    [(NSTextView *)initialTitle.currentEditor doCommandBySelector:@selector(cancelOperation:)];
     [first.session send:[@"cd /tmp\r" dataUsingEncoding:NSUTF8StringEncoding]];
     check(waitFor(5,
                   ^BOOL {
@@ -295,8 +300,7 @@ static void workspaceTest(Config *cfg) {
     Terminal *bottom = (Terminal *)win.firstResponder;
     check(waitFor(3, ^BOOL {
         return [bottom valueForKey:@"blink"] && ![rightPane valueForKey:@"blink"] &&
-               ![first valueForKey:@"blink"] && [[rightPane valueForKey:@"overlayRow"] integerValue] < 0 &&
-               [[first valueForKey:@"overlayRow"] integerValue] < 0;
+               ![first valueForKey:@"blink"] && ![rightPane valueForKey:@"caret"] && ![first valueForKey:@"caret"];
     }), @"嵌套分屏只有最新分屏闪烁");
     shortcut(menu, win, @"w", NSEventModifierFlagCommand, 13);
     check(win.firstResponder == rightPane, @"关闭嵌套分屏恢复相邻分屏");
@@ -305,7 +309,7 @@ static void workspaceTest(Config *cfg) {
     check(survivingSurface && survivingSurface == [first valueForKey:@"renderer"], @"合并时保留终端显示层");
     check(win.firstResponder == first, @"⌘W 优先关闭活动分屏");
     check(waitFor(3, ^BOOL {
-        return [first valueForKey:@"blink"] && [[first valueForKey:@"overlayRow"] integerValue] >= 0;
+        return [first valueForKey:@"blink"] && [first valueForKey:@"caret"] != nil;
     }), @"合并至单分屏后恢复光标");
     verifyShellInput(win);
     shortcut(menu, win, @"d", NSEventModifierFlagCommand, 2);
@@ -517,7 +521,7 @@ static void dockTest(Config *cfg) {
           !closing.window && [[survivor valueForKey:@"hasFocus"] boolValue] && [second.title isEqual:@"Home"],
           @"关闭第二个标签后焦点回到仅剩的终端");
     check(waitFor(3, ^BOOL {
-        return [survivor valueForKey:@"renderer"] && [[survivor valueForKey:@"overlayRow"] integerValue] >= 0;
+        return [survivor valueForKey:@"renderer"] && [survivor valueForKey:@"caret"] != nil;
     }), @"剩余终端已绘制光标");
     verifyShellInput(second);
     NSRect original = second.frame;
@@ -613,6 +617,15 @@ static void clipboardSelectionTest(Config *cfg) {
     tabMouse(win, NSEventTypeLeftMouseUp, word, 2);
     [term copyToBoard:board];
     check([[board stringForType:NSPasteboardTypeString] isEqual:@"中文"], @"双击宽字符右半格选择并复制词块");
+    [term consume:[@"\033[0m\033[2J\033[Hx" dataUsingEncoding:NSUTF8StringEncoding]];
+    NSRect compact = [[term valueForKey:@"renderer"] frame];
+    check(NSWidth(compact) < NSWidth(term.bounds) && NSHeight(compact) < NSHeight(term.bounds) &&
+          NSMaxY(compact) == NSMaxY(term.bounds), @"短提示符只分配顶部绘制区域");
+    NSInteger colsBefore = term.cols, rowsBefore = term.rows;
+    NSString *edge = [NSString stringWithFormat:@"\0337\033[%ld;%ldH中\0338", (long)term.rows, (long)term.cols - 1];
+    [term consume:[edge dataUsingEncoding:NSUTF8StringEncoding]];
+    check(NSEqualRects([[term valueForKey:@"renderer"] frame], term.bounds) &&
+          term.cols == colsBefore && term.rows == rowsBefore, @"右下角内容扩展画布并保留原网格");
     NSMutableString *log = [NSMutableString stringWithString:@"\033[H\033[2J\033[3J"];
     for (int i = 0; i < 120; i++)
         [log appendFormat:@"line %03d\r\n", i];
@@ -710,6 +723,14 @@ int main(void) {
         Settings *settings = [[Settings alloc] initWithConfig:cfg];
         [settings showWindow:nil];
         NSWindow *preferences = settings.window;
+        for (NSString *mode in @[@"light", @"dark"]) {
+            [cfg setValueAt:@[@"appearance"] value:mode];
+            [settings refresh];
+            check([XHex(preferences.backgroundColor) isEqual:XHex(XColor(cfg.colors[@"background"]))],
+                  @"设置窗口随终端主题更新背景");
+        }
+        [cfg setValueAt:@[@"appearance"] value:@"system"];
+        [settings refresh];
         NSTextField *hexField = [settings valueForKey:@"cursorHex"];
         check(!hexField.currentEditor, @"打开设置不聚焦色值");
         [preferences makeFirstResponder:hexField];
@@ -771,7 +792,10 @@ int main(void) {
         check(!hexField.currentEditor, @"点击空白处结束色值编辑");
         NSColorWell *well = [[settings valueForKey:@"controls"] filteredArrayUsingPredicate:
             [NSPredicate predicateWithFormat:@"identifier == 'cursor.color'"]].firstObject;
+        [NSApp activateIgnoringOtherApps:YES];
+        [preferences makeKeyAndOrderFront:nil];
         [well scrollRectToVisible:well.bounds];
+        pump(.2);
         [NSApp sendAction:well.pulldownAction to:well.pulldownTarget from:well];
         NSPopover *palette = [settings valueForKey:@"palettePopover"];
         NSArray *chips = [palette.contentViewController.view.subviews filteredArrayUsingPredicate:
