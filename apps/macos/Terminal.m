@@ -94,7 +94,7 @@ static void XDrawCursorGlyph(Grid *grid, uint32_t x, uint32_t y, CGContextRef c,
 }
 @end
 
-// Inline composition may extend past the compact Metal drawable.
+// Keep inline composition independent of terminal texture updates.
 @interface MarkedTextView : NSView
 @property(nonatomic, weak) Terminal *terminal;
 @end
@@ -165,13 +165,6 @@ static void XDrawCursorGlyph(Grid *grid, uint32_t x, uint32_t y, CGContextRef c,
 - (void)scrollWheel:(NSEvent *)event { [self.superview scrollWheel:event]; }
 @end
 
-// Round up in cells so output can grow without reallocating a drawable on every keystroke.
-static NSInteger SurfaceCells(uint32_t used, NSInteger limit) {
-    NSInteger size = 1;
-    while (size < used && size < limit) size *= 2;
-    return MIN(size, limit);
-}
-
 enum { ASCIIRunCapacity = 128 };
 typedef struct {
     CGGlyph glyphs[ASCIIRunCapacity];
@@ -232,39 +225,13 @@ typedef struct {
     [self applyConfig];
     return self;
 }
-- (NSRect)renderFrame {
-    uint32_t cols, rows, x, y;
-    xst_paint_extent(_grid, &cols, &rows);
-    if (xst_cursor(_grid, &x, &y) & 1) {
-        cols = MAX(cols, x + 1);
-        rows = MAX(rows, y + 1);
-    }
-    if (_anchor != _head) return self.bounds;
-    NSInteger widthCells = SurfaceCells(cols, _cols);
-    NSInteger heightCells = SurfaceCells(rows, _rows);
-    CGFloat width = NSWidth(self.bounds), height = NSHeight(self.bounds);
-    if (widthCells < _cols) width = MIN(width, ceil(Pad + widthCells * _cw));
-    if (heightCells < _rows) height = MIN(height, ceil(Pad + heightCells * _ch));
-    return NSMakeRect(NSMinX(self.bounds), NSMaxY(self.bounds) - height, width, height);
-}
-- (void)updateRenderFrame {
-    if (!_renderer) return;
-    NSRect frame = [self renderFrame];
-    if (!NSEqualRects(_renderer.frame, frame)) {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        _renderer.frame = frame;
-        if (_caret) _caret.frame = self.caretFrameInRenderer;
-        [CATransaction commit];
-        _force = YES;
-        [_renderer setNeedsDisplay:YES];
-    }
-}
 - (void)attachRenderer {
     if (_renderer || !self.window || self.window.miniaturized || NSApp.hidden)
         return;
     _queue = SharedQueue();
-    _renderer = [[TerminalSurface alloc] initWithFrame:[self renderFrame] device:_queue.device];
+    _renderer = [[TerminalSurface alloc] initWithFrame:self.bounds device:_queue.device];
+    // A prompt redraw or selection must never resize a presented Metal drawable.
+    _renderer.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     _renderer.terminal = self;
     _renderer.paused = YES;
     _renderer.enableSetNeedsDisplay = YES;
@@ -343,7 +310,6 @@ typedef struct {
             }
         }
     }
-    [self updateRenderFrame];
     _force = YES;
     [_renderer setNeedsDisplay:YES];
 }
@@ -407,7 +373,6 @@ typedef struct {
 - (uint32_t)search:(NSString *)text step:(int)step current:(uint32_t *)current {
     NSData *query = [text dataUsingEncoding:NSUTF8StringEncoding];
     uint32_t total = xst_search(_grid, query.bytes, query.length, step, current);
-    [self updateRenderFrame];
     _force = YES;
     [_renderer setNeedsDisplay:YES];
     if (_scroller) [self updateScroller];
@@ -423,7 +388,6 @@ typedef struct {
                   backward, &start, &end)) return NO;
     _anchor = xst_viewport_origin(_grid) + start;
     _head = xst_viewport_origin(_grid) + end;
-    [self updateRenderFrame];
     _force = YES;
     [_renderer setNeedsDisplay:YES];
     if (_scroller) [self updateScroller];
@@ -487,7 +451,6 @@ typedef struct {
                                                userInfo:nil repeats:YES];
         [NSRunLoop.mainRunLoop addTimer:_selectionTimer forMode:NSRunLoopCommonModes];
     }
-    [self updateRenderFrame];
     _force = YES;
     [_renderer setNeedsDisplay:YES];
 }
@@ -714,7 +677,6 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
     [_markedView setNeedsDisplay:YES];
 }
 - (void)resetBlink {
-    [self updateRenderFrame];
     uint32_t x = 0, y = 0;
     BOOL show = _renderer && _grid && _hasFocus && self.window.keyWindow &&
                 (self.window.occlusionState & NSWindowOcclusionStateVisible) &&

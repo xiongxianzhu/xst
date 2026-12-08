@@ -158,8 +158,8 @@ static void compositionStabilityTest(Config *config) {
         check(waitFor(2, ^BOOL { return win.keyWindow && [term valueForKey:@"pixels"] != nil; }),
               @"预编辑测试窗口完成绘制");
         NSView *surface = [term valueForKey:@"renderer"];
-        NSRect compact = surface.frame;
-        check(NSWidth(compact) < NSWidth(term.bounds), @"短提示符使用紧凑画布");
+        NSRect paneFrame = surface.frame;
+        check(NSEqualRects(paneFrame, term.bounds), @"输入画布与分屏对齐");
         id pixels = [term valueForKey:@"pixels"];
         NSRect anchor = [term firstRectForCharacterRange:NSMakeRange(0, 0) actualRange:NULL];
         NSView *overlay = nil;
@@ -170,12 +170,12 @@ static void compositionStabilityTest(Config *config) {
             NSRect candidate = [term firstRectForCharacterRange:term.selectedRange actualRange:NULL];
             NSView *current = [term valueForKey:@"markedView"];
             check(current.window == win && (!overlay || overlay == current), @"组词和切换候选复用同一预编辑视图");
-            check(NSEqualPoints(anchor.origin, candidate.origin) && NSEqualRects(compact, surface.frame) &&
+            check(NSEqualPoints(anchor.origin, candidate.origin) && NSEqualRects(paneFrame, surface.frame) &&
                   pixels == [term valueForKey:@"pixels"], @"拼音、候选和退格不移动锚点或重建终端画布");
             overlay = current;
         }
         [term unmarkText];
-        check(!overlay.superview && NSEqualRects(compact, surface.frame) &&
+        check(!overlay.superview && NSEqualRects(paneFrame, surface.frame) &&
               win.firstResponder == term && !term.hasMarkedText, @"取消组词恢复光标及输入焦点");
     }
     [win close];
@@ -835,12 +835,12 @@ static void clipboardSelectionTest(Config *cfg) {
     pump(.2);
     NSView *renderer = [term valueForKey:@"renderer"];
     NSRect originalCaret = caretInTerminal(term);
-    check(NSHeight(renderer.frame) < NSHeight(term.bounds), @"少量输出使用紧凑画布");
+    check(NSEqualRects(renderer.frame, term.bounds), @"少量输出时保持分屏画布");
     tabMouse(win, NSEventTypeLeftMouseDown, start, 1);
     tabMouse(win, NSEventTypeLeftMouseDragged, end, 1);
     tabMouse(win, NSEventTypeLeftMouseUp, end, 1);
     check(NSEqualRects(renderer.frame, term.bounds) && NSEqualRects(originalCaret, caretInTerminal(term)),
-          @"跨行拖选扩展画布时光标留在原输入位置");
+          @"跨行拖选时光标留在原输入位置");
     NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
     [term copyToBoard:board];
     check([[board stringForType:NSPasteboardTypeString] isEqual:@"中文  A\n\nlast"],
@@ -849,22 +849,25 @@ static void clipboardSelectionTest(Config *cfg) {
                                      [board stringForType:NSPasteboardTypeString]]);
     tabMouse(win, NSEventTypeLeftMouseDown, end, 1);
     tabMouse(win, NSEventTypeLeftMouseUp, end, 1);
-    check(NSHeight(renderer.frame) < NSHeight(term.bounds) && NSEqualRects(originalCaret, caretInTerminal(term)),
-          @"清除选区后紧凑画布中的光标仍对齐");
+    check(NSEqualRects(renderer.frame, term.bounds) && NSEqualRects(originalCaret, caretInTerminal(term)),
+          @"清除选区后光标仍对齐");
     NSPoint word = NSMakePoint(start.x + cw * 3.8, start.y);
     tabMouse(win, NSEventTypeLeftMouseDown, word, 2);
     tabMouse(win, NSEventTypeLeftMouseUp, word, 2);
     [term copyToBoard:board];
     check([[board stringForType:NSPasteboardTypeString] isEqual:@"中文"], @"双击宽字符右半格选择并复制词块");
     [term consume:[@"\033[0m\033[2J\033[Hx" dataUsingEncoding:NSUTF8StringEncoding]];
-    NSRect compact = [[term valueForKey:@"renderer"] frame];
-    check(NSWidth(compact) < NSWidth(term.bounds) && NSHeight(compact) < NSHeight(term.bounds) &&
-          NSMaxY(compact) == NSMaxY(term.bounds), @"短提示符只分配顶部绘制区域");
+    CGSize drawableSize = [(MTKView *)renderer drawableSize];
+    for (int i = 0; i < 20; ++i) {
+        [term consume:[@"\r\n\033[44m ~ \033[0m " dataUsingEncoding:NSUTF8StringEncoding]];
+        check(NSEqualRects(renderer.frame, term.bounds) && CGSizeEqualToSize([(MTKView *)renderer drawableSize], drawableSize),
+              @"彩色提示符连续换行和滚屏时保持显示纹理尺寸");
+    }
     NSInteger colsBefore = term.cols, rowsBefore = term.rows;
     NSString *edge = [NSString stringWithFormat:@"\0337\033[%ld;%ldH中\0338", (long)term.rows, (long)term.cols - 1];
     [term consume:[edge dataUsingEncoding:NSUTF8StringEncoding]];
     check(NSEqualRects([[term valueForKey:@"renderer"] frame], term.bounds) &&
-          term.cols == colsBefore && term.rows == rowsBefore, @"右下角内容扩展画布并保留原网格");
+          term.cols == colsBefore && term.rows == rowsBefore, @"右下角内容保留原画布和网格");
     NSMutableString *log = [NSMutableString stringWithString:@"\033[H\033[2J\033[3J"];
     for (int i = 0; i < 120; i++)
         [log appendFormat:@"line %03d\r\n", i];
@@ -891,8 +894,8 @@ static void clipboardSelectionTest(Config *cfg) {
     check(indicator.window == win && indicator.doubleValue == 0 && [[indicator valueForKey:@"knobProportion"] doubleValue] < 1 &&
           NSHeight([[indicator valueForKey:@"knobRect"] rectValue]) >= 28, @"滚动到顶部显示滑块");
     check([firstRow() isEqual:@"line 000"] && ![latest isEqual:@"line 000"], @"滚轮可向上查看并复制最早输出");
-    NSPoint top = [term convertPoint:NSMakePoint(12, NSMaxY(term.bounds)-1) toView:nil];
-    NSPoint bottom = [term convertPoint:NSMakePoint(12 + 8*cw, 1) toView:nil];
+    NSPoint top = [term convertPoint:NSMakePoint(12, NSMaxY(term.bounds)-8) toView:nil];
+    NSPoint bottom = [term convertPoint:NSMakePoint(12 + 8*cw, 8) toView:nil];
     tabMouse(win, NSEventTypeLeftMouseDown, top, 1);
     tabMouse(win, NSEventTypeLeftMouseDragged, bottom, 1);
     check(waitFor(3, ^BOOL {
