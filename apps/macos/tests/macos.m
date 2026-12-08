@@ -590,6 +590,44 @@ static void verifyRecording(Settings *guide, Config *cfg) {
     self.requestedExit = YES;
 }
 @end
+static NSButton *buttonNamed(NSView *view, NSString *title) {
+    if ([view isKindOfClass:NSButton.class] && [((NSButton *)view).title isEqual:title])
+        return (NSButton *)view;
+    for (NSView *child in view.subviews) {
+        NSButton *button = buttonNamed(child, title);
+        if (button) return button;
+    }
+    return nil;
+}
+static void chooseAlertButton(NSString *expected, NSString *choice) {
+    NSTimer *timer = [NSTimer timerWithTimeInterval:.12 repeats:NO block:^(NSTimer *unused) {
+        NSWindow *window = NSApp.modalWindow;
+        check(window && buttonNamed(window.contentView, expected), [@"原生弹窗显示按钮 " stringByAppendingString:expected]);
+        NSButton *button = buttonNamed(window.contentView, choice);
+        check(button != nil, choice);
+        [button performClick:nil];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSModalPanelRunLoopMode];
+}
+@interface Updates (RestartChecks)
+- (void)updateReadyWithConsent:(NSFileHandle *)consent;
+@end
+static void restartPromptTest(void) {
+    FixtureApplication *application = (FixtureApplication *)NSApp;
+    Updates *updates = [[Updates alloc] initWithRepository:@"example/xst" version:@"0.1.0" session:nil];
+    [updates setValue:@"v0.2.0" forKey:@"transferTag"];
+    NSPipe *pipe = [NSPipe pipe];
+    chooseAlertButton(@"立即重启", @"稍后重启");
+    [updates updateReadyWithConsent:pipe.fileHandleForWriting];
+    check(!application.requestedExit && [updates.availabilitySymbol isEqual:@"arrow.clockwise.circle.fill"],
+          @"稍后重启保留已准备好的更新");
+    chooseAlertButton(@"稍后重启", @"立即重启");
+    [updates check];
+    check(application.requestedExit && [[pipe.fileHandleForReading readDataOfLength:1]
+          isEqual:[@"Y" dataUsingEncoding:NSUTF8StringEncoding]], @"立即重启向安装助手发送确认");
+    application.requestedExit = NO;
+    [updates stopMonitoring];
+}
 @interface FixtureApp : App
 @end
 @implementation FixtureApp
@@ -610,6 +648,16 @@ static void dockTest(Config *cfg) {
           @"中文菜单顺序");
     check(waitFor(3, ^BOOL { return [NSApp.keyWindow.contentView respondsToSelector:@selector(updateBackground)]; }), @"终端窗口已完成显示");
     NSWindow *first = NSApp.keyWindow;
+    NSMenu *appMenu = NSApp.mainMenu.itemArray.firstObject.submenu;
+    check([[appMenu itemWithTitle:@"设置"].keyEquivalent isEqual:@","] &&
+          [appMenu itemWithTitle:@"检查更新"].action == @selector(updates:), @"应用菜单完整显示设置和检查更新");
+    NSAppearance *appearance = NSApp.appearance;
+    for (NSAppearanceName mode in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
+        NSApp.appearance = [NSAppearance appearanceNamed:mode];
+        chooseAlertButton(@"GitHub", @"好");
+        menuAction(appMenu, @"关于 xst");
+    }
+    NSApp.appearance = appearance;
     CGFloat originalOpacity = [cfg.values[@"opacity"] doubleValue];
     for (NSNumber *level in @[@1, @0.45, @0]) {
         [cfg setValueAt:@[@"opacity"] value:level];
@@ -661,6 +709,13 @@ static void dockTest(Config *cfg) {
     [guide showWindow:nil];
     check(guide.selectedPage == 3, @"快捷键页");
     verifyRecording(guide, cfg);
+    guide.selectedPage = SettingsPageAbout;
+    NSButton *github = buttonNamed(guide.window.contentView, @"GitHub");
+    [guide.window setContentSize:guide.window.contentMinSize];
+    [guide.window.contentView layoutSubtreeIfNeeded];
+    check(github.target == guide && github.action == @selector(openRepository:) &&
+          NSContainsRect(guide.window.contentView.bounds, [github convertRect:github.bounds toView:guide.window.contentView]) &&
+          [guide.window makeFirstResponder:github], @"最小窗口下 GitHub 按钮可见且可获得焦点");
     [guide close];
     [NSApp activateIgnoringOtherApps:YES];
     [second makeKeyAndOrderFront:nil];
@@ -979,6 +1034,7 @@ int main(void) {
         check([cfg.values[@"cursor"][@"color"] isEqual:chip.toolTip], @"点击色块保存光标颜色");
         [settings close];
         check([cfg.fileURL.path isEqual:file.path], @"配置文件实际路径");
+        restartPromptTest();
         workspaceTest(cfg);
         searchPanelTest(cfg);
         dockTest(cfg);

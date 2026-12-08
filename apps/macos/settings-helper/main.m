@@ -23,7 +23,7 @@
            *window = group(XText(@"窗口", @"Window")), *help = group(XText(@"帮助", @"Help"));
     [app addItemWithTitle:XText(@"关于 xst", @"About xst") action:@selector(about:) keyEquivalent:@""]
         .target = self;
-    [app addItemWithTitle:XText(@"检查更新…", @"Check for Updates…")
+    [app addItemWithTitle:XText(@"检查更新", @"Check for Updates")
                    action:@selector(updates:)
             keyEquivalent:@""]
         .target = self;

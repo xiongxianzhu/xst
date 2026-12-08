@@ -28,7 +28,7 @@ NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid
     return NSOrderedSame;
 }
 @implementation Updates {
-    BOOL _busy, _manual, _monitoring;
+    BOOL _busy, _manual, _monitoring, _showingRestartPrompt;
     NSTimer *_timer;
     NSMutableDictionary *_state;
     NSString *_stateKey;
@@ -163,13 +163,23 @@ NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid
     [self recordResult:YES];
     if (_manual) [self presentTag:tag notes:notes];
 }
+- (void)updateReadyWithConsent:(NSFileHandle *)consent {
+    _consent = consent;
+    if (_availabilityChanged) _availabilityChanged();
+    [self confirmRestart];
+}
 - (void)confirmRestart {
+    if (!_consent || _showingRestartPrompt) return;
+    _showingRestartPrompt = YES;
     NSAlert *alert = [NSAlert new];
-    alert.messageText = self.availabilityText;
+    alert.messageText = [NSString stringWithFormat:XText(@"%@ 已准备好安装", @"%@ is ready to install"), _transferTag];
     alert.informativeText = XText(@"重启将关闭所有终端窗口和正在运行的会话。请先保存工作。", @"Restarting closes all terminal windows and running sessions. Save your work first.");
-    [alert addButtonWithTitle:XText(@"稍后", @"Later")];
-    [alert addButtonWithTitle:XText(@"重启并更新", @"Restart and Update")];
-    if ([alert runModal] == NSAlertSecondButtonReturn && _consent) {
+    [alert addButtonWithTitle:XText(@"稍后重启", @"Restart Later")];
+    [alert addButtonWithTitle:XText(@"立即重启", @"Restart Now")];
+    [NSApp activateIgnoringOtherApps:YES];
+    NSModalResponse choice = [alert runModal];
+    _showingRestartPrompt = NO;
+    if (choice == NSAlertSecondButtonReturn && _consent) {
         char yes = 'Y';
         if (write(_consent.fileDescriptor, &yes, 1) == 1) [NSApp terminate:nil];
     }
@@ -217,8 +227,7 @@ NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid
                 [fm removeItemAtURL:dir error:nil];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (self->_monitoring && reply.length && *(const char *)reply.bytes == 'R') {
-                        self->_consent = input.fileHandleForWriting;
-                        if (self->_availabilityChanged) self->_availabilityChanged();
+                        [self updateReadyWithConsent:input.fileHandleForWriting];
                     } else {
                         [input.fileHandleForWriting closeFile];
                         [self transferFailed:page];

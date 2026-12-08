@@ -40,7 +40,7 @@ NSArray<NSArray *> *XShortcutCommands(void) {
     return [[@[
         @[ XText(@"拷贝", @"Copy"), @"copy:", @"c", cmd ],
         @[ XText(@"粘贴", @"Paste"), @"paste:", @"v", cmd ],
-        @[ XText(@"设置…", @"Settings…"), @"settings:", @",", cmd ],
+        @[ XText(@"设置", @"Settings"), @"settings:", @",", cmd ],
         @[ XText(@"新建窗口", @"New Window"), @"newWindow:", @"n", cmd ],
         @[ XText(@"最小化", @"Minimize"), @"performMiniaturize:", @"m", cmd ],
         @[ XText(@"退出 xst", @"Quit xst"), @"terminate:", @"q", cmd ]

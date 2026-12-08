@@ -1,3 +1,4 @@
+#import "AppInfo.h"
 #import <QuartzCore/QuartzCore.h>
 #import "XSTWindow.h"
 #import "Wallpaper.h"
@@ -94,8 +95,8 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     app.submenu = menu;
     for (NSArray *item in @[
              @[ XText(@"关于 xst", @"About xst"), @"about:", @"" ],
-             @[ XText(@"设置…", @"Settings…"), @"settings:", @"," ],
-             @[ XText(@"检查更新…", @"Check for Updates…"), @"updates:", @"" ],
+             @[ XText(@"设置", @"Settings"), @"settings:", @"," ],
+             @[ XText(@"检查更新", @"Check for Updates"), @"updates:", @"" ],
              @[ XText(@"退出 xst", @"Quit xst"), @"terminate:", @"q" ]
          ]) {
         NSMenuItem *mi = [menu addItemWithTitle:item[0]
@@ -259,7 +260,7 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     }
     NSMenu *menu = [self applicationDockMenu:NSApp];
     [menu addItem:NSMenuItem.separatorItem];
-    [menu addItemWithTitle:XText(@"设置…", @"Settings…") action:@selector(settings:) keyEquivalent:@""]
+    [menu addItemWithTitle:XText(@"设置", @"Settings") action:@selector(settings:) keyEquivalent:@""]
         .target = self;
     [menu addItemWithTitle:XText(@"退出 xst", @"Quit xst") action:@selector(terminate:) keyEquivalent:@""]
         .target = NSApp;
@@ -448,15 +449,15 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     [self openSettingsPage:SettingsPageCurrent];
 }
 - (void)about:(id)sender {
-    NSString *url = @"https://github.com/xiongxianzhu/xst";
-    NSAttributedString *credits =
-        [[NSAttributedString alloc] initWithString:url
-                                        attributes:@{NSLinkAttributeName : [NSURL URLWithString:url]}];
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = XText(@"关于 xst", @"About xst");
+    NSString *build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"];
+    NSString *version = build.length ? [NSString stringWithFormat:@"%@ (%@)", XAppVersion(), build] : XAppVersion();
+    alert.informativeText = [NSString stringWithFormat:XText(@"版本 %@", @"Version %@"), version];
+    [alert addButtonWithTitle:XText(@"好", @"OK")];
+    [alert addButtonWithTitle:@"GitHub"];
     [NSApp activateIgnoringOtherApps:YES];
-    [NSApp orderFrontStandardAboutPanelWithOptions:@{
-        NSAboutPanelOptionApplicationName : @"xst",
-        NSAboutPanelOptionCredits : credits
-    }];
+    if ([alert runModal] == NSAlertSecondButtonReturn) XOpenProjectRepository();
 }
 - (void)shortcuts:(id)sender {
     [self openSettingsPage:SettingsPageShortcuts];

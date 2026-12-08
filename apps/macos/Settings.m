@@ -1,3 +1,4 @@
+#import "AppInfo.h"
 #import "XSTWindow.h"
 #import "Wallpaper.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -805,25 +806,18 @@ static NSString *const MesloDownload =
 }
 - (void)buildAbout {
     [self group:@"xst"];
-    NSBundle *bundle = NSBundle.mainBundle;
-    NSString *version = [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"dev";
-    NSButton *update = [NSButton buttonWithTitle:XText(@"检查更新…", @"Check for Updates…")
+    NSString *version = XAppVersion();
+    NSButton *update = [NSButton buttonWithTitle:XText(@"检查更新", @"Check for Updates")
                                           target:NSApp.delegate
                                           action:@selector(updates:)];
     [self row:XText(@"版本", @"Version")
          view:[NSStackView stackViewWithViews:@[ [NSTextField labelWithString:version], update ]]];
-    NSString *url = @"https://github.com/xiongxianzhu/xst";
-    NSTextField *link =
-        [NSTextField labelWithAttributedString:[[NSAttributedString alloc]
-                                                   initWithString:url
-                                                       attributes:@{
-                                                           NSLinkAttributeName : [NSURL URLWithString:url],
-                                                           NSFontAttributeName : [NSFont systemFontOfSize:13]
-                                                       }]];
-    link.selectable = YES;
-    link.allowsEditingTextAttributes = YES;
-    link.toolTip = url;
-    [self row:@"GitHub" view:link];
+    NSButton *github = [NSButton buttonWithTitle:@"GitHub" target:self action:@selector(openRepository:)];
+    [self row:XText(@"项目仓库", @"Repository") view:github];
+    [github setAccessibilityLabel:XText(@"在 GitHub 上打开 xst 仓库", @"Open xst on GitHub")];
+}
+- (void)openRepository:(id)sender {
+    XOpenProjectRepository();
 }
 - (void)buildTerminal {
     [self group:XText(@"通用", @"General")];
