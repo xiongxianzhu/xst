@@ -51,7 +51,7 @@ class Session {
   public:
     Session() = default;
     Session(const Session &) = delete;
-    HRESULT start(std::wstring command, COORD size) {
+    HRESULT start(std::wstring command, COORD size, const wchar_t *directory = nullptr) {
         HANDLE readInput{}, writeOutput{};
         if (!CreatePipe(&readInput, &input, nullptr, 0))
             return HRESULT_FROM_WIN32(GetLastError());
@@ -78,7 +78,7 @@ class Session {
         if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
                                        console, sizeof console, nullptr, nullptr) ||
             !CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE,
-                            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, nullptr, nullptr,
+                            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, nullptr, directory,
                             &startup.StartupInfo, &child))
             hr = HRESULT_FROM_WIN32(GetLastError());
         DeleteProcThreadAttributeList(startup.lpAttributeList);

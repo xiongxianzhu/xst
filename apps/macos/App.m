@@ -8,16 +8,18 @@
 #import "SettingsProcess.h"
 #import "Updates.h"
 
-// The titlebar and terminal share this single tint over the window material.
+// Composite only the background layers against the desktop.
 @interface WindowTint : NSView
 @property(nonatomic, strong) Config *config;
 @property(nonatomic, strong) Wallpaper *wallpaper;
+- (void)updateBackground;
 @end
 @implementation WindowTint {
     CALayer *_ground, *_photo;
 }
 - (BOOL)wantsUpdateLayer { return YES; }
-- (void)updateLayer {
+- (void)updateLayer { [self updateBackground]; }
+- (void)updateBackground {
     if (!_ground) {
         _ground = [CALayer layer];
         _ground.zPosition = -1;
@@ -37,8 +39,7 @@
     [CATransaction setDisableActions:YES];
     NSDictionary *v = self.config.values;
     _ground.backgroundColor = XColor(self.config.colors[@"background"]).CGColor;
-    _ground.opacity = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency
-                          ? 1 : [v[@"opacity"] floatValue];
+    _ground.opacity = [v[@"opacity"] floatValue];
     _photo.contents = (__bridge id)[self.wallpaper.image CGImageForProposedRect:NULL context:nil hints:nil];
     _photo.opacity = [(v[@"backgroundImageOpacity"] ?: @.22) floatValue];
     [CATransaction commit];
@@ -112,8 +113,13 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
         .target = self;
     [file addItemWithTitle:XText(@"新建标签页", @"New Tab") action:@selector(dockTab:) keyEquivalent:@"t"]
         .target = self;
+    [file addItemWithTitle:XText(@"保存当前布局", @"Save Current Layout")
+                    action:@selector(saveLayout:) keyEquivalent:@""].target = workspace;
+    [file addItemWithTitle:XText(@"恢复已存布局", @"Restore Saved Layout")
+                    action:@selector(restoreLayout:) keyEquivalent:@""].target = workspace;
     [file addItem:NSMenuItem.separatorItem];
     NSDictionary *destinations = @{
+        @"findOutput:" : edit, @"findNext:" : edit, @"findPrevious:" : edit,
         @"increaseFont:" : view,
         @"decreaseFont:" : view,
         @"closePane:" : file,
@@ -277,14 +283,11 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
                      App *app = weak;
                      if (app)
                          for (TerminalWindow *win in app->_windows)
-                             [win.tint setNeedsDisplay:YES];
+                             [win.tint updateBackground];
                  }];
-    BOOL reduced = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
     XSetLanguage(_config.values[@"language"]);
     for (TerminalWindow *win in _windows) {
-        ((NSVisualEffectView *)win.contentView).state =
-            reduced ? NSVisualEffectStateInactive : NSVisualEffectStateFollowsWindowActiveState;
-        [win.tint setNeedsDisplay:YES];
+        [win.tint updateBackground];
         [win.workspace applyConfig];
     }
     [self refreshReleaseButtons];
@@ -342,16 +345,12 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     win.titlebarAppearsTransparent = YES;
     win.titleVisibility = NSWindowTitleHidden;
     win.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
-    NSVisualEffectView *material = [[NSVisualEffectView alloc] initWithFrame:win.contentView.bounds];
-    material.material = NSVisualEffectMaterialUnderWindowBackground;
-    material.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-    win.contentView = material;
-    WindowTint *tint = [[WindowTint alloc] initWithFrame:material.bounds];
+    WindowTint *tint = [[WindowTint alloc] initWithFrame:win.contentView.bounds];
     tint.config = _config;
     tint.wallpaper = _wallpaper;
     tint.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     tint.wantsLayer = YES;
-    [material addSubview:tint];
+    win.contentView = tint;
     NSString *shell = _config.values[@"shell"];
     if (!shell.length)
         shell = XDefaultShell();

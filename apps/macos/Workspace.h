@@ -6,5 +6,7 @@
 - (NSMenu *)sessionMenu;
 - (void)newTab:(id)sender;
 - (void)applyConfig;
+- (void)saveLayout:(id)sender;
+- (void)restoreLayout:(id)sender;
 - (void)stop;
 @end

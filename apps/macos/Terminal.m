@@ -76,11 +76,13 @@ static void XDrawCursorGlyph(Grid *grid, uint32_t x, uint32_t y, CGContextRef c,
 - (void)paintTerminal;
 - (void)scrollWheelDidEndTracking;
 - (void)drawCursorGlyph:(CGContextRef)c;
+- (void)drawMarkedTextInContext:(CGContextRef)c;
 @end
 @interface TerminalSurface : MTKView
 @property(nonatomic, weak) Terminal *terminal;
 @end
 @implementation TerminalSurface
+- (BOOL)isOpaque { return NO; }
 - (void)drawRect:(NSRect)dirty {
     [self.terminal paintTerminal];
 }
@@ -89,6 +91,18 @@ static void XDrawCursorGlyph(Grid *grid, uint32_t x, uint32_t y, CGContextRef c,
 }
 - (BOOL)acceptsFirstResponder {
     return NO;
+}
+@end
+
+// Inline composition may extend past the compact Metal drawable.
+@interface MarkedTextView : NSView
+@property(nonatomic, weak) Terminal *terminal;
+@end
+@implementation MarkedTextView
+- (BOOL)isOpaque { return NO; }
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+- (void)drawRect:(NSRect)dirty {
+    [self.terminal drawMarkedTextInContext:NSGraphicsContext.currentContext.CGContext];
 }
 @end
 
@@ -192,7 +206,8 @@ typedef struct {
     id<MTLCommandQueue> _queue;
     TerminalSurface *_renderer;
     TerminalCaret *_caret;
-    NSInteger _overlayRow;
+    MarkedTextView *_markedView;
+    NSRect _inputAnchorOnScreen;
     NSUInteger _anchor, _head;
     int _paintingRow;
     dispatch_source_t _blink;
@@ -210,7 +225,6 @@ typedef struct {
     _cols = 80;
     _rows = 24;
     _grid = xst_new(_cols, _rows);
-    _overlayRow = -1;
     _marked = @"";
     [self applyConfig];
     return self;
@@ -222,7 +236,7 @@ typedef struct {
         cols = MAX(cols, x + 1);
         rows = MAX(rows, y + 1);
     }
-    if (_marked.length || _anchor != _head) return self.bounds;
+    if (_anchor != _head) return self.bounds;
     NSInteger widthCells = SurfaceCells(cols, _cols);
     NSInteger heightCells = SurfaceCells(rows, _rows);
     CGFloat width = NSWidth(self.bounds), height = NSHeight(self.bounds);
@@ -256,6 +270,8 @@ typedef struct {
     [_renderer setNeedsDisplay:YES];
 }
 - (void)detachRenderer {
+    [_markedView removeFromSuperview];
+    _markedView = nil;
     [_caret removeFromSuperlayer];
     _caret = nil;
     [self releaseSurface];
@@ -376,6 +392,28 @@ typedef struct {
     }
     [self updateScroller];
     [self scrollWheelDidEndTracking];
+}
+- (uint32_t)search:(NSString *)text step:(int)step current:(uint32_t *)current {
+    NSData *query = [text dataUsingEncoding:NSUTF8StringEncoding];
+    uint32_t total = xst_search(_grid, query.bytes, query.length, step, current);
+    [self updateRenderFrame];
+    _force = YES;
+    [_renderer setNeedsDisplay:YES];
+    if (_scroller) [self updateScroller];
+    return total;
+}
+- (BOOL)findText:(NSString *)text backward:(BOOL)backward {
+    NSData *query = [text dataUsingEncoding:NSUTF8StringEncoding];
+    uint32_t start, end;
+    if (!xst_find(_grid, query.bytes, query.length, backward ? MIN(_anchor, _head) : MAX(_anchor, _head),
+                  backward, &start, &end)) return NO;
+    _anchor = start;
+    _head = end;
+    [self updateRenderFrame];
+    _force = YES;
+    [_renderer setNeedsDisplay:YES];
+    if (_scroller) [self updateScroller];
+    return YES;
 }
 - (void)scrollLines:(int32_t)lines {
     if (xst_scroll(_grid, lines)) {
@@ -501,6 +539,8 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
     [NSNotificationCenter.defaultCenter removeObserver:self];
     if (self.window) {
         if (_advance > 0) [self updateSize];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(inputWindowMoved:)
+                                                   name:NSWindowDidMoveNotification object:self.window];
         for (NSString *name in @[
                  NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
                  NSWindowDidChangeOcclusionStateNotification
@@ -513,6 +553,7 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
     [self attachRenderer];
     [self resetBlink];
 }
+- (void)inputWindowMoved:(NSNotification *)note { [self updateInputAnchor]; }
 - (void)makeBackingPurgeable {
     if (!_inFlight && !_drawAgain && _pixels && !_backingVolatile) {
         [_pixels setPurgeableState:MTLPurgeableStateVolatile];
@@ -578,6 +619,45 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
     XDrawCursorGlyph(_grid, x, y, c, _font, _cursor, 0, bottom + _baseline, _caret.bounds,
                      CGRectMake(0, bottom, _cw, _ch));
 }
+- (NSRect)inputCell {
+    uint32_t x, y;
+    xst_cursor(_grid, &x, &y);
+    return NSMakeRect(Pad + x * _cw, NSMaxY(self.bounds) - Pad - (y + 1) * _ch, _cw, _ch);
+}
+- (void)updateInputAnchor {
+    if (!_grid || self.window.firstResponder != self) return;
+    NSRect anchor = [self.window convertRectToScreen:[self convertRect:self.inputCell toView:nil]];
+    if (!NSEqualRects(anchor, _inputAnchorOnScreen)) {
+        _inputAnchorOnScreen = anchor;
+        [self.inputContext invalidateCharacterCoordinates];
+    }
+}
+- (void)drawMarkedTextInContext:(CGContextRef)c {
+    CGContextClearRect(c, _markedView.bounds);
+    CGFloat width = ceil([_marked sizeWithAttributes:@{NSFontAttributeName:_font}].width);
+    CGContextSetFillColorWithColor(c, _bg.CGColor);
+    CGContextFillRect(c, CGRectMake(0, 0, width, _ch));
+    Text(c, _marked, _font, _fg, CGPointMake(0, _baseline), CGRectZero, nil);
+    CGContextSetFillColorWithColor(c, _cursor.CGColor);
+    CGContextFillRect(c, CGRectMake(0, 0, width, 1));
+}
+- (void)updateMarkedView {
+    if (!_marked.length || !_renderer || !_hasFocus || !self.window.keyWindow) {
+        [_markedView removeFromSuperview];
+        _markedView = nil;
+        return;
+    }
+    if (!_markedView) {
+        _markedView = [MarkedTextView new];
+        _markedView.terminal = self;
+        _markedView.wantsLayer = YES;
+        [self addSubview:_markedView positioned:NSWindowAbove relativeTo:_renderer];
+    }
+    NSRect frame = self.inputCell;
+    frame.size.width = MAX(0, NSWidth(self.bounds) - Pad - NSMinX(frame));
+    if (!NSEqualRects(_markedView.frame, frame)) _markedView.frame = frame;
+    [_markedView setNeedsDisplay:YES];
+}
 - (void)resetBlink {
     [self updateRenderFrame];
     uint32_t x = 0, y = 0;
@@ -627,7 +707,8 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
         dispatch_source_cancel(_blink);
         _blink = nil;
     }
-    if (_marked.length || _overlayRow >= 0) [_renderer setNeedsDisplay:YES];
+    [self updateMarkedView];
+    [self updateInputAnchor];
 }
 - (NSFont *)symbolFont {
     // Some shell prompts use private-use characters for powerline separators.
@@ -730,11 +811,11 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
         _cols = cols;
         _rows = rows;
         xst_resize(_grid, cols, rows);
+        if (_searchNeedsRefresh) _searchNeedsRefresh();
         [_session resizeCols:cols rows:rows];
         if (_scroller) [self updateScroller];
     }
     [self resetBlink];
-    if (self.window.firstResponder == self) [self.inputContext invalidateCharacterCoordinates];
     [_renderer setNeedsDisplay:YES];
 }
 static void Reply(void *ctx, const uint8_t *p, size_t n) {
@@ -743,6 +824,7 @@ static void Reply(void *ctx, const uint8_t *p, size_t n) {
 - (void)consume:(NSData *)data {
     NSString *selected = _anchor != _head ? self.selectionText : nil;
     BOOL scrolled = xst_feed(_grid, data.bytes, data.length);
+    if (_searchNeedsRefresh) _searchNeedsRefresh();
     if (scrolled && _renderer && !_suspended) [self showScroller];
     else if (_scroller) [self updateScroller];
     if (selected && ![selected isEqual:self.selectionText]) {
@@ -751,7 +833,6 @@ static void Reply(void *ctx, const uint8_t *p, size_t n) {
         [_renderer setNeedsDisplay:YES];
     }
     xst_reply(_grid, (__bridge void *)_session, Reply);
-    if (self.window.firstResponder == self) [self.inputContext invalidateCharacterCoordinates];
     [self resetBlink];
     [_renderer setNeedsDisplay:YES];
 }
@@ -797,10 +878,11 @@ static NSArray<NSColor *> *ExtendedPalette(void) {
 - (void)cell:(uint32_t)x bytes:(const uint8_t *)p length:(size_t)n width:(uint8_t)width style:(XStyle)s {
     NSUInteger pos = _paintingRow * (_cols + 1) + x;
     BOOL selected = _anchor != _head && pos < MAX(_anchor, _head) && pos + width > MIN(_anchor, _head);
-    if (!selected && !n && s.bg == UINT32_MAX && !(s.flags & 6))
+    BOOL match = s.flags & (XST_SEARCH_CURRENT | XST_SEARCH_MATCH);
+    if (!selected && !match && !n && s.bg == UINT32_MAX && !(s.flags & 6))
         return;
     BOOL bold = (s.flags & 1) != 0;
-    if (!selected && width == 1 && s.bg == UINT32_MAX && !(s.flags & 6) &&
+    if (!selected && !match && width == 1 && s.bg == UINT32_MAX && !(s.flags & 6) &&
         n == 1 && *p >= 32 && *p <= 126 && _ascii[bold][*p - 32] && _asciiRight[bold][*p - 32] <= _cw) {
         if (_run->count && (_run->count == ASCIIRunCapacity || _run->foreground != s.fg ||
                             _run->bold != bold || x != _run->first + _run->count))
@@ -819,12 +901,14 @@ static NSArray<NSColor *> *ExtendedPalette(void) {
     NSColor *fg = [self color:s.fg fallback:_fg], *bg = [self color:s.bg fallback:_bg];
     BOOL inverse = s.flags & 4;
     CGRect rect = CGRectMake(x * _cw, 0, width * _cw, _ch);
-    if (selected || inverse || s.bg != UINT32_MAX) {
+    if (selected || match || inverse || s.bg != UINT32_MAX) {
         CGContextSetFillColorWithColor(
-            c, (selected ? NSColor.selectedTextBackgroundColor : (inverse ? fg : bg)).CGColor);
+            c, (selected ? NSColor.selectedTextBackgroundColor : match ?
+                ((s.flags & XST_SEARCH_CURRENT) ? NSColor.systemOrangeColor : NSColor.systemYellowColor) :
+                (inverse ? fg : bg)).CGColor);
         CGContextFillRect(c, rect);
     }
-    NSColor *ink = selected ? NSColor.selectedTextColor : (inverse ? bg : fg);
+    NSColor *ink = selected ? NSColor.selectedTextColor : match ? NSColor.blackColor : (inverse ? bg : fg);
     if (n == 1 && *p >= 32 && *p < 127 && _ascii[s.flags & 1][*p - 32]) {
         CGPoint position = CGPointMake(rect.origin.x, _baseline);
         CGContextSetFillColorWithColor(c, ink.CGColor);
@@ -925,8 +1009,6 @@ static void BlitBand(id<MTLBlitCommandEncoder> blit, id<MTLBuffer> buffer, id<MT
     }
     if (copy.count) {
         _firstSlot = (_firstSlot + visibleRows + copy.source - copy.destination) % visibleRows;
-        if (_overlayRow >= (NSInteger)copy.source && _overlayRow < (NSInteger)(copy.source + copy.count))
-            _overlayRow += (NSInteger)copy.destination - (NSInteger)copy.source;
     }
     _paintedSelection = _anchor != _head;
     CGContextRef c = _surface;
@@ -934,19 +1016,12 @@ static void BlitBand(id<MTLBlitCommandEncoder> blit, id<MTLBuffer> buffer, id<MT
     CGContextScaleCTM(c, scale, scale);
     if (_force)
         CGContextClearRect(c, CGRectMake(0, 0, w / scale, height));
-    uint32_t x, y;
-    xst_cursor(_grid, &x, &y);
-    uint32_t cursorSlot = y < visibleRows ? (_firstSlot + y) % visibleRows : y;
-    CGFloat left = Pad + x * _cw, bottom = height - Pad - (cursorSlot + 1) * _ch;
-    BOOL focused = self.window.firstResponder == self && self.window.keyWindow;
-    BOOL drawMarked = focused && _marked.length;
-    NSInteger nextOverlay = drawMarked ? (NSInteger)y : -1;
     ASCIIRun run;
     run.count = 0;
     _run = &run;
     _rowContext = c;
     for (int row = 0; row < _rows; row++) {
-        if (!_force && row != _overlayRow && row != nextOverlay && !xst_row_dirty(_grid, row))
+        if (!_force && !xst_row_dirty(_grid, row))
             continue;
         NSUInteger slot = (NSUInteger)row < visibleRows ? (_firstSlot + row) % visibleRows : (NSUInteger)row;
         CGFloat base = height - Pad - (slot + 1) * _ch;
@@ -962,17 +1037,6 @@ static void BlitBand(id<MTLBlitCommandEncoder> blit, id<MTLBuffer> buffer, id<MT
     _rowContext = NULL;
     _run = NULL;
     _force = NO;
-    _overlayRow = nextOverlay;
-    CGContextClipToRect(c, CGRectMake(Pad, bottom, _cols * _cw, _ch));
-    if (drawMarked) {
-        NSDictionary *attrs = @{NSFontAttributeName : _font};
-        CGFloat mw = ceil([_marked sizeWithAttributes:attrs].width);
-        CGContextSetFillColorWithColor(c, _bg.CGColor);
-        CGContextFillRect(c, CGRectMake(left, bottom, mw, _ch));
-        Text(c, _marked, _font, _fg, CGPointMake(left, bottom + _baseline), CGRectZero, nil);
-        CGContextSetFillColorWithColor(c, _cursor.CGColor);
-        CGContextFillRect(c, CGRectMake(left, bottom, mw, 1));
-    }
     CGContextRestoreGState(c);
     CGContextFlush(c);
     id<MTLCommandBuffer> cmd = [_queue commandBuffer];
@@ -1085,12 +1149,15 @@ static void BlitBand(id<MTLBlitCommandEncoder> blit, id<MTLBuffer> buffer, id<MT
     return _marked.length ? _selection : NSMakeRange(0, 0);
 }
 - (void)setMarkedText:(id)s selectedRange:(NSRange)r replacementRange:(NSRange)unused {
+    BOOL wasMarked = self.hasMarkedText;
     _marked = [[s isKindOfClass:NSAttributedString.class] ? [s string] : s copy];
-    _selection = r;
-    [self.inputContext invalidateCharacterCoordinates];
-    [self resetBlink];
+    NSUInteger start = MIN(r.location, _marked.length);
+    _selection = NSMakeRange(start, MIN(r.length, _marked.length - start));
+    if (wasMarked != self.hasMarkedText) [self resetBlink];
+    else [self updateMarkedView];
 }
 - (void)unmarkText {
+    if (!_marked.length) return;
     _marked = @"";
     _selection = NSMakeRange(0, 0);
     [self resetBlink];
@@ -1114,15 +1181,14 @@ static void BlitBand(id<MTLBlitCommandEncoder> blit, id<MTLBuffer> buffer, id<MT
     return NSNotFound;
 }
 - (NSRect)firstRectForCharacterRange:(NSRange)r actualRange:(NSRangePointer)a {
-    uint32_t x, y;
-    xst_cursor(_grid, &x, &y);
-    NSUInteger index = MIN(r.location, _marked.length);
-    CGFloat offset =
-        [[_marked substringToIndex:index] sizeWithAttributes:@{NSFontAttributeName : _font}].width;
-    NSRect rect = NSMakeRect(MIN(Pad + x * _cw + offset, self.bounds.size.width - Pad),
-                             self.bounds.size.height - Pad - (y + 1) * _ch, _cw, _ch);
-    if (a)
-        *a = NSMakeRange(index, 0);
+    NSRect rect = self.inputCell;
+    if (_marked.length) {
+        // Report the entire inline composition as one line fragment. Its leading
+        // edge stays at the shell cursor as the IME changes clauses or selection.
+        CGFloat width = ceil([_marked sizeWithAttributes:@{NSFontAttributeName:_font}].width);
+        rect.size.width = MIN(MAX(_cw, width), MAX(_cw, NSWidth(self.bounds) - Pad - NSMinX(rect)));
+    }
+    if (a) *a = NSMakeRange(0, _marked.length);
     return [self.window convertRectToScreen:[self convertRect:rect toView:nil]];
 }
 - (void)dealloc {

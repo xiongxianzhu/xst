@@ -141,6 +141,44 @@ static void updateTests(void) {
 - (void)pasteFromBoard:(NSPasteboard *)board;
 - (void)copyToBoard:(NSPasteboard *)board;
 @end
+static void compositionStabilityTest(Config *config) {
+    Terminal *term = [[Terminal alloc] initWithConfig:config session:[Session new]];
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 320, 160)
+                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable
+                                                 backing:NSBackingStoreBuffered defer:NO];
+    win.releasedWhenClosed = NO;
+    win.contentView = term;
+    [NSApp activateIgnoringOtherApps:YES];
+    [win makeKeyAndOrderFront:nil];
+    [win makeFirstResponder:term];
+    [term consume:[@"$ " dataUsingEncoding:NSUTF8StringEncoding]];
+    for (NSAppearanceName mode in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
+        win.appearance = [NSAppearance appearanceNamed:mode];
+        check(waitFor(2, ^BOOL { return win.keyWindow && [term valueForKey:@"pixels"] != nil; }),
+              @"预编辑测试窗口完成绘制");
+        NSView *surface = [term valueForKey:@"renderer"];
+        NSRect compact = surface.frame;
+        check(NSWidth(compact) < NSWidth(term.bounds), @"短提示符使用紧凑画布");
+        id pixels = [term valueForKey:@"pixels"];
+        NSRect anchor = [term firstRectForCharacterRange:NSMakeRange(0, 0) actualRange:NULL];
+        NSView *overlay = nil;
+        for (NSString *text in @[@"n", @"ni", @"ni'hao", @"你好", @"拟好", @"你"]) {
+            [term setMarkedText:text selectedRange:NSMakeRange(text.length, 0)
+               replacementRange:NSMakeRange(NSNotFound, 0)];
+            pump(.03);
+            NSRect candidate = [term firstRectForCharacterRange:term.selectedRange actualRange:NULL];
+            NSView *current = [term valueForKey:@"markedView"];
+            check(current.window == win && (!overlay || overlay == current), @"组词和切换候选复用同一预编辑视图");
+            check(NSEqualPoints(anchor.origin, candidate.origin) && NSEqualRects(compact, surface.frame) &&
+                  pixels == [term valueForKey:@"pixels"], @"拼音、候选和退格不移动锚点或重建终端画布");
+            overlay = current;
+        }
+        [term unmarkText];
+        check(!overlay.superview && NSEqualRects(compact, surface.frame) &&
+              win.firstResponder == term && !term.hasMarkedText, @"取消组词恢复光标及输入焦点");
+    }
+    [win close];
+}
 static void shellTest(NSString *path, Config *config, NSURL *dir) {
     Session *session = [Session new];
     NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 740, 400)
@@ -168,6 +206,26 @@ static void shellTest(NSString *path, Config *config, NSURL *dir) {
     check(failure == nil, failure);
     pump(.8);
     NSString *file = [[dir URLByAppendingPathComponent:path.lastPathComponent] path];
+    if ([path isEqual:@"/bin/zsh"]) {
+        NSURL *fixture = [dir URLByAppendingPathComponent:@"fullscreen.txt"];
+        [@"FULLSCREEN-CONTENT\n" writeToURL:fixture atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        for (NSString *program in @[@"/usr/bin/less -+F -+X", @"/usr/bin/vim -Nu NONE -i NONE -n -R"]) {
+            [raw setLength:0];
+            committed(term, [NSString stringWithFormat:@" %@ '%@'", program, fixture.path]);
+            returnKey(term);
+            NSData *enter = [@"\033[?1049h" dataUsingEncoding:NSUTF8StringEncoding];
+            check(waitFor(6, ^BOOL {
+                return [raw rangeOfData:enter options:0 range:NSMakeRange(0, raw.length)].location != NSNotFound &&
+                       [term findText:@"FULLSCREEN-CONTENT" backward:YES];
+            }), [program stringByAppendingString:@" 使用备用屏显示文件"]);
+            NSString *quit = [program containsString:@"vim"] ? @":q!\r" : @"q";
+            [session send:[quit dataUsingEncoding:NSUTF8StringEncoding]];
+            NSData *leave = [@"\033[?1049l" dataUsingEncoding:NSUTF8StringEncoding];
+            check(waitFor(4, ^BOOL {
+                return [raw rangeOfData:leave options:0 range:NSMakeRange(0, raw.length)].location != NSNotFound;
+            }) && ![term findText:@"FULLSCREEN-CONTENT" backward:YES], @"退出后主屏历史不含全屏文件内容");
+        }
+    }
     NSString *command = @" printf '%s\\n' '";
     committed(term, command);
     [term setMarkedText:@"待取消"
@@ -274,6 +332,51 @@ static void verifyShellInput(NSWindow *window) {
     check(waitFor(4, ^BOOL { return [readFile(probe) isEqual:@"ok\n"]; }), @"当前终端直接接受键盘输入并执行命令");
     [NSFileManager.defaultManager removeItemAtPath:probe error:nil];
 }
+static void searchPanelTest(Config *cfg) {
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 295, 180)
+                                               styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    win.releasedWhenClosed = NO;
+    [NSApp activateIgnoringOtherApps:YES];
+    Workspace *ws = [[Workspace alloc] initWithConfig:cfg shell:@"/bin/sh"];
+    win.contentView = ws;
+    [win makeKeyAndOrderFront:nil];
+    [ws newTab:nil];
+    Terminal *first = (id)win.firstResponder;
+    NSMenu *menu = ws.sessionMenu;
+    pump(.5);
+    [first consume:[@"\r\nfind-test-output find-test-output\r\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    int cols = first.cols, rows = first.rows;
+    for (NSAppearanceName appearance in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
+        win.appearance = [NSAppearance appearanceNamed:appearance];
+        [win makeKeyAndOrderFront:nil];
+        menuAction(menu, @"搜索历史输出…");
+        NSSearchField *field = [ws valueForKey:@"searchField"];
+        NSTextField *counter = [ws valueForKey:@"matchCount"];
+        NSView *bar = [ws valueForKey:@"searchBar"];
+        [ws layoutSubtreeIfNeeded];
+        check(!win.attachedSheet && field.currentEditor == win.firstResponder && first.cols == cols && first.rows == rows &&
+              NSContainsRect(ws.bounds, bar.frame) && NSMaxX(bar.frame) >= NSMaxX(ws.bounds)-6 &&
+              NSMaxY(bar.frame) >= NSMaxY(ws.bounds)-6, [NSString stringWithFormat:@"右上角搜索栏 %@，窗口 %@，焦点 %@，网格 %d×%d -> %d×%d", NSStringFromRect(bar.frame), NSStringFromRect(ws.bounds), win.firstResponder, cols, rows, first.cols, first.rows]);
+        NSTextView *editor = (NSTextView *)field.currentEditor;
+        [editor selectAll:nil];
+        [editor insertText:@"find-test-output" replacementRange:editor.selectedRange];
+        check([counter.stringValue isEqual:@"2/2"], @"显示当前项和匹配总数");
+        [editor doCommandBySelector:@selector(moveUp:)];
+        check([counter.stringValue isEqual:@"1/2"], @"向上切换命中");
+        [[ws valueForKey:@"nextMatch"] performClick:nil];
+        check([counter.stringValue isEqual:@"2/2"], @"向下按钮切换命中");
+        [win makeFirstResponder:field];
+        [(NSTextView *)field.currentEditor doCommandBySelector:@selector(insertNewline:)];
+        verifyShellInput(win);
+        check(bar.window == win && win.firstResponder == first, @"搜索栏打开时仍然可以执行 shell 命令");
+        menuAction(menu, @"搜索历史输出…");
+        [(NSTextView *)field.currentEditor doCommandBySelector:@selector(cancelOperation:)];
+        check(!bar.window && win.firstResponder == first, @"关闭后返回原分屏");
+    }
+    win.appearance = nil;
+    [ws stop];
+    [win close];
+}
 static void workspaceTest(Config *cfg) {
     NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 840, 500)
                                                 styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable
@@ -323,6 +426,22 @@ static void workspaceTest(Config *cfg) {
     Terminal *rightPane = (Terminal *)win.firstResponder;
     shortcut(menu, win, @"D", NSEventModifierFlagCommand | NSEventModifierFlagShift, 2);
     Terminal *bottom = (Terminal *)win.firstResponder;
+    check(bottom != rightPane && rightPane != first, @"保存前已建立嵌套布局");
+    [ws saveLayout:nil];
+    [ws restoreLayout:nil];
+    Terminal *restored = (Terminal *)win.firstResponder;
+    NSSplitView *inner = (NSSplitView *)restored.superview;
+    NSSplitView *outer = (NSSplitView *)inner.superview;
+    check(restored != bottom && [outer isKindOfClass:NSSplitView.class] && outer.vertical &&
+          !inner.vertical && inner.subviews.lastObject == restored, @"恢复嵌套布局和活动分屏");
+    Terminal *restoredLeft = outer.subviews.firstObject;
+    check(waitFor(4, ^BOOL {
+        return [restoredLeft.session.workingDirectory isEqual:first.session.workingDirectory] &&
+               [restored.session.shell isEqual:bottom.session.shell];
+    }), @"恢复各分屏的目录和 shell");
+    verifyShellInput(win);
+    menuAction(menu, @"关闭当前标签页");
+    check(win.firstResponder == bottom, @"恢复操作保留原标签");
     check(waitFor(3, ^BOOL {
         return [bottom valueForKey:@"blink"] && ![rightPane valueForKey:@"blink"] &&
                ![first valueForKey:@"blink"] && ![rightPane valueForKey:@"caret"] && ![first valueForKey:@"caret"];
@@ -489,7 +608,30 @@ static void dockTest(Config *cfg) {
     check([[NSApp.mainMenu.itemArray valueForKey:@"title"]
               isEqual:@[ @"xst", @"文件", @"编辑", @"视图", @"窗口", @"帮助" ]],
           @"中文菜单顺序");
+    check(waitFor(3, ^BOOL { return [NSApp.keyWindow.contentView respondsToSelector:@selector(updateBackground)]; }), @"终端窗口已完成显示");
     NSWindow *first = NSApp.keyWindow;
+    CGFloat originalOpacity = [cfg.values[@"opacity"] doubleValue];
+    for (NSNumber *level in @[@1, @0.45, @0]) {
+        [cfg setValueAt:@[@"opacity"] value:level];
+        [first displayIfNeeded];
+        CALayer *ground = [first.contentView valueForKey:@"ground"];
+        uint8_t pixel[4] = {};
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGContextRef bitmap = CGBitmapContextCreate(pixel, 1, 1, 8, 4, space,
+                                                     kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(space);
+        CGRect bounds = first.contentView.layer.bounds;
+        CGContextTranslateCTM(bitmap, -CGRectGetMidX(bounds), -CGRectGetMidY(bounds));
+        [first.contentView.layer renderInContext:bitmap];
+        CGContextRelease(bitmap);
+        check(fabs(pixel[3] / 255. - level.doubleValue) < .02,
+              [NSString stringWithFormat:@"窗口中心背景渲染 alpha=%d，设置 %@", pixel[3], level]);
+        check(!first.opaque && first.backgroundColor.alphaComponent == 0 &&
+              ![first.contentView isKindOfClass:NSVisualEffectView.class] &&
+              fabs(ground.opacity - level.floatValue) < .001 && first.alphaValue == 1,
+              [NSString stringWithFormat:@"期望背景 %@，实际 %g，底色 alpha=%g，窗口 opaque=%d alpha=%g", level, ground.opacity, first.backgroundColor.alphaComponent, first.opaque, first.alphaValue]);
+    }
+    [cfg setValueAt:@[@"opacity"] value:@(originalOpacity)];
     NSMenu *dock = [app applicationDockMenu:NSApp];
     menuAction(dock, @"新建窗口");
     NSWindow *second = NSApp.keyWindow;
@@ -685,6 +827,8 @@ static void clipboardSelectionTest(Config *cfg) {
     CFRelease(wheel);
     check([firstRow() isEqual:latest] && indicator.doubleValue == 1, @"连续像素滚动返回底部");
     check(waitFor(2, ^BOOL { return !indicator.superview; }), @"停止滚动后隐藏滑块");
+    check([term findText:@"line 037" backward:YES] &&
+          [[term valueForKey:@"selectionText"] isEqual:@"line 037"], @"搜索定位并选中历史行");
     [board releaseGlobally];
     [win close];
 }
@@ -742,6 +886,7 @@ int main(void) {
                           return !cfg.errorMessage && [cfg.values isEqual:defaults];
                       }),
               @"原子替换恢复");
+        compositionStabilityTest(cfg);
         clipboardSelectionTest(cfg);
         presetTest(cfg);
         fontMenuTest(cfg);
@@ -835,6 +980,7 @@ int main(void) {
         [settings close];
         check([cfg.fileURL.path isEqual:file.path], @"配置文件实际路径");
         workspaceTest(cfg);
+        searchPanelTest(cfg);
         dockTest(cfg);
         shellTest(@"/bin/zsh", cfg, dir);
         NSString *fish = NSProcessInfo.processInfo.environment[@"XST_TEST_FISH"] ?: @"/opt/homebrew/bin/fish";

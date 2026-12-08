@@ -7,6 +7,9 @@ NSArray<NSArray *> *XSessionCommands(void) {
                option = cmd | NSEventModifierFlagOption;
     return @[
         @[ XText(@"新建标签页", @"New Tab"), @"newTab:", @"t", @(cmd) ],
+        @[ XText(@"搜索历史输出…", @"Find in Output…"), @"findOutput:", @"f", @(cmd) ],
+        @[ XText(@"下一个匹配项", @"Find Next"), @"findNext:", @"g", @(cmd) ],
+        @[ XText(@"上一个匹配项", @"Find Previous"), @"findPrevious:", @"G", @(shift) ],
         @[ XText(@"重命名标签页…", @"Rename Tab…"), @"renameTab:", @"R", @(shift) ],
         @[ XText(@"上一个标签页", @"Previous Tab"), @"previousTab:", @"[", @(option) ],
         @[ XText(@"下一个标签页", @"Next Tab"), @"nextTab:", @"]", @(option) ],
@@ -45,10 +48,10 @@ NSArray<NSArray *> *XShortcutCommands(void) {
 }
 NSDictionary *XBinding(NSArray *command, NSDictionary *overrides) {
     if (!overrides[command[1]] && ([command[1] isEqual:@"copy:"] || [command[1] isEqual:@"paste:"] ||
-                                   [command[1] hasSuffix:@"Font:"] || [command[1] hasPrefix:@"gotoTab"])) {
+                                   [command[1] hasPrefix:@"find"] || [command[1] hasSuffix:@"Font:"] || [command[1] hasPrefix:@"gotoTab"])) {
         // An older user configuration may already own Cmd+C or Cmd+V.
         for (id b in overrides.allValues)
-            if ([b isKindOfClass:NSDictionary.class] && [b[@"key"] isEqual:command[2]] &&
+            if ([b isKindOfClass:NSDictionary.class] && [b[@"key"] isEqual:[command[2] lowercaseString]] &&
                 [b[@"modifiers"] isEqual:command[3]])
                 return @{@"key" : @"", @"modifiers" : @0};
     }

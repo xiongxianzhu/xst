@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -22,7 +23,7 @@ inline std::string utf8(const std::wstring &s) {
         WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), result.data(), size, nullptr, nullptr);
     return result;
 }
-enum Action { Window, Tab, Horizontal, Vertical, Close, Next, Copy, Paste, Settings, Rename, ActionCount };
+enum Action { Window, Tab, Horizontal, Vertical, Close, Next, Copy, Paste, Settings, Rename, FindOutput, SaveLayout, RestoreLayout, ActionCount };
 struct Binding {
     const wchar_t *id, *label, *key;
 };
@@ -35,7 +36,10 @@ static const Binding actions[] = {{L"window", L"新建窗口", L"Ctrl+Shift+N"},
                                   {L"copy", L"复制", L"Ctrl+Shift+C"},
                                   {L"paste", L"粘贴", L"Ctrl+Shift+V"},
                                   {L"settings", L"设置", L"Ctrl+,"},
-                                  {L"rename", L"标签改名", L"F2"}};
+                                  {L"rename", L"标签改名", L"F2"},
+                                  {L"find", L"搜索历史输出", L"Ctrl+Shift+F"},
+                                  {L"save-layout", L"保存当前布局", L"Ctrl+Shift+S"},
+                                  {L"restore-layout", L"恢复已存布局", L"Ctrl+Shift+O"}};
 struct Option {
     std::wstring key, label, value;
 };
@@ -76,6 +80,7 @@ inline Values loadSettings() {
     Values v;
     for (const auto &o : options())
         v[o.key] = o.value;
+    std::set<std::wstring> configured;
     std::ifstream f(settingsPath(), std::ios::binary);
     for (std::string line; std::getline(f, line);) {
         if (!line.empty() && line.back() == '\r')
@@ -84,13 +89,21 @@ inline Values loadSettings() {
         if (pos == line.npos)
             continue;
         auto name = wide(line.data(), int(pos));
-        if (v.count(name))
+        if (v.count(name)) {
             v[name] = wide(line.data() + pos + 1, int(line.size() - pos - 1));
+            if (name.rfind(L"key.", 0) == 0) configured.insert(name);
+        }
+    }
+    // Keep bindings chosen before these actions existed.
+    for (int i = FindOutput; i < ActionCount; ++i) {
+        auto key = std::wstring(L"key.") + actions[i].id;
+        if (!configured.count(key) && std::any_of(configured.begin(), configured.end(),
+            [&](const auto &old) { return !_wcsicmp(v[old].c_str(), v[key].c_str()); }))
+            v[key].clear();
     }
     return v;
 }
-inline bool saveSettings(const Values &v) {
-    auto path = settingsPath();
+inline bool writeAtomic(const std::filesystem::path &path, const std::string &bytes) {
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
     if (ec)
@@ -99,13 +112,18 @@ inline bool saveSettings(const Values &v) {
     if (!GetTempFileNameW(path.parent_path().c_str(), L"xst", 0, tmp))
         return false;
     std::ofstream f(tmp, std::ios::binary);
-    for (const auto &[name, value] : v)
-        f << utf8(name) << '=' << utf8(value) << '\n';
+    f << bytes;
     f.close();
     if (f && MoveFileExW(tmp, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return true;
     DeleteFileW(tmp);
     return false;
+}
+inline bool saveSettings(const Values &v) {
+    std::ostringstream stream;
+    for (const auto &[name, value] : v)
+        stream << utf8(name) << '=' << utf8(value) << '\n';
+    return writeAtomic(settingsPath(), stream.str());
 }
 inline std::wstring keyName(WPARAM vk) {
     std::wstring name;
@@ -128,8 +146,9 @@ inline std::wstring keyName(WPARAM vk) {
 
 inline bool validShortcuts(const Values &values) {
     std::set<std::wstring> assigned;
-    for (const auto &action : actions) {
-        auto value = values.at(std::wstring(L"key.") + action.id);
+    for (int i = 0; i < ActionCount; ++i) {
+        auto value = values.at(std::wstring(L"key.") + actions[i].id);
+        if (value.empty() && i >= FindOutput) continue;
         std::transform(value.begin(), value.end(), value.begin(),
                        [](wchar_t c) { return wchar_t(towupper(c)); });
         if (!assigned.insert(value).second)

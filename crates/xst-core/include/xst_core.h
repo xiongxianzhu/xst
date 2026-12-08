@@ -14,7 +14,12 @@ void xst_free(Grid *);
 bool xst_feed(Grid *, const uint8_t *, size_t);
 void xst_resize(Grid *, uint32_t, uint32_t);
 uint32_t xst_scroll_position(const Grid *, uint32_t *offset);
+/* Search from a viewport selection boundary and reveal the matched cells. */
+bool xst_find(Grid *, const uint8_t *, size_t, uint32_t from, bool backward, uint32_t *start, uint32_t *end);
 bool xst_scroll(Grid *, int32_t lines);
+/* step -1/0/+1: previous/refresh/next. Empty query clears highlights. */
+uint32_t xst_search(Grid *, const uint8_t *, size_t, int32_t step, uint32_t *current);
+enum { XST_SEARCH_MATCH = 8, XST_SEARCH_CURRENT = 16 };
 void xst_paint_extent(const Grid *, uint32_t *cols, uint32_t *rows);
 /* Before visiting dirty rows, move count raster rows from source to destination.
    Pass reuse=false for a new backing, resize, selection, or font/palette change. */

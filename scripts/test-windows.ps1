@@ -105,6 +105,38 @@ try {
     if ($resized[0] -ne $right[0] -or [int]$resized[1] -le [int]$right[1]) { throw '拖动分隔条后 PTY 尺寸错误' }
     Invoke-Action 3
     $bottom=Record-Shell 'bottom'
+    $savedDirectory = Join-Path $runDir '工作目录'
+    New-Item -ItemType Directory -Path $savedDirectory | Out-Null
+    Send-Command ("Set-Location -LiteralPath '" + $savedDirectory.Replace("'","''") + "'")
+    $null = Record-Shell 'changed-dir'
+    Invoke-Action 11
+    if (!(Test-Path (Join-Path $runDir 'layout.txt'))) { throw '布局未保存' }
+    Invoke-Action 12
+    $reopened = Record-Shell 'layout-restored'
+    if ($reopened[0] -eq $bottom[0] -or $reopened[1] -ne $bottom[1] -or
+        [Math]::Abs([int]$reopened[2] - [int]$bottom[2]) -gt 1) { throw '未恢复独立的嵌套分屏' }
+    $report = Join-Path $runDir 'restored-dir'
+    Send-Command ("[IO.File]::WriteAllText('" + $report.Replace("'","''") + "',(Get-Location).Path)")
+    for ($attempt=0; $attempt -lt 50 -and !(Test-Path $report); $attempt++) { Start-Sleep -Milliseconds 100 }
+    if ([IO.File]::ReadAllText($report) -ne $savedDirectory) { throw '活动分屏目录未恢复' }
+    Invoke-Action 10
+    $findBox = [XstTestWindow]::GetDlgItem($handle,201)
+    $counter = [XstTestWindow]::GetDlgItem($handle,202)
+    if (!$findBox.ToInt64() -or !$counter.ToInt64()) { throw '未创建内嵌搜索栏' }
+    Send-Command "Write-Output ('find-probe' * 2)"
+    Start-Sleep -Milliseconds 350
+    [XstTestWindow]::SendMessageW($findBox,0xC,[IntPtr]::Zero,'find-probe') | Out-Null
+    $before=[Windows.Automation.AutomationElement]::FromHandle($counter).Current.Name
+    if ($before -notmatch '^([1-9][0-9]*)/([1-9][0-9]*)$' -or [int]$Matches[2] -lt 2) {
+        throw "匹配计数错误 $before"
+    }
+    [XstTestWindow]::SendMessage([XstTestWindow]::GetDlgItem($handle,203),0xF5,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
+    if ([Windows.Automation.AutomationElement]::FromHandle($counter).Current.Name -eq $before) { throw '切换匹配后序号未更新' }
+    [XstTestWindow]::SendMessage([XstTestWindow]::GetDlgItem($handle,205),0xF5,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
+    Invoke-Action 4
+    Invoke-Action 4
+    Invoke-Action 4
+    if ((Record-Shell 'original-layout')[0] -ne $bottom[0]) { throw '恢复操作影响了原标签' }
     Invoke-Action 1
     $tab=Record-Shell 'tab'
     Invoke-Action 1

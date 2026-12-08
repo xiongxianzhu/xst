@@ -4,6 +4,8 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+
+#include <iomanip>
 #include <imm.h>
 #include <olectl.h>
 #include "text_store.hpp"
@@ -35,6 +37,8 @@ static void showEditor(HWND owner, bool rename);
 
 struct Pane {
     Session session;
+    std::wstring shell, directory;
+    bool searching = false;
     Grid *grid = xst_new(80, 24);
     int cols = 80, rows = 24;
     uint32_t anchor = 0, head = 0;
@@ -68,6 +72,7 @@ struct Pane {
                         if (prefix == 4) {
                             if (name.size() > 2 && name.front() == L'"' && name.back() == L'"')
                                 name = name.substr(1, name.size() - 2);
+                            if (std::filesystem::path(name).is_absolute()) directory = name;
                             auto leaf = std::filesystem::path(name).filename().wstring();
                             if (!leaf.empty())
                                 name = leaf;
@@ -166,39 +171,215 @@ struct Workspace {
     wchar_t surrogate = 0;
     uint32_t ansi[16]{};
 
+    enum { SearchEdit = 201, SearchCount, SearchUp, SearchDown, SearchClose };
+    HWND searchEdit{}, searchCount{}, searchUp{}, searchDown{}, searchClose{};
+    std::wstring searchText;
+    bool searchPending = false;
+    ULONGLONG searchUpdated = 0;
     Page &page() { return pages[index]; }
-    std::unique_ptr<Node> makePane() {
-        auto n = std::make_unique<Node>();
-        n->pane = std::make_unique<Pane>();
-        std::wstring command = config[L"shell"];
+    bool startPane(Pane &pane) {
+        auto &shell = pane.shell;
+        auto &directory = pane.directory;
+        std::error_code ec;
+        if (directory.empty() || !std::filesystem::is_directory(directory, ec))
+            directory = std::filesystem::current_path(ec).wstring();
+        std::wstring command = shell;
         if (!_wcsicmp(command.c_str(), L"powershell.exe -NoLogo")) {
             command +=
-                LR"( -NoExit -Command "$global:__xstPrompt=$function:prompt; function global:prompt { $rendered=& $global:__xstPrompt; $loc=(Get-Location).Path; $leaf=Split-Path -Leaf $loc; $Host.UI.RawUI.WindowTitle=if ($leaf) { $leaf } else { $loc }; $rendered }")";
+                LR"( -NoExit -Command "$global:__xstPrompt=$function:prompt; function global:prompt { $rendered=& $global:__xstPrompt; $loc=(Get-Location).Path; [Console]::Write(([string][char]27+']9;9;'+$loc+[char]7)); $leaf=Split-Path -Leaf $loc; $Host.UI.RawUI.WindowTitle=if ($leaf) { $leaf } else { $loc }; $rendered }")";
         }
-        HRESULT hr = n->pane->session.start(command, {80, 24});
+        HRESULT hr = pane.session.start(command, {80, 24}, directory.empty() ? nullptr : directory.c_str());
         if (FAILED(hr)) {
             wchar_t msg[128];
             swprintf_s(msg, L"Shell 启动失败 (0x%08lx)", hr);
             MessageBoxW(hwnd, msg, L"xst", MB_ICONERROR);
-            return nullptr;
+            return false;
         }
-        n->pane->title =
-            std::filesystem::path(config[L"shell"].substr(0, config[L"shell"].find(L' '))).stem().wstring();
-        if (textManager && SUCCEEDED(textManager->CreateDocumentMgr(&n->pane->document))) {
-            auto &p = *n->pane;
-            p.store.Attach(new TextStore(hwnd));
+        pane.title =
+            std::filesystem::path(shell.substr(0, shell.find(L' '))).stem().wstring();
+        if (textManager && SUCCEEDED(textManager->CreateDocumentMgr(&pane.document))) {
+            pane.store.Attach(new TextStore(hwnd));
             ComPtr<ITfContext> context;
             TfEditCookie cookie;
-            if (FAILED(p.document->CreateContext(textClient, 0, static_cast<ITextStoreACP *>(p.store.Get()),
-                                                 &context, &cookie)) ||
-                FAILED(p.document->Push(context.Get()))) {
-                p.document.Reset();
-                p.store.Reset();
+            if (FAILED(pane.document->CreateContext(textClient, 0, static_cast<ITextStoreACP *>(pane.store.Get()),
+                                                   &context, &cookie)) ||
+                FAILED(pane.document->Push(context.Get()))) {
+                pane.document.Reset();
+                pane.store.Reset();
             }
         }
-        return n;
+        return true;
+    }
+    std::unique_ptr<Node> makePane() {
+        auto node = std::make_unique<Node>();
+        node->pane = std::make_unique<Pane>();
+        node->pane->shell = config[L"shell"];
+        if (!startPane(*node->pane)) return {};
+        return node;
+    }
+    void layoutFind() {
+        if (!searchEdit) return;
+        RECT r;
+        GetClientRect(hwnd, &r);
+        int margin = dip(hwnd, 4), height = dip(hwnd, 28);
+        int width = std::min<int>(dip(hwnd, 340), std::max(1L, r.right - 2 * margin));
+        int x = r.right - margin - width, y = bar + margin;
+        int button = std::min(dip(hwnd, 26), width / 7);
+        int count = std::min(dip(hwnd, 100), width / 3);
+        auto place = [&](HWND control, int size) {
+            SetWindowPos(control, HWND_TOP, x, y, size, height, SWP_NOACTIVATE);
+            x += size;
+        };
+        place(searchEdit, std::max(1, width - count - 3 * button));
+        place(searchCount, count);
+        for (HWND control : {searchUp, searchDown, searchClose}) place(control, button);
+    }
+    void updateFind(int step = 0) {
+        if (!searchEdit || pages.empty()) return;
+        Pane &p = *page().active;
+        p.searching = true;
+        auto text = utf8(searchText);
+        uint32_t current = 0;
+        auto total = xst_search(p.grid, reinterpret_cast<const uint8_t *>(text.data()), text.size(), step, &current);
+        auto label = std::to_wstring(current) + L"/" + std::to_wstring(total);
+        SetWindowTextW(searchCount, label.c_str());
+        EnableWindow(searchUp, total != 0);
+        EnableWindow(searchDown, total != 0);
+        searchUpdated = GetTickCount64();
+        searchPending = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    void bindFind() {
+        if (!searchEdit || pages.empty()) return;
+        for (auto &tab : pages) visit(tab.root.get(), [&](Node *node) {
+            Pane &p = *node->pane;
+            if (p.searching && &p != page().active) {
+                uint32_t current;
+                xst_search(p.grid, nullptr, 0, 0, &current);
+                p.searching = false;
+            }
+        });
+        if (!page().active->searching) updateFind();
+    }
+    void showFind() {
+        if (!searchEdit) {
+            auto create = [&](int id, LPCWSTR cls, LPCWSTR title, DWORD style) {
+                HWND control = CreateWindowExW(0, cls, title, WS_VISIBLE | WS_CHILD | style,
+                    0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
+                SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+                return control;
+            };
+            searchEdit = create(SearchEdit, L"EDIT", searchText.c_str(), ES_AUTOHSCROLL | WS_TABSTOP);
+            SendMessageW(searchEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索输出"));
+            searchCount = create(SearchCount, L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE);
+            searchUp = create(SearchUp, L"BUTTON", L"↑", BS_FLAT | WS_TABSTOP);
+            searchDown = create(SearchDown, L"BUTTON", L"↓", BS_FLAT | WS_TABSTOP);
+            searchClose = create(SearchClose, L"BUTTON", L"×", BS_FLAT | WS_TABSTOP);
+            layoutFind();
+            updateFind();
+        }
+        SetFocus(searchEdit);
+        SendMessageW(searchEdit, EM_SETSEL, 0, -1);
+    }
+    void closeFind() {
+        if (!searchEdit) return;
+        if (!pages.empty()) {
+            uint32_t current;
+            xst_search(page().active->grid, nullptr, 0, 0, &current);
+            page().active->searching = false;
+        }
+        for (HWND control : {searchEdit, searchCount, searchUp, searchDown, searchClose}) DestroyWindow(control);
+        searchEdit = searchCount = searchUp = searchDown = searchClose = nullptr;
+        searchPending = false;
+        SetFocus(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    bool searchKey(const MSG &msg) {
+        if (!searchEdit || msg.message != WM_KEYDOWN || msg.hwnd == hwnd) return false;
+        bool field = msg.hwnd == searchEdit;
+        if (!field && msg.hwnd != searchUp && msg.hwnd != searchDown && msg.hwnd != searchClose) return false;
+        if (field) {
+            HIMC ime = ImmGetContext(searchEdit);
+            bool composing = ime && ImmGetCompositionStringW(ime, GCS_COMPSTR, nullptr, 0) > 0;
+            if (ime) ImmReleaseContext(searchEdit, ime);
+            if (composing) return false;
+        }
+        if (msg.wParam == VK_ESCAPE) closeFind();
+        else if (field && (msg.wParam == VK_UP || msg.wParam == VK_DOWN))
+            updateFind(msg.wParam == VK_UP ? -1 : 1);
+        else if (msg.wParam == VK_TAB || (field && msg.wParam == VK_RETURN)) {
+            // A single Tab returns to the command line. Arrow keys navigate inside the field.
+            SetFocus(hwnd);
+        } else return false;
+        return true;
+    }
+    void writeNode(std::ostream &out, const Node &node) {
+        if (node.pane) {
+            auto &p = *node.pane;
+            out << "pane " << (&p == page().active) << ' ' << std::quoted(utf8(p.shell))
+                << ' ' << std::quoted(utf8(p.directory)) << '\n';
+        } else {
+            out << (node.side ? "right " : "down ") << node.ratio << '\n';
+            writeNode(out, *node.a);
+            writeNode(out, *node.b);
+        }
+    }
+    std::unique_ptr<Node> readNode(std::istream &in, Page &tab, int depth, size_t &count) {
+        std::string kind;
+        if (depth > 64 || ++count > 511 || !(in >> kind)) return {};
+        if (kind == "pane") {
+            bool active;
+            std::string shell, cwd;
+            if (!(in >> active >> std::quoted(shell) >> std::quoted(cwd)) || shell.empty()) return {};
+            auto node = std::make_unique<Node>();
+            node->pane = std::make_unique<Pane>();
+            node->pane->shell = wide(shell.data(), int(shell.size()));
+            node->pane->directory = wide(cwd.data(), int(cwd.size()));
+            if (active || !tab.active) tab.active = node->pane.get();
+            return node;
+        }
+        auto node = std::make_unique<Node>();
+        node->side = kind == "right";
+        if ((!node->side && kind != "down") || !(in >> node->ratio) ||
+            !(node->ratio >= 0 && node->ratio <= 1)) return {};
+        node->a = readNode(in, tab, depth + 1, count);
+        if (!node->a) return {};
+        node->b = readNode(in, tab, depth + 1, count);
+        if (!node->b) return {};
+        return node;
+    }
+    void savedLayout(bool restore) {
+        auto path = settingsPath().parent_path() / L"layout.txt";
+        if (!restore) {
+            std::ostringstream out;
+            out << "xst-layout-1 " << std::quoted(utf8(page().name)) << '\n';
+            writeNode(out, *page().root);
+            if (!writeAtomic(path, out.str())) MessageBoxW(hwnd, L"无法保存布局。", L"xst", MB_ICONERROR);
+            return;
+        }
+        std::error_code ec;
+        auto length = std::filesystem::file_size(path, ec);
+        std::ifstream in(path, std::ios::binary);
+        std::string version, name;
+        Page tab;
+        size_t count = 0;
+        if (!ec && length <= 4 * 1024 * 1024 && in >> version >> std::quoted(name) && version == "xst-layout-1")
+            tab.root = readNode(in, tab, 0, count);
+        if (!tab.root || !(in >> std::ws).eof()) {
+            MessageBoxW(hwnd, L"无法读取已存布局。", L"xst", MB_ICONWARNING);
+            return;
+        }
+        bool started = true;
+        visit(tab.root.get(), [&](Node *node) {
+            if (started) started = startPane(*node->pane);
+        });
+        if (!started) return;
+        tab.name = wide(name.data(), int(name.size()));
+        pages.push_back(std::move(tab));
+        activate(pages.size() - 1);
     }
     void focusInput() {
+        bindFind();
         if (!textManager || pages.empty())
             return;
         ComPtr<ITfDocumentMgr> old;
@@ -243,6 +424,8 @@ struct Workspace {
         r.top = std::min<LONG>(bar, r.bottom);
         if (!pages.empty())
             layoutNode(page().root.get(), r);
+        layoutFind();
+        if (searchEdit) updateFind();
         InvalidateRect(hwnd, nullptr, FALSE);
     }
     void tabText(size_t i) {
@@ -448,7 +631,8 @@ struct Workspace {
         Pane &p = *d.n->pane;
         uint32_t pos = d.row * (p.cols + 1) + col;
         bool sel = pos < std::max(p.head, p.anchor) && pos + width > std::min(p.head, p.anchor);
-        if (!len && !sel && style.bg == UINT32_MAX && !(style.flags & 6))
+        bool highlighted = style.flags & (XST_SEARCH_MATCH | XST_SEARCH_CURRENT);
+        if (!len && !sel && !highlighted && style.bg == UINT32_MAX && !(style.flags & 6))
             return;
         unsigned fg = xst_rgb(style.fg, w.dark ? 0xffffff : 0x1a1c1f, w.ansi),
                  bg = xst_rgb(style.bg, w.dark ? 0x181818 : 0xffffff, w.ansi);
@@ -457,9 +641,12 @@ struct Workspace {
         if (sel) {
             fg = 0xffffff;
             bg = 0x346999;
+        } else if (highlighted) {
+            fg = 0x171717;
+            bg = style.flags & XST_SEARCH_CURRENT ? 0xffa033 : 0xffda57;
         }
         float x = d.n->bounds.left + w.pad + col * w.cw, y = d.n->bounds.top + w.pad + d.row * w.ch;
-        if (sel || style.bg != UINT32_MAX || (style.flags & 4))
+        if (sel || highlighted || style.bg != UINT32_MAX || (style.flags & 4))
             w.fill(x, y, width * w.cw, w.ch, bg);
         if (!len)
             return;
@@ -505,7 +692,8 @@ struct Workspace {
                 for (; state.row < p.rows; state.row++)
                     xst_row(p.grid, state.row, true, &state, cell);
                 uint32_t x, y;
-                if (cursorLit && page().active == &p && (GetFocus() == hwnd) &&
+                bool hasMarkedText = p.store && !p.store->marked().empty();
+                if (cursorLit && !hasMarkedText && page().active == &p && (GetFocus() == hwnd) &&
                     (xst_cursor(p.grid, &x, &y) & 1)) {
                     auto &shape = config[L"cursor"];
                     float left = r.left + pad + x * cw, top = r.top + pad + y * ch;
@@ -517,7 +705,7 @@ struct Workspace {
                     else
                         fill(left, top, 2, ch, cursorColor);
                 }
-                if (page().active == &p && p.store && !p.store->marked().empty()) {
+                if (page().active == &p && hasMarkedText) {
                     uint32_t cx, cy;
                     xst_cursor(p.grid, &cx, &cy);
                     auto &marked = p.store->marked();
@@ -544,6 +732,7 @@ struct Workspace {
         auto stop = line.find(L'>');
         if (stop != line.npos && line.rfind(L"PS ", 0) == 0) {
             auto path = std::filesystem::path(line.substr(3, stop - 3));
+            if (path.is_absolute()) p.directory = path.wstring();
             auto name = path.filename().wstring();
             p.title = name.empty() ? path.wstring() : name;
         } else {
@@ -564,6 +753,7 @@ struct Workspace {
                 if (!bytes.empty()) {
                     if (xst_feed(p.grid, reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()))
                         p.head = p.anchor = 0;
+                    if (p.searching && !searchText.empty()) searchPending = true;
                     xst_reply(p.grid, &p, reply);
                     auto old = p.title;
                     p.receiveTitle(bytes);
@@ -581,6 +771,7 @@ struct Workspace {
                 return;
             }
         }
+        if (searchPending && GetTickCount64() - searchUpdated >= 80) updateFind();
     }
     void input(const std::string &bytes) {
         if (pages.empty() || bytes.empty())
@@ -630,6 +821,13 @@ struct Workspace {
             return;
         Pane &p = *page().active;
         switch (id) {
+        case FindOutput:
+            showFind();
+            break;
+        case SaveLayout:
+        case RestoreLayout:
+            savedLayout(id == RestoreLayout);
+            break;
         case Horizontal:
         case Vertical:
             split(id == Horizontal);
@@ -906,7 +1104,33 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_CONTEXTMENU:
         contextMenu(w, {x, y});
         return 0;
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORSTATIC:
+        if (ws->searchEdit && (reinterpret_cast<HWND>(lp) == ws->searchEdit ||
+                               reinterpret_cast<HWND>(lp) == ws->searchCount)) {
+            HDC dc = reinterpret_cast<HDC>(wp);
+            SetTextColor(dc, ws->dark ? RGB(245,245,245) : RGB(20,20,20));
+            SetBkColor(dc, ws->dark ? RGB(40,40,40) : RGB(255,255,255));
+            SetDCBrushColor(dc, GetBkColor(dc));
+            return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+        }
+        break;
     case WM_COMMAND:
+        if (lp && ws->searchEdit) {
+            if (LOWORD(wp) == Workspace::SearchEdit && HIWORD(wp) == EN_CHANGE) {
+                int length = GetWindowTextLengthW(ws->searchEdit);
+                std::wstring text(length + 1, L'\0');
+                text.resize(GetWindowTextW(ws->searchEdit, text.data(), length + 1));
+                ws->searchText = std::move(text);
+                ws->updateFind();
+            } else if (HIWORD(wp) == BN_CLICKED) {
+                if (LOWORD(wp) == Workspace::SearchClose) ws->closeFind();
+                if (LOWORD(wp) == Workspace::SearchUp || LOWORD(wp) == Workspace::SearchDown) {
+                    ws->updateFind(LOWORD(wp) == Workspace::SearchUp ? -1 : 1);
+                    SetFocus(w);
+                }
+            }
+        }
         if (!lp && LOWORD(wp) >= 100 && LOWORD(wp) < 100 + ActionCount)
             ws->action(LOWORD(wp) - 100);
         return 0;
@@ -1125,6 +1349,16 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
         HWND root = GetAncestor(msg.hwnd, GA_ROOT);
         wchar_t cls[64]{};
         GetClassNameW(root, cls, 64);
+        if (!wcscmp(cls, L"xst-terminal")) {
+            auto workspace = reinterpret_cast<Workspace *>(GetWindowLongPtr(root, GWLP_USERDATA));
+            if (workspace && workspace->searchKey(msg)) continue;
+            // The edit control owns typing, clipboard accelerators and IME candidate keys.
+            if (workspace && msg.hwnd == workspace->searchEdit) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                continue;
+            }
+        }
         if (winuiMessage(msg))
             continue;
         if (!wcscmp(cls, L"xst-terminal") && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)) {

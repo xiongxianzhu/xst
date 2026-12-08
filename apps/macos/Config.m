@@ -112,8 +112,8 @@ static NSString *Validate(id v) {
         return @"backgroundImagePath";
     if (v[@"backgroundImageOpacity"] && !Number(v[@"backgroundImageOpacity"], 0, 1))
         return @"backgroundImageOpacity (0–1)";
-    if (!Number(v[@"opacity"], 0.3, 1))
-        return @"opacity（0.30–1.00）";
+    if (!Number(v[@"opacity"], 0, 1))
+        return @"opacity（0.00–1.00）";
     if (![v[@"font"][@"family"] isKindOfClass:NSString.class] || ![v[@"font"][@"family"] length])
         return @"font.family";
     if (!Number(v[@"font"][@"size"], 9, 36))

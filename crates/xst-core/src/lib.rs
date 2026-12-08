@@ -140,7 +140,18 @@ pub struct ScrollCopy {
     destination: u32,
     count: u32,
 }
+#[derive(Default)]
+struct Search {
+    query: String,
+    hits: Vec<(u64, u64)>,
+    index: usize,
+    stale: bool,
+}
 pub struct Grid {
+    search: Search,
+    inactive: Option<Box<Grid>>,
+    alternate: bool,
+    margins: (usize, usize),
     history: VecDeque<ArchivedRow>,
     history_cells: usize,
     top_line: u64,
@@ -197,6 +208,10 @@ impl Grid {
     fn new(cols: u32, rows: u32) -> Self {
         let (cols, h) = (dimension(cols), dimension(rows));
         Self {
+            search: Search::default(),
+            inactive: None,
+            alternate: false,
+            margins: (0, h - 1),
             history: VecDeque::new(),
             history_cells: 0,
             top_line: 0,
@@ -224,8 +239,55 @@ impl Grid {
             bracketed: false,
         }
     }
+    fn switch_screen(&mut self, on: bool, mode: usize) {
+        if self.alternate == on {
+            return;
+        }
+        let (w, h) = (self.cols as u32, self.rows.len() as u32);
+        let mut other = self
+            .inactive
+            .take()
+            .unwrap_or_else(|| Box::new(Grid::new(w, h)));
+        other.resize(w, h);
+        // Swap screen-local data only. The decoder, replies and input modes
+        // belong to the byte stream and survive a buffer switch.
+        macro_rules! swap_fields {
+            ($($field:ident),*) => { $(mem::swap(&mut self.$field, &mut other.$field);)* };
+        }
+        swap_fields!(
+            rows,
+            wrapped,
+            paint_cols,
+            history,
+            history_cells,
+            offset,
+            top_line,
+            x,
+            y,
+            saved,
+            style,
+            pending_wrap,
+            margins
+        );
+        self.alternate = on;
+        other.alternate = !on;
+        if on && mode == 1049 {
+            for y in 0..self.rows.len() {
+                self.clear(y, 0, self.cols);
+            }
+            self.x = 0;
+            self.y = 0;
+            self.pending_wrap = false;
+        }
+        self.inactive = if !on && mode != 47 { None } else { Some(other) };
+        self.first_edited = 0;
+        self.dirty.fill(true);
+    }
     fn archive(&mut self, row: &mut Vec<Cell>, wrapped: bool) {
         self.top_line += 1;
+        if self.alternate {
+            return;
+        }
         while row.last().is_some_and(|c| {
             c.width == 1 && c.text.bytes().is_empty() && c.style.bg == DEFAULT && c.style.flags == 0
         }) {
@@ -252,13 +314,16 @@ impl Grid {
         self.dirty.fill(true);
         true
     }
-    fn visit_row(&self, y: usize, mut visit: impl FnMut(usize, &[u8], u8, Style)) -> bool {
-        if y < self.offset {
-            let row = &self.history[self.history.len() - self.offset + y];
+    fn visit_row(&self, y: usize, visit: impl FnMut(usize, &[u8], u8, Style)) -> bool {
+        self.visit_absolute(self.history.len() - self.offset + y, visit)
+    }
+    fn visit_absolute(&self, y: usize, mut visit: impl FnMut(usize, &[u8], u8, Style)) -> bool {
+        if y < self.history.len() {
+            let row = &self.history[y];
             row.visit(self.cols, visit);
             return row.wrapped;
         }
-        let i = y - self.offset;
+        let i = y - self.history.len();
         for (x, cell) in self.rows[i]
             .iter()
             .enumerate()
@@ -273,6 +338,7 @@ impl Grid {
         if w == self.cols && h == self.rows.len() {
             return;
         }
+        self.search.stale = true;
         let skip = (self.y + 1).saturating_sub(h);
         for i in 0..skip {
             let mut row = mem::take(&mut self.rows[i]);
@@ -289,6 +355,7 @@ impl Grid {
         if w != self.cols {
             self.wrapped.fill(false);
         }
+        self.margins = (0, h - 1);
         self.y -= skip;
         for r in &mut self.rows {
             r.resize(w, Cell::blank(Style::default()));
@@ -362,26 +429,41 @@ impl Grid {
     fn lf(&mut self, soft: bool) {
         self.wrapped[self.y] = soft;
         self.pending_wrap = false;
-        if self.y + 1 < self.rows.len() {
-            self.y += 1
+        if self.y == self.margins.1 {
+            self.shift_rows(self.margins.0, self.margins.1, 1, true, true);
         } else {
-            self.output_scrolled = true;
-            let mut row = mem::take(&mut self.rows[0]);
-            self.archive(&mut row, self.wrapped[0]);
-            row.clear();
-            row.resize(self.cols, Cell::blank(self.style));
-            self.rows[0] = row;
-            self.rows.rotate_left(1);
-            self.paint_cols.rotate_left(1);
-            self.paint_cols[self.y] = if self.style.bg != DEFAULT || self.style.flags & 6 != 0 {
-                self.cols
-            } else {
-                0
-            };
-            self.wrapped.rotate_left(1);
-            self.wrapped[self.y] = false;
-            self.dirty.fill(true);
+            self.y = (self.y + 1).min(self.rows.len() - 1);
         }
+    }
+    fn shift_rows(&mut self, first: usize, last: usize, count: usize, up: bool, archive: bool) {
+        let count = count.min(last - first + 1);
+        let full = first == 0 && last + 1 == self.rows.len() && up && archive;
+        if full {
+            for i in 0..count {
+                let mut row = mem::take(&mut self.rows[i]);
+                self.archive(&mut row, self.wrapped[i]);
+                row.resize(self.cols, Cell::blank(self.style));
+                self.rows[i] = row;
+            }
+            self.output_scrolled = !self.alternate;
+        } else {
+            self.edited(first);
+        }
+        let range = first..=last;
+        if up {
+            self.rows[range.clone()].rotate_left(count);
+            self.wrapped[range.clone()].rotate_left(count);
+            self.paint_cols[range.clone()].rotate_left(count);
+        } else {
+            self.rows[range.clone()].rotate_right(count);
+            self.wrapped[range.clone()].rotate_right(count);
+            self.paint_cols[range.clone()].rotate_right(count);
+        }
+        let blank = if up { last + 1 - count } else { first };
+        for y in blank..blank + count {
+            self.clear(y, 0, self.cols);
+        }
+        self.dirty[range].fill(true);
     }
     // A printable ASCII span shares one style. Clear only the wide characters
     // that straddle its boundaries; the cells inside it will all be replaced.
@@ -547,6 +629,105 @@ impl Grid {
         }
         result
     }
+    fn matches(&self, query: &str) -> Vec<(u64, u64)> {
+        let mut hits = Vec::new();
+        if query.is_empty() {
+            return hits;
+        }
+        let stride = self.cols + 1;
+        let base = (self.top_line - self.history.len() as u64) * stride as u64;
+        let mut line = String::new();
+        // Map UTF-8 byte offsets to grid boundaries, including wide glyphs.
+        let mut spans = Vec::new();
+        let total = self.history.len() + self.rows.len();
+        for y in 0..total {
+            let mut occupied = (line.len(), spans.len());
+            let wrapped = self.visit_absolute(y, |x, bytes, width, _| {
+                let pos = y * stride + x;
+                spans.push((line.len(), pos, pos + width as usize));
+                if bytes.is_empty() {
+                    line.push(' ');
+                } else {
+                    line.push_str(std::str::from_utf8(bytes).unwrap());
+                    occupied = (line.len(), spans.len());
+                }
+            });
+            // Match the same text as copying, excluding unused right-margin cells.
+            line.truncate(occupied.0);
+            spans.truncate(occupied.1);
+            if wrapped && y + 1 < total {
+                continue;
+            }
+            for (i, _) in line.match_indices(query) {
+                let first = spans.partition_point(|s| s.0 <= i) - 1;
+                let last = spans.partition_point(|s| s.0 < i + query.len()) - 1;
+                hits.push((base + spans[first].1 as u64, base + spans[last].2 as u64));
+            }
+            line.clear();
+            spans.clear();
+        }
+        hits
+    }
+    fn reveal(&mut self, (start, end): (u64, u64)) -> (u32, u32) {
+        let stride = (self.cols + 1) as u64;
+        let first = self.top_line - self.offset as u64;
+        let height = self.rows.len() as u64;
+        if start / stride < first || (end - 1) / stride >= first + height {
+            let offset = self.top_line.saturating_sub(start / stride) as i32;
+            self.scroll(offset - self.offset as i32);
+        }
+        let top = (self.top_line - self.offset as u64) * stride;
+        (
+            (start - top) as u32,
+            (end - top).min(height * stride - 1) as u32,
+        )
+    }
+    fn find_text(&mut self, query: &str, from: u32, backward: bool) -> Option<(u32, u32)> {
+        let hits = self.matches(query);
+        if hits.is_empty() {
+            return None;
+        }
+        let pivot = (self.top_line - self.offset as u64) * (self.cols + 1) as u64 + u64::from(from);
+        let next = hits.partition_point(|hit| hit.0 < pivot);
+        let i = if backward {
+            (next + hits.len() - 1) % hits.len()
+        } else {
+            next % hits.len()
+        };
+        Some(self.reveal(hits[i]))
+    }
+    fn search_output(&mut self, query: &str, step: i32) -> (u32, u32) {
+        let changed = self.search.query != query;
+        if changed || self.search.stale {
+            let previous = self.search.hits.get(self.search.index).copied();
+            let hits = self.matches(query);
+            let last = hits.len().saturating_sub(1);
+            self.search.index = if changed {
+                last
+            } else {
+                previous.map_or(last, |hit| hits.partition_point(|h| h.0 < hit.0).min(last))
+            };
+            self.search.hits = hits;
+            self.search.query = query.to_owned();
+            self.search.stale = false;
+            self.dirty.fill(true);
+            self.first_edited = 0;
+        }
+        let count = self.search.hits.len();
+        if count == 0 {
+            return (0, 0);
+        }
+        if changed || step != 0 {
+            if !changed {
+                self.search.index =
+                    (self.search.index as i64 + i64::from(step)).rem_euclid(count as i64) as usize;
+            }
+            self.reveal(self.search.hits[self.search.index]);
+            self.dirty.fill(true);
+            self.first_edited = 0;
+        }
+        (self.search.index as u32 + 1, count as u32)
+    }
     fn sgr(&mut self, p: &[usize]) {
         let mut i = 0;
         while i < p.len() {
@@ -621,6 +802,12 @@ impl Grid {
                         1 => self.app_keys = on,
                         7 => self.wrap = on,
                         25 => self.visible = on,
+                        47 | 1047 | 1049 => self.switch_screen(on, m),
+                        1048 if on => self.saved = (self.x, self.y),
+                        1048 => {
+                            self.x = self.saved.0.min(self.cols - 1);
+                            self.y = self.saved.1.min(h - 1);
+                        }
                         2004 => self.bracketed = on,
                         _ => {}
                     }
@@ -676,6 +863,18 @@ impl Grid {
                 }
                 _ => {}
             },
+            b'r' => {
+                let bottom = p.get(1).copied().filter(|v| *v > 0).unwrap_or(h);
+                if n < bottom && bottom <= h {
+                    self.margins = (n - 1, bottom - 1);
+                    self.x = 0;
+                    self.y = 0;
+                }
+            }
+            b'L' | b'M' if (self.margins.0..=self.margins.1).contains(&self.y) => {
+                self.shift_rows(self.y, self.margins.1, n, cmd == b'M', false)
+            }
+            b'S' | b'T' => self.shift_rows(self.margins.0, self.margins.1, n, cmd == b'S', true),
             b'P' | b'@' => {
                 let end = self.cols;
                 let r = &mut self.rows[self.y];
@@ -716,6 +915,7 @@ impl Grid {
         self.pending_wrap = false;
     }
     fn feed(&mut self, mut data: &[u8]) {
+        self.search.stale = !self.search.query.is_empty();
         while let Some((&c, rest)) = data.split_first() {
             if (32..=126).contains(&c)
                 && matches!(self.state, State::Ground)
@@ -781,6 +981,14 @@ impl Grid {
                         self.y = self.saved.1.min(self.rows.len() - 1)
                     }
                     b'D' => self.lf(false),
+                    b'M' => {
+                        self.pending_wrap = false;
+                        if self.y == self.margins.0 {
+                            self.shift_rows(self.y, self.margins.1, 1, false, false);
+                        } else {
+                            self.y = self.y.saturating_sub(1);
+                        }
+                    }
                     _ => {}
                 },
                 State::Csi => {
@@ -850,6 +1058,45 @@ mod abi {
         g.scroll(lines)
     }
     #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn xst_find(
+        g: &mut Grid,
+        p: *const u8,
+        n: usize,
+        from: u32,
+        backward: bool,
+        start: &mut u32,
+        end: &mut u32,
+    ) -> bool {
+        if n == 0 || p.is_null() {
+            return false;
+        }
+        let Ok(query) = std::str::from_utf8(unsafe { slice::from_raw_parts(p, n) }) else {
+            return false;
+        };
+        let Some(hit) = g.find_text(query, from, backward) else {
+            return false;
+        };
+        (*start, *end) = hit;
+        true
+    }
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn xst_search(
+        g: &mut Grid,
+        p: *const u8,
+        n: usize,
+        step: i32,
+        current: &mut u32,
+    ) -> u32 {
+        let bytes = if n == 0 || p.is_null() {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(p, n) }
+        };
+        let (index, total) = g.search_output(std::str::from_utf8(bytes).unwrap_or(""), step);
+        *current = index;
+        total
+    }
+    #[unsafe(no_mangle)]
     pub extern "C" fn xst_paint_extent(g: &Grid, cols: &mut u32, rows: &mut u32) {
         let mut right = 0;
         let mut bottom = 0;
@@ -889,7 +1136,20 @@ mod abi {
         if y >= g.rows.len() || (!force && !g.dirty[y]) {
             return false;
         }
-        g.visit_row(y, |x, bytes, width, style| {
+        let start = (g.top_line - g.offset as u64 + y as u64) * (g.cols + 1) as u64;
+        let hits = &g.search.hits;
+        let mut index = hits.partition_point(|hit| hit.1 <= start);
+        g.visit_row(y, |x, bytes, width, mut style| {
+            let pos = start + x as u64;
+            while index < hits.len() && hits[index].1 <= pos {
+                index += 1;
+            }
+            if hits
+                .get(index)
+                .is_some_and(|hit| hit.0 < pos + u64::from(width))
+            {
+                style.flags |= if index == g.search.index { 16 } else { 8 };
+            }
             f(ctx, x as u32, bytes.as_ptr(), bytes.len(), width, style)
         });
         g.dirty[y] = false;
@@ -1034,6 +1294,86 @@ mod tests {
         g.scroll(i32::MAX);
         g.feed(b"\x1b[3J");
         assert_eq!((g.history.len(), g.offset, g.history_cells), (0, 0, 0));
+    }
+    #[test]
+    fn history_search_wraps_and_selects_display_cells() {
+        let mut g = Grid::new(4, 3);
+        g.feed("abc中e\u{301}\r\nother\r\nabc中e\u{301}\r\nend".as_bytes());
+        let query = "bc中e\u{301}";
+        let (start, end) = g.find_text(query, 0, false).unwrap();
+        assert_eq!(g.selection(start as usize, end as usize), query);
+        let newest = g.offset;
+        let (start, end) = g.find_text(query, start, true).unwrap();
+        assert!(g.offset > newest);
+        assert_eq!(g.selection(start as usize, end as usize), query);
+        assert!(g.find_text(query, start, true).is_some());
+        assert_eq!(g.offset, newest);
+        assert!(g.find_text("re", 0, false).is_none());
+    }
+
+    #[test]
+    fn counted_search_marks_all_hits_and_preserves_focus_as_output_arrives() {
+        extern "C" fn flags(ctx: *mut c_void, _: u32, _: *const u8, _: usize, _: u8, style: Style) {
+            unsafe { (*ctx.cast::<Vec<u32>>()).push(style.flags) };
+        }
+        let mut g = Grid::new(8, 2);
+        g.feed("中/中".as_bytes());
+        assert_eq!(g.search_output("中", 0), (2, 2));
+        let mut painted = Vec::<u32>::new();
+        abi::xst_row(
+            &mut g,
+            0,
+            true,
+            (&mut painted as *mut Vec<u32>).cast(),
+            flags,
+        );
+        assert_eq!(&painted[..3], &[8, 0, 16]);
+        assert_eq!(g.search_output("中", -1), (1, 2));
+        g.feed("\r\n中\r\nend".as_bytes());
+        let viewport = g.offset;
+        assert_eq!(g.search_output("中", 0), (1, 3));
+        assert_eq!(g.offset, viewport);
+        assert_eq!(g.search_output("中", -1), (3, 3));
+        assert_eq!(g.search_output("中", 1), (1, 3));
+        assert!(g.offset > 0);
+        assert_eq!(g.search_output("未找到", 0), (0, 0));
+        assert_eq!(g.search_output("", 0), (0, 0));
+        assert!(g.search.hits.is_empty());
+    }
+    #[test]
+    fn alternate_screen_preserves_main_history_cursor_and_pending_wrap() {
+        let mut g = Grid::new(4, 2);
+        g.feed(b"old\r\nmain\r\nlast");
+        let saved = g.selection(0, 9);
+        let history = g.history.len();
+        for byte in b"\x1b[?1049hALT\x1b[?1049h" {
+            g.feed(&[*byte]);
+        }
+        assert_eq!(g.selection(0, 4), "ALT");
+        g.feed(b"\r\nline\r\nnext\x1b[3J");
+        assert!(g.history.is_empty());
+        g.feed(b"\x1b[?1049l");
+        assert_eq!(g.selection(0, 9), saved);
+        assert_eq!(g.history.len(), history);
+        assert!(g.pending_wrap);
+        g.feed(b"\x1b[?47hX\x1b[?47l\x1b[?47h");
+        assert_eq!(g.selection(0, 1), "X");
+        g.resize(3, 1);
+        g.feed(b"\x1b[?47l!");
+        assert_eq!(g.rows.len(), 1);
+        assert_eq!(g.cols, 3);
+    }
+
+    #[test]
+    fn scroll_region_keeps_status_lines_and_history_intact() {
+        let mut g = Grid::new(6, 4);
+        g.feed(b"header\r\na\r\nb\r\nfooter\x1b[2;3r\x1b[3;1H\n");
+        assert_eq!(g.selection(0, 27), "header\nb\n\nfooter");
+        g.feed(b"\x1b[2;1H\x1bM");
+        assert_eq!(g.selection(0, 27), "header\n\nb\nfooter");
+        g.feed(b"\x1b[M\x1b[L");
+        assert_eq!(g.selection(0, 27), "header\n\nb\nfooter");
+        assert!(g.history.is_empty());
     }
     #[test]
     fn double_click_selects_wrapped_tokens_in_history() {

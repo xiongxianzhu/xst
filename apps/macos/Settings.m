@@ -717,7 +717,7 @@ static NSString *const MesloDownload =
         [sizes addObject:@(i).stringValue];
     [self popup:@"font.size" label:XText(@"字号（pt）", @"Font size (pt)") names:sizes values:sizes];
     [self group:XText(@"窗口", @"Window")];
-    NSSlider *slider = [NSSlider sliderWithValue:.94 minValue:.3 maxValue:1 target:nil action:NULL];
+    NSSlider *slider = [NSSlider sliderWithValue:.94 minValue:0 maxValue:1 target:nil action:NULL];
     slider.continuous = YES;
     [slider.widthAnchor constraintEqualToConstant:200].active = YES;
     [self bind:slider key:@"opacity"];

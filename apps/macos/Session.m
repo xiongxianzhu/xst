@@ -40,6 +40,7 @@ NSString *XDefaultShell(void) {
     return self;
 }
 - (NSString *)start:(NSString *)shell cols:(int)cols rows:(int)rows {
+    _shell = [shell copy];
     NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
     env[@"TERM"] = @"xst";
     env[@"COLORTERM"] = @"truecolor";
@@ -58,6 +59,7 @@ NSString *XDefaultShell(void) {
         envp[i++] = strdup([[NSString stringWithFormat:@"%@=%@", k, env[k]] UTF8String]);
     char *path = strdup(shell.fileSystemRepresentation),
          *home = strdup(NSHomeDirectory().fileSystemRepresentation);
+    char *directory = _initialDirectory.length ? strdup(_initialDirectory.fileSystemRepresentation) : NULL;
     char *name = strdup([[@"-" stringByAppendingString:shell.lastPathComponent] UTF8String]);
     struct winsize sz = {.ws_row = rows, .ws_col = cols};
     _pid = forkpty(&_master, NULL, NULL, &sz);
@@ -66,7 +68,7 @@ NSString *XDefaultShell(void) {
         signal(SIGPIPE, SIG_DFL);
         signal(SIGHUP, SIG_DFL);
         char *argv[] = {name, "-i", NULL};
-        if (chdir(home) == 0)
+        if ((directory && chdir(directory) == 0) || chdir(home) == 0)
             execve(path, argv, envp);
         const char msg[] = "xst: could not start the shell\r\n";
         write(STDERR_FILENO, msg, sizeof(msg) - 1);
@@ -77,6 +79,7 @@ NSString *XDefaultShell(void) {
     free(envp);
     free(path);
     free(home);
+    free(directory);
     free(name);
     if (_pid < 0)
         return @(strerror(saved));

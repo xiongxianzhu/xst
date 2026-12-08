@@ -203,13 +203,19 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
     return panes;
 }
 
-@interface Workspace () <NSTextFieldDelegate>
+@interface Workspace () <NSSearchFieldDelegate>
 @end
 @implementation Workspace {
     SessionTab *_editingTab;
     NSTextField *_titleField;
     Config *_config;
-    NSString *_shell;
+    NSString *_shell, *_query;
+    NSBox *_searchBar;
+    NSSearchField *_searchField;
+    NSTextField *_matchCount;
+    NSButton *_previousMatch, *_nextMatch;
+    __weak Terminal *_searchedPane;
+    BOOL _searchScheduled;
     NSMutableArray<SessionTab *> *_tabs;
     SessionTab *_current;
     NSView *_body, *_buttons;
@@ -250,6 +256,12 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
     _add.frame = NSMakeRect(NSMaxX(_strip.frame) + 3, NSMaxY(_body.frame) + 3, 32, 32);
     [self layoutTabFrames];
     _current.root.frame = _body.bounds;
+    [self layoutSearchBar];
+}
+- (void)layoutSearchBar {
+    if (!_searchBar) return;
+    CGFloat width = MIN(330, MAX(0, NSWidth(self.bounds) - 8));
+    _searchBar.frame = NSMakeRect(NSMaxX(self.bounds) - width - 4, NSMaxY(_body.frame) - 36, width, 32);
 }
 - (void)refreshTabs {
     self.window.title = _current.name ?: @"xst";
@@ -463,6 +475,7 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
         SessionTab *t = owner;
         if (t && view.window) {
             t.active = view;
+            [workspace bindSearchPane];
             view.window.initialFirstResponder = view;
         }
         [workspace scheduleDirectoryCheck:t];
@@ -478,10 +491,13 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
     return pane;
 }
 - (void)start:(Terminal *)pane {
-    NSString *error = [pane.session start:_shell cols:pane.cols rows:pane.rows];
+    [self start:pane shell:_shell];
+}
+- (void)start:(Terminal *)pane shell:(NSString *)shell {
+    NSString *error = [pane.session start:shell cols:pane.cols rows:pane.rows];
     if (error)
         [pane consume:[[NSString stringWithFormat:XText(@"无法启动 %@：%@", @"Could not start %@: %@"),
-                                                  _shell, error] dataUsingEncoding:NSUTF8StringEncoding]];
+                                                  shell, error] dataUsingEncoding:NSUTF8StringEncoding]];
 }
 - (void)newTab:(id)sender {
     SessionTab *tab = [SessionTab new];
@@ -527,6 +543,180 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
     _current.active = pane;
     [self.window makeFirstResponder:pane];
     [self start:pane];
+}
+- (NSButton *)searchButton:(NSString *)symbol label:(NSString *)label action:(SEL)action {
+    NSButton *button = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:label]
+                                         target:self action:action];
+    button.bordered = NO;
+    button.bezelStyle = NSBezelStyleAccessoryBarAction;
+    button.toolTip = label;
+    [button setAccessibilityLabel:label];
+    [button.widthAnchor constraintEqualToConstant:24].active = YES;
+    return button;
+}
+- (void)findOutput:(id)sender {
+    if (!_searchBar) {
+        _searchBar = [NSBox new];
+        _searchBar.boxType = NSBoxCustom;
+        _searchBar.titlePosition = NSNoTitle;
+        _searchBar.borderWidth = 0;
+        _searchBar.cornerRadius = 8;
+        _searchBar.fillColor = NSColor.controlBackgroundColor;
+        _searchBar.contentViewMargins = NSMakeSize(0, 0);
+        _searchField = [NSSearchField new];
+        _searchField.placeholderString = XText(@"搜索输出", @"Find in output");
+        [_searchField setAccessibilityLabel:_searchField.placeholderString];
+        _searchField.delegate = self;
+        _searchField.stringValue = _query ?: @"";
+        _matchCount = [NSTextField labelWithString:@"0/0"];
+        _matchCount.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+        [_matchCount setAccessibilityLabel:XText(@"当前匹配 / 匹配总数", @"Current match / total matches")];
+        _previousMatch = [self searchButton:@"chevron.up" label:XText(@"上一项", @"Previous match") action:@selector(findPrevious:)];
+        _nextMatch = [self searchButton:@"chevron.down" label:XText(@"下一项", @"Next match") action:@selector(findNext:)];
+        NSButton *close = [self searchButton:@"xmark" label:XText(@"关闭搜索", @"Close search") action:@selector(closeSearch:)];
+        NSStackView *stack = [NSStackView stackViewWithViews:@[_searchField, _matchCount, _previousMatch, _nextMatch, close]];
+        stack.spacing = 3;
+        stack.translatesAutoresizingMaskIntoConstraints = NO;
+        [_searchField setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [_searchField setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [_searchBar.contentView addSubview:stack];
+        [self addSubview:_searchBar positioned:NSWindowAbove relativeTo:nil];
+        [self layoutSearchBar];
+        [NSLayoutConstraint activateConstraints:@[
+            [stack.leadingAnchor constraintEqualToAnchor:_searchBar.contentView.leadingAnchor constant:5],
+            [stack.trailingAnchor constraintEqualToAnchor:_searchBar.contentView.trailingAnchor constant:-5],
+            [stack.centerYAnchor constraintEqualToAnchor:_searchBar.contentView.centerYAnchor]
+        ]];
+    }
+    [self bindSearchPane];
+    [self.window makeFirstResponder:_searchField];
+    [_searchField selectText:nil];
+}
+- (void)updateMatches:(int)step {
+    if (!_searchBar) return;
+    uint32_t current = 0;
+    uint32_t total = [_searchedPane search:_query step:step current:&current];
+    _matchCount.stringValue = [NSString stringWithFormat:@"%u/%u", current, total];
+    _previousMatch.enabled = _nextMatch.enabled = total > 0;
+}
+- (void)bindSearchPane {
+    if (!_searchBar || _searchedPane == _current.active) return;
+    uint32_t current = 0;
+    _searchedPane.searchNeedsRefresh = nil;
+    [_searchedPane search:nil step:0 current:&current];
+    _searchedPane = _current.active;
+    __weak Workspace *weak = self;
+    _searchedPane.searchNeedsRefresh = ^{ [weak scheduleSearchRefresh]; };
+    [self updateMatches:0];
+}
+- (void)scheduleSearchRefresh {
+    if (_searchScheduled || !_query.length) return;
+    _searchScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        self->_searchScheduled = NO;
+        [self updateMatches:0];
+    });
+}
+- (void)controlTextDidChange:(NSNotification *)note {
+    if (note.object != _searchField) return;
+    _query = _searchField.stringValue.copy;
+    [self updateMatches:0];
+}
+- (void)closeSearch:(id)sender {
+    uint32_t current = 0;
+    _searchedPane.searchNeedsRefresh = nil;
+    [_searchedPane search:nil step:0 current:&current];
+    _searchedPane = nil;
+    [self.window makeFirstResponder:_current.active];
+    [_searchBar removeFromSuperview];
+    _searchBar = nil;
+    _searchField = nil;
+    _matchCount = nil;
+    _previousMatch = _nextMatch = nil;
+}
+- (void)findNext:(id)sender { [self updateMatches:1]; }
+- (void)findPrevious:(id)sender { [self updateMatches:-1]; }
+- (NSURL *)layoutURL {
+    return [[_config.fileURL URLByDeletingLastPathComponent] URLByAppendingPathComponent:@"layout.plist"];
+}
+- (NSDictionary *)describePane:(NSView *)node {
+    if ([node isKindOfClass:Terminal.class]) {
+        Session *session = ((Terminal *)node).session;
+        return @{@"shell": session.shell ?: _shell, @"directory": session.workingDirectory ?: NSHomeDirectory()};
+    }
+    NSSplitView *split = (NSSplitView *)node;
+    if (split.subviews.count == 1) return [self describePane:split.subviews[0]];
+    NSSize size = split.bounds.size, first = split.subviews[0].frame.size;
+    CGFloat total = (split.vertical ? size.width : size.height) - split.dividerThickness;
+    CGFloat ratio = total > 0 ? (split.vertical ? first.width : first.height) / total : 0.5;
+    return @{@"vertical": @(split.vertical), @"ratio": @(ratio),
+             @"first": [self describePane:split.subviews[0]], @"second": [self describePane:split.subviews[1]]};
+}
+- (void)saveLayout:(id)sender {
+    NSArray *leaves = Leaves(_current.root);
+    NSDictionary *layout = @{@"version": @1, @"root": [self describePane:_current.root],
+                             @"name": _current.renamed ? _current.name : @"",
+                             @"active": @([leaves indexOfObject:_current.active])};
+    NSError *error = nil;
+    if (![layout writeToURL:self.layoutURL error:&error]) [self.window presentError:error];
+}
+- (NSView *)paneFromLayout:(id)node tab:(SessionTab *)tab frame:(NSRect)frame
+                     depth:(NSUInteger)depth starts:(NSMapTable<Terminal *, NSString *> *)starts {
+    if (depth > 64 || starts.count >= 256 || ![node isKindOfClass:NSDictionary.class]) return nil;
+    if (node[@"shell"]) {
+        if (![node[@"shell"] isKindOfClass:NSString.class] ||
+            ![node[@"directory"] isKindOfClass:NSString.class]) return nil;
+        Terminal *pane = [self newPaneForTab:tab];
+        pane.frame = frame;
+        pane.session.initialDirectory = node[@"directory"];
+        NSString *shell = node[@"shell"];
+        if (![shell isEqual:XDefaultShell()] && ![XShells() containsObject:shell]) shell = _shell;
+        [starts setObject:shell forKey:pane];
+        return pane;
+    }
+    if (![node[@"vertical"] isKindOfClass:NSNumber.class] || ![node[@"ratio"] isKindOfClass:NSNumber.class]) return nil;
+    NSSplitView *split = [[NSSplitView alloc] initWithFrame:frame];
+    split.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    split.vertical = [node[@"vertical"] boolValue];
+    split.dividerStyle = NSSplitViewDividerStyleThin;
+    CGFloat ratio = [node[@"ratio"] doubleValue];
+    if (!isfinite(ratio) || ratio < 0 || ratio > 1) return nil;
+    CGFloat span = (split.vertical ? NSWidth(frame) : NSHeight(frame)) - split.dividerThickness;
+    NSRect a, b;
+    NSDivideRect(split.bounds, &a, &b, MAX(0, span * ratio), split.vertical ? NSMinXEdge : NSMinYEdge);
+    NSView *first = [self paneFromLayout:node[@"first"] tab:tab frame:a depth:depth+1 starts:starts];
+    NSView *second = [self paneFromLayout:node[@"second"] tab:tab frame:b depth:depth+1 starts:starts];
+    if (!first || !second) return nil;
+    [split addSubview:first];
+    [split addSubview:second];
+    [split adjustSubviews];
+    [split setPosition:span * ratio ofDividerAtIndex:0];
+    return split;
+}
+- (void)restoreLayout:(id)sender {
+    NSError *error = nil;
+    NSDictionary *layout = [NSDictionary dictionaryWithContentsOfURL:self.layoutURL error:&error];
+    if (!layout) { [self.window presentError:error]; return; }
+    SessionTab *tab = [SessionTab new];
+    NSMapTable *starts = [NSMapTable strongToStrongObjectsMapTable];
+    if ([layout[@"version"] isEqual:@1] && [layout[@"active"] isKindOfClass:NSNumber.class] &&
+        [layout[@"name"] isKindOfClass:NSString.class])
+        tab.root = [self paneFromLayout:layout[@"root"] tab:tab frame:_body.bounds depth:0 starts:starts];
+    if (!tab.root) {
+        [self.window presentError:[NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadCorruptFileError
+                                                  userInfo:@{NSURLErrorKey:self.layoutURL}]];
+        return;
+    }
+    NSArray *leaves = Leaves(tab.root);
+    tab.active = leaves[MIN([layout[@"active"] unsignedIntegerValue], leaves.count-1)];
+    tab.name = layout[@"name"];
+    tab.renamed = tab.name.length > 0;
+    [_tabs addObject:tab];
+    [self showTab:tab];
+    [self layoutSubtreeIfNeeded];
+    for (Terminal *pane in leaves)
+        [self start:pane shell:[starts objectForKey:pane]];
+    [self updateDirectory:tab];
 }
 - (void)adjustFontSize:(NSInteger)delta {
     NSInteger size = [_config.values[@"font"][@"size"] integerValue];
@@ -619,6 +809,14 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
         [self finishRename:YES];
 }
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)editor doCommandBySelector:(SEL)action {
+    if (control == _searchField && !editor.hasMarkedText) {
+        if (action == @selector(cancelOperation:)) [self closeSearch:nil];
+        else if (action == @selector(moveUp:)) [self findPrevious:nil];
+        else if (action == @selector(moveDown:)) [self findNext:nil];
+        else if (action == @selector(insertNewline:)) [self.window makeFirstResponder:_current.active];
+        else return NO;
+        return YES;
+    }
     if (control != _titleField ||
         (action != @selector(insertNewline:) && action != @selector(cancelOperation:)))
         return NO;
@@ -744,6 +942,7 @@ static void ReclaimClosedSessions(void) {
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (!self.window.keyWindow || self.window.attachedSheet || !_current)
         return NO;
+    if (item.action == @selector(findNext:) || item.action == @selector(findPrevious:)) return _searchBar && _nextMatch.enabled;
     if (item.action == @selector(jumpToTab:))
         return item.tag == 9 || (item.tag > 0 && item.tag <= (NSInteger)_tabs.count);
     if (item.action == @selector(previousTab:) || item.action == @selector(nextTab:))
