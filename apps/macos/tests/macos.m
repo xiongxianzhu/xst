@@ -805,6 +805,12 @@ static void fontMenuTest(Config *cfg) {
           @"安装后显示推荐标记");
     check([picker.selectedItem.representedObject isEqual:@"System Mono"], @"安装不改变设置");
 }
+static NSRect caretInTerminal(Terminal *term) {
+    CALayer *caret = [term valueForKey:@"caret"];
+    NSView *renderer = [term valueForKey:@"renderer"];
+    check(caret && caret.superlayer == renderer.layer, @"活动终端已绘制光标");
+    return [renderer convertRect:[renderer convertRectFromLayer:caret.frame] toView:term];
+}
 static void clipboardSelectionTest(Config *cfg) {
     Session *session = [Session new];
     Terminal *term = [[Terminal alloc] initWithConfig:cfg session:session];
@@ -825,15 +831,24 @@ static void clipboardSelectionTest(Config *cfg) {
     [NSApp activateIgnoringOtherApps:YES];
     [win makeKeyAndOrderFront:nil];
     pump(.2);
+    NSView *renderer = [term valueForKey:@"renderer"];
+    NSRect originalCaret = caretInTerminal(term);
+    check(NSHeight(renderer.frame) < NSHeight(term.bounds), @"少量输出使用紧凑画布");
     tabMouse(win, NSEventTypeLeftMouseDown, start, 1);
     tabMouse(win, NSEventTypeLeftMouseDragged, end, 1);
     tabMouse(win, NSEventTypeLeftMouseUp, end, 1);
+    check(NSEqualRects(renderer.frame, term.bounds) && NSEqualRects(originalCaret, caretInTerminal(term)),
+          @"跨行拖选扩展画布时光标留在原输入位置");
     NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
     [term copyToBoard:board];
     check([[board stringForType:NSPasteboardTypeString] isEqual:@"中文  A\n\nlast"],
           [NSString stringWithFormat:@"选择复制一次，起点 %@ 终点 %@，文本 %@", [term valueForKey:@"anchor"],
                                      [term valueForKey:@"head"],
                                      [board stringForType:NSPasteboardTypeString]]);
+    tabMouse(win, NSEventTypeLeftMouseDown, end, 1);
+    tabMouse(win, NSEventTypeLeftMouseUp, end, 1);
+    check(NSHeight(renderer.frame) < NSHeight(term.bounds) && NSEqualRects(originalCaret, caretInTerminal(term)),
+          @"清除选区后紧凑画布中的光标仍对齐");
     NSPoint word = NSMakePoint(start.x + cw * 3.8, start.y);
     tabMouse(win, NSEventTypeLeftMouseDown, word, 2);
     tabMouse(win, NSEventTypeLeftMouseUp, word, 2);

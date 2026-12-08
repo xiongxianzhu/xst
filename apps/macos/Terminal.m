@@ -248,7 +248,11 @@ typedef struct {
     if (!_renderer) return;
     NSRect frame = [self renderFrame];
     if (!NSEqualRects(_renderer.frame, frame)) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         _renderer.frame = frame;
+        if (_caret) _caret.frame = self.caretFrameInRenderer;
+        [CATransaction commit];
         _force = YES;
         [_renderer setNeedsDisplay:YES];
     }
@@ -624,6 +628,10 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
     xst_cursor(_grid, &x, &y);
     return NSMakeRect(Pad + x * _cw, NSMaxY(self.bounds) - Pad - (y + 1) * _ch, _cw, _ch);
 }
+- (CGRect)caretFrameInRenderer {
+    NSRect cell = [_renderer convertRect:self.inputCell fromView:self];
+    return [_renderer convertRectToLayer:[self cursorRectAtX:NSMinX(cell) bottom:NSMinY(cell)]];
+}
 - (void)updateInputAnchor {
     if (!_grid || self.window.firstResponder != self) return;
     NSRect anchor = [self.window convertRectToScreen:[self convertRect:self.inputCell toView:nil]];
@@ -673,8 +681,7 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
             _caret.masksToBounds = YES;
             [_renderer.layer addSublayer:_caret];
         }
-        CGRect rect = [self cursorRectAtX:Pad + x * _cw bottom:NSHeight(_renderer.bounds) - Pad - (y + 1) * _ch];
-        _caret.frame = [_renderer convertRectToLayer:rect];
+        _caret.frame = self.caretFrameInRenderer;
         _caret.contentsScale = self.window.backingScaleFactor;
         _caret.backgroundColor = _cursor.CGColor;
         _caret.hidden = NO;
