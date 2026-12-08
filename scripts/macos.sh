@@ -12,15 +12,23 @@ if [[ -n "${XST_RELEASE_REPOSITORY:-}" ]]; then
   [[ "$XST_RELEASE_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || { echo '更新仓库应为 owner/repo' >&2; exit 2; }
   /usr/libexec/PlistBuddy -c "Set :XSTReleaseRepository $XST_RELEASE_REPOSITORY" "$contents/Info.plist"
 fi
+# Windows uses the transparent mark. Composite its white application tile only for macOS.
+mac_icon="build/MacAppIcon.svg"
+{
+  echo '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">'
+  echo '<rect width="512" height="512" fill="#fff"/>'
+  cat assets/xst.svg
+  echo '</svg>'
+} > "$mac_icon"
 for size in 16 32 128 256 512; do
   for factor in 1 2; do
     suffix=''
     if [[ $factor == 2 ]]; then suffix='@2x'; fi
     dest="build/xst.iconset/icon_${size}x${size}${suffix}.png"
-    sips -s format png -z "$((size*factor))" "$((size*factor))" assets/xst.svg --out "$dest" >/dev/null
+    sips -s format png -z "$((size*factor))" "$((size*factor))" "$mac_icon" --out "$dest" >/dev/null
   done
 done
-icon_hash=$(shasum -a 256 assets/xst.svg | cut -c1-16)
+icon_hash=$(shasum -a 256 "$mac_icon" | cut -c1-16)
 icon="TerminalPrompt-$icon_hash.icns"
 iconutil -c icns build/xst.iconset -o "$contents/Resources/$icon"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile $icon" "$contents/Info.plist"
@@ -35,7 +43,7 @@ done
   <defs><clipPath id="dockTile"><rect x="48" y="48" width="416" height="416" rx="90"/></clipPath></defs>
   <g clip-path="url(#dockTile)"><g transform="translate(48 48) scale(0.8125)">
 SVG
-  cat assets/xst.svg
+  cat "$mac_icon"
   echo '  </g></g></svg>'
 } > build/DockPrompt.svg
 sips -s format png build/DockPrompt.svg --out "$contents/Resources/DockPrompt.png" >/dev/null
