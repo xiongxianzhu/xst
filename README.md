@@ -48,6 +48,17 @@
 
 Windows 可用 Ctrl+, 或终端右键菜单打开设置。默认使用 Ctrl+Shift+T 新建标签、Ctrl+Shift+D 左右分屏、Ctrl+Shift+E 上下分屏，Ctrl+Shift+C/V 复制和粘贴。拖动分隔条调整空间，双击标签改名。Windows 将配置保存到 `%APPDATA%\xst\settings.ini`。
 
+## 手动发布 macOS
+
+推送稳定版标签后，通常由 Actions 自动发布。若 Windows 检查阻断发布，待该标签的两项 macOS 检查通过后，可在仓库根目录使用 Python 3 单独发布 DMG：
+
+```bash
+python3 scripts/publish-macos.py v0.1.30 --dry-run
+python3 scripts/publish-macos.py v0.1.30
+```
+
+将示例标签替换为目标版本。脚本读取 `GH_TOKEN`、`GITHUB_TOKEN` 或 GitHub HTTPS 凭据，需要 Actions 读取和 Contents 写入权限。可用 `--notes-file notes.md` 指定新版本说明；上传中断后可用相同命令继续，已公开版本只做校验。
+
 ## 开发待办
 
 - [ ] 支持搜索终端历史输出。
