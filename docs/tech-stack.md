@@ -4,7 +4,7 @@
 
 ## v0.1 已确定的技术栈
 
-xst 用 Rust stable（Edition 2024）编写共享内核，第一版内核仅依赖标准库。窗口与系统服务由各平台的小型适配层接入。三端共享同一份协议实现、字符宽度规则、会话模型和主题，使同一段输出得到一致的网格。
+xst 用 Rust stable（Edition 2024）编写共享内核，第一版内核仅依赖标准库。窗口与系统服务由各平台的小型适配层接入。两端共享同一份协议实现、字符宽度规则、会话模型和主题，使同一段输出得到一致的网格。
 
 | 部分 | 实现方案 | 职责与取舍 |
 | --- | --- | --- |
@@ -12,12 +12,11 @@ xst 用 Rust stable（Edition 2024）编写共享内核，第一版内核仅依�
 | 屏幕模型 | Rust 行缓冲、有限回滚、脏行标记 | 维护主屏与备用屏、光标、样式、滚动区域和宽字符续格。按固定版本 Unicode 数据生成属性表，结合字素簇和约定的宽度策略处理中文、组合字符与 emoji |
 | 会话与绘制 | Rust 会话状态、可见行快照 | 内核产出单元格、样式和光标。平台根据网格定位字形，处理输入法预编辑、字体回退和显示缩放。跨语言边界批量传递行，明确快照生命周期 |
 | macOS | AppKit、Core Text、Metal、Unix PTY | 用薄 Objective-C 适配层对接系统 SDK，接入 NSTextInputClient，按字体、字号和缩放缓存字形。[Core Text](https://developer.apple.com/documentation/coretext) |
-| Windows | Win32、TSF、DirectWrite、Direct2D、ConPTY | 用薄 C++ 适配层接入 Windows SDK；ConPTY 输入输出分开读写。Direct2D 承担硬件加速绘制。[ConPTY 会话](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session) |
-| Linux | GTK 4、Pango、GSK、Unix PTY | 使用发行版提供的共享库。GTK 负责 Wayland/X11 窗口与输入法，Pango 提供字体塑形，GSK 合成可见行。Linux 这几项是明确保留的开源运行依赖，可省去维护两套窗口及输入法后端的成本。[GTK](https://docs.gtk.org/gtk4/) · [Pango](https://docs.gtk.org/Pango/) |
+| Windows 11 x64 | C++/WinRT、WinUI 3、TSF、DirectWrite、Direct2D、ConPTY | Windows App SDK 2.7 的 XAML Islands 承载标签与设置，Composition 绘制玻璃高光；ConPTY 输入输出分开读写。Direct2D 承担硬件加速绘制。[ConPTY 会话](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session) |
 
-Unix 适配层负责创建 PTY、建立控制终端、设置窗口大小并回收子进程。Windows 适配层封装相同操作。Rust 侧持有会话句柄，断开、退出和关闭窗口走统一的资源回收路径。共享内核用 Cargo 构建。Rust 暴露窄 C ABI，原生前端通过不透明句柄创建会话、提交输入和读取快照。macOS 用 Xcode/Clang 构建 Objective-C 前端，Windows 用 MSVC 构建 C++ 前端，Linux 用 C 对接 GTK 4，通过 pkg-config 读取编译和链接参数。
+Unix 适配层负责创建 PTY、建立控制终端、设置窗口大小并回收子进程。Windows 适配层封装相同操作。Rust 侧持有会话句柄，断开、退出和关闭窗口走统一的资源回收路径。共享内核用 Cargo 构建。Rust 暴露窄 C ABI，原生前端通过不透明句柄创建会话、提交输入和读取快照。macOS 用 Xcode/Clang 构建 Objective-C 前端，Windows 用 MSVC 构建 C++ 前端。
 
-CI 采用 GitHub Actions，在 macOS、Windows 和 Linux runner 上分别执行 rustfmt、Clippy、cargo test 和本机前端构建。初始化工程时，把首个通过三端构建的 Rust stable 具体版本固定在 rust-toolchain.toml，提交 Cargo.lock。Edition 2024 指语言版本，编译器版本单独锁定。[Rust Edition Guide](https://doc.rust-lang.org/edition-guide/rust-2024/index.html)
+CI 采用 GitHub Actions，在 macOS 和 Windows runner 上分别执行 rustfmt、Clippy、cargo test 和本机前端构建。初始化工程时，把首个通过两端构建的 Rust stable 具体版本固定在 rust-toolchain.toml，提交 Cargo.lock。Edition 2024 指语言版本，编译器版本单独锁定。[Rust Edition Guide](https://doc.rust-lang.org/edition-guide/rust-2024/index.html)
 
 ## 自研内核的第一个兼容目标
 
@@ -36,13 +35,12 @@ CI 采用 GitHub Actions，在 macOS、Windows 和 Linux runner 上分别执行 
 
 Cargo workspace 在仓库根目录；共享终端状态机及 C ABI 在 `crates/xst-core/`。平台应用按 `apps/<平台>/` 组织，已实现的 macOS 应用和图形集成测试位于 `apps/macos/`。macOS 可创建多个原生窗口，每个窗口管理自己的标签，每个标签保存独立的分屏布局与最近焦点。每个分屏拥有自己的网格和 PTY，切换标签时后台 shell 继续运行。
 
-## 三端首轮验收
+## 两端首轮验收
 
 | 平台 | 初始验证环境 | 必测交互 | 首发交付设想 |
 | --- | --- | --- | --- |
 | Windows | Windows 11 x64、Direct2D、PowerShell | 微软拼音、125%/150% 缩放、Ctrl+C 中断、退出后释放 ConPTY | 带运行库的 ZIP，再制作签名安装包 |
 | macOS | Apple Silicon、Metal、zsh | 中文输入法候选窗随光标移动、Command 快捷键、Retina 跨屏缩放 | 签名公证的 .app，以 DMG 分发 |
-| Linux | Ubuntu LTS x86_64、GTK 4、bash | Wayland 与 X11 分别启动，验证 Fcitx5、剪贴板和分数缩放 | 发布声明 GTK 运行依赖的 .deb |
 
 ## 性能预算
 
@@ -106,7 +104,7 @@ Cargo workspace 在仓库根目录；共享终端状态机及 C ABI 在 `crates/
 
 ## 外观与交互
 
-Logo 由折角提示符与等粗水平光标组成。程序坞图标用墨黑（#25282D）和纯白（#FFFFFF），菜单栏和设置侧栏使用透明底模板图形，由 AppKit 随外观着色。菜单栏入口可在终端设置中开启，点击后显示操作菜单。[程序坞源文件](../assets/xst.svg) · [菜单栏模板](../assets/MenuPromptTemplate.svg) · [Apple 菜单栏指南](https://developer.apple.com/design/human-interface-guidelines/the-menu-bar#Menu-bar-extras)
+Logo 由折角提示符与等粗水平光标组成。程序坞与 Windows 应用图标共用透明底墨黑（#25282D）标志，菜单栏和设置侧栏使用透明底模板图形，由 AppKit 随外观着色。菜单栏入口可在终端设置中开启，点击后显示操作菜单。[程序坞源文件](../assets/xst.svg) · [菜单栏模板](../assets/MenuPromptTemplate.svg) · [Apple 菜单栏指南](https://developer.apple.com/design/human-interface-guidelines/the-menu-bar#Menu-bar-extras)
 
 macOS 原型的标题栏与正文共用一层全窗材质和主题底色，左上保留系统窗口按钮。背景不透明度默认 94%，系统要求降低透明度时使用实底。设置通过应用菜单或 ⌘, 打开。
 
@@ -114,7 +112,7 @@ macOS 原型的标题栏与正文共用一层全窗材质和主题底色，左�
 
 ## 从空目录到公开预览
 
-1. **先跑通内核，再打通窗口。** 用无窗口测试回放包含中文、颜色和光标移动的字节流，核对网格快照。先在 macOS 开发机完成启动 shell、回显、窗口缩放和退出，再用同一原型在另外两端验证。运行全屏编辑器、中文输入及连续输出；关闭窗口后确认子进程已回收。
+1. **先跑通内核，再打通窗口。** 用无窗口测试回放包含中文、颜色和光标移动的字节流，核对网格快照。先在 macOS 开发机完成启动 shell、回显、窗口缩放和退出，再用同一原型在Windows 端验证。运行全屏编辑器、中文输入及连续输出；关闭窗口后确认子进程已回收。
 2. **做到可以日用。** 在已有多标签、分屏和剪贴板的基础上加入历史回滚与搜索。为 VT 字节流建立可重放用例，检查备用屏幕切换、emoji 和宽字符换行。把上一节性能预算接入固定机器的基准测试。
 3. **做出自己的工作区。** 建议把项目工作区作为首个差异化功能。保存项目目录、shell 和分屏布局，下次一键重新打开；重新启动的 shell 从保存的目录开始。保存使用显式操作，并让用户能编辑和删除布局。
-4. **发布 GitHub 预览版。** 在三种原生 runner 上执行格式、Clippy、测试及打包。以干净系统验证下载、首次启动和退出。首发前由维护者确认开源许可证，随包分发第三方许可，把实测平台、已知限制与校验和写入 Release。
+4. **发布 GitHub 预览版。** 在两个平台的原生 runner 上执行格式、Clippy、测试及打包。以干净系统验证下载、首次启动和退出。首发前由维护者确认开源许可证，随包分发第三方许可，把实测平台、已知限制与校验和写入 Release。

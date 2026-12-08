@@ -1,0 +1,138 @@
+#pragma once
+#include <windows.h>
+#include <condition_variable>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+// The reader keeps draining ConPTY while ClosePseudoConsole is in progress.
+class Session {
+    HPCON console{};
+    HANDLE input{}, output{}, process{}, job{};
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::string incoming, outgoing;
+    bool closing = false, eof = false;
+    std::thread reader, writer;
+
+    void readLoop() {
+        char bytes[32768];
+        DWORD n;
+        while (ReadFile(output, bytes, sizeof bytes, &n, nullptr) && n) {
+            std::unique_lock lock(mutex);
+            changed.wait(lock, [&] { return closing || incoming.size() < 262144; });
+            if (!closing)
+                incoming.append(bytes, n);
+        }
+        std::lock_guard lock(mutex);
+        eof = true;
+    }
+    void writeLoop() {
+        for (;;) {
+            std::string batch;
+            {
+                std::unique_lock lock(mutex);
+                changed.wait(lock, [&] { return closing || !outgoing.empty(); });
+                if (closing)
+                    return;
+                outgoing.swap(batch);
+            }
+            for (size_t offset = 0; offset < batch.size();) {
+                DWORD n;
+                DWORD length = static_cast<DWORD>((std::min)(batch.size() - offset, size_t(32768)));
+                if (!WriteFile(input, batch.data() + offset, length, &n, nullptr) || !n)
+                    return;
+                offset += n;
+            }
+        }
+    }
+
+  public:
+    Session() = default;
+    Session(const Session &) = delete;
+    HRESULT start(std::wstring command, COORD size) {
+        HANDLE readInput{}, writeOutput{};
+        if (!CreatePipe(&readInput, &input, nullptr, 0))
+            return HRESULT_FROM_WIN32(GetLastError());
+        if (!CreatePipe(&output, &writeOutput, nullptr, 0)) {
+            auto error = GetLastError();
+            CloseHandle(readInput);
+            return HRESULT_FROM_WIN32(error);
+        }
+        HRESULT hr = CreatePseudoConsole(size, readInput, writeOutput, 0, &console);
+        CloseHandle(readInput);
+        CloseHandle(writeOutput);
+        if (FAILED(hr))
+            return hr;
+        reader = std::thread(&Session::readLoop, this);
+        SIZE_T length{};
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &length);
+        std::vector<BYTE> storage(length);
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb = sizeof startup;
+        startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+        if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &length))
+            return HRESULT_FROM_WIN32(GetLastError());
+        PROCESS_INFORMATION child{};
+        if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                                       console, sizeof console, nullptr, nullptr) ||
+            !CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE,
+                            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, nullptr, nullptr,
+                            &startup.StartupInfo, &child))
+            hr = HRESULT_FROM_WIN32(GetLastError());
+        DeleteProcThreadAttributeList(startup.lpAttributeList);
+        if (FAILED(hr))
+            return hr;
+        process = child.hProcess;
+        job = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!job ||
+            !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits) ||
+            !AssignProcessToJobObject(job, process) || ResumeThread(child.hThread) == DWORD(-1)) {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            TerminateProcess(process, 1);
+        }
+        CloseHandle(child.hThread);
+        if (SUCCEEDED(hr))
+            writer = std::thread(&Session::writeLoop, this);
+        return hr;
+    }
+    void send(const char *bytes, size_t length) {
+        std::lock_guard lock(mutex);
+        outgoing.append(bytes, length);
+        changed.notify_all();
+    }
+    bool poll(std::string &bytes) {
+        std::lock_guard lock(mutex);
+        incoming.swap(bytes);
+        changed.notify_all();
+        return !eof && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+    }
+    void resize(COORD size) {
+        if (console)
+            ResizePseudoConsole(console, size);
+    }
+    ~Session() {
+        {
+            std::lock_guard lock(mutex);
+            closing = true;
+            changed.notify_all();
+        }
+        if (job)
+            CloseHandle(job);
+        if (console)
+            ClosePseudoConsole(console);
+        if (writer.joinable())
+            writer.join();
+        if (reader.joinable())
+            reader.join();
+        if (process)
+            CloseHandle(process);
+        if (input)
+            CloseHandle(input);
+        if (output)
+            CloseHandle(output);
+    }
+};

@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
+        os: [windows-2025, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -30,10 +30,20 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt --component clippy
-      - if: runner.os == 'Linux'
-        run: cargo fmt --all -- --check
+      - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - if: runner.os == 'Windows'
+        name: Install Windows App Runtime 2.7 x64
+        shell: pwsh
+        run: |
+          $file = Join-Path $env:RUNNER_TEMP 'windowsappruntimeinstall.exe'
+          Invoke-WebRequest 'https://aka.ms/windowsappsdk/2.7/2.7.0/windowsappruntimeinstall-x64.exe' -OutFile $file
+          if ((Get-AuthenticodeSignature $file).Status -ne 'Valid') { throw 'Invalid runtime installer signature' }
+          $install = Start-Process $file -ArgumentList '--quiet' -WindowStyle Hidden -Wait -PassThru
+          if ($install.ExitCode) { throw "Runtime installer failed ($($install.ExitCode))" }
+      - if: runner.os == 'Windows'
+        run: ./scripts/test-windows.ps1
 
   macos:
     name: macOS arm64 DMG

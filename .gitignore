@@ -5,6 +5,7 @@ build/
 /apps/*/dist/
 
 # macOS / Xcode
+*.o
 .DS_Store
 ._*
 DerivedData/
@@ -31,7 +32,7 @@ xcuserdata/
 *.msix
 *.msixbundle
 
-# CMake / Meson（Windows 和 Linux）
+# CMake / Meson
 cmake-build-*/
 CMakeFiles/
 CMakeCache.txt
@@ -44,14 +45,6 @@ meson-info/
 build.ninja
 .ninja_deps
 .ninja_log
-
-# Linux 本地编译和打包产物
-*.o
-*.so
-*.so.[0-9]*
-*.AppImage
-*.deb
-*.rpm
 
 # 本地脚本缓存
 __pycache__/

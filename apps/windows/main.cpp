@@ -1,0 +1,1179 @@
+
+#define NOMINMAX
+#include "winui.hpp"
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <imm.h>
+#include <olectl.h>
+#include "text_store.hpp"
+#include <d2d1.h>
+#include <dwrite.h>
+#include <dwmapi.h>
+#include <wincodec.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include "settings.hpp"
+#include "session.hpp"
+#include "chrome.hpp"
+#include "xst_core.h"
+#include "../common/colors.h"
+using Microsoft::WRL::ComPtr;
+static ComPtr<ID2D1Factory> d2d;
+static ComPtr<IDWriteFactory> dw;
+static ComPtr<IWICImagingFactory> wic;
+static ComPtr<ITfThreadMgr> textManager;
+static ComPtr<ITfKeystrokeMgr> keyFilter;
+static TfClientId textClient;
+static Values config;
+static HINSTANCE instance;
+constexpr UINT Refresh = WM_APP + 1;
+static HWND newWindow();
+static void showEditor(HWND owner, bool rename);
+
+struct Pane {
+    Session session;
+    Grid *grid = xst_new(80, 24);
+    int cols = 80, rows = 24;
+    uint32_t anchor = 0, head = 0;
+    std::wstring title = L"PowerShell";
+    enum { Text, Escape, Osc, OscEscape } stream = Text;
+    std::string osc;
+    bool truncated = false;
+    void receiveTitle(const std::string &bytes) {
+        for (unsigned char c : bytes) {
+            if (stream == Text) {
+                if (c == 27)
+                    stream = Escape;
+                continue;
+            }
+            if (stream == Escape) {
+                if (c == ']') {
+                    osc.clear();
+                    truncated = false;
+                    stream = Osc;
+                } else
+                    stream = c == 27 ? Escape : Text;
+                continue;
+            }
+            if (c == 7 || (stream == OscEscape && c == '\\')) {
+                if (!truncated) {
+                    auto prefix = osc.rfind("9;9;", 0) == 0                            ? 4u
+                                  : osc.rfind("0;", 0) == 0 || osc.rfind("2;", 0) == 0 ? 2u
+                                                                                       : 0u;
+                    if (prefix && osc.size() > prefix) {
+                        auto name = wide(osc.data() + prefix, int(osc.size() - prefix));
+                        if (prefix == 4) {
+                            if (name.size() > 2 && name.front() == L'"' && name.back() == L'"')
+                                name = name.substr(1, name.size() - 2);
+                            auto leaf = std::filesystem::path(name).filename().wstring();
+                            if (!leaf.empty())
+                                name = leaf;
+                        }
+                        title = name.substr(0, 120);
+                    }
+                }
+                stream = Text;
+                continue;
+            }
+            if (c == 27) {
+                stream = OscEscape;
+                continue;
+            }
+            stream = Osc;
+            if (c >= 32 && !truncated) {
+                if (osc.size() == 4096)
+                    truncated = true;
+                else
+                    osc += char(c);
+            }
+        }
+    }
+    ComPtr<TextStore> store;
+    ComPtr<ITfDocumentMgr> document;
+    ~Pane() {
+        if (document)
+            document->Pop(TF_POPF_ALL);
+        xst_free(grid);
+    }
+    void drainText() {
+        if (!store)
+            return;
+        auto bytes = utf8(store->take());
+        if (!bytes.empty()) {
+            xst_scroll(grid, -1000000);
+            anchor = head = 0;
+            session.send(bytes.data(), bytes.size());
+        }
+    }
+};
+struct Node {
+    RECT bounds{};
+    std::unique_ptr<Pane> pane;
+    std::unique_ptr<Node> a, b;
+    bool side = true;
+    double ratio = .5;
+};
+struct Page {
+    std::unique_ptr<Node> root;
+    Pane *active = nullptr;
+    std::wstring name;
+};
+template <class F> static void visit(Node *n, F f) {
+    if (n->pane)
+        f(n);
+    else {
+        visit(n->a.get(), f);
+        visit(n->b.get(), f);
+    }
+}
+static std::unique_ptr<Node> *find(std::unique_ptr<Node> &node, Pane *p) {
+    if (node->pane)
+        return node->pane.get() == p ? &node : nullptr;
+    auto hit = find(node->a, p);
+    return hit ? hit : find(node->b, p);
+}
+static bool inside(RECT r, int x, int y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
+static Node *at(Node *node, int x, int y) {
+    if (!inside(node->bounds, x, y))
+        return nullptr;
+    if (!node->pane) {
+        if (auto n = at(node->a.get(), x, y))
+            return n;
+        if (auto n = at(node->b.get(), x, y))
+            return n;
+    }
+    return node;
+}
+struct Workspace {
+    HWND hwnd{};
+    std::unique_ptr<WindowBar> toolbar;
+    std::vector<Page> pages;
+    size_t index = 0;
+    ComPtr<ID2D1HwndRenderTarget> canvas;
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<ID2D1Bitmap> wallpaper;
+    float imageStrength = .22f;
+    unsigned cursorColor = 0x339cff;
+    bool cursorLit = true;
+    ComPtr<IDWriteTextFormat> regular, bold, symbols;
+    int cw = 10, ch = 20, bar = 32, pad = 6;
+    float em = 18;
+    bool dark = true, selecting = false;
+    Node *divider = nullptr;
+    wchar_t surrogate = 0;
+    uint32_t ansi[16]{};
+
+    Page &page() { return pages[index]; }
+    std::unique_ptr<Node> makePane() {
+        auto n = std::make_unique<Node>();
+        n->pane = std::make_unique<Pane>();
+        std::wstring command = config[L"shell"];
+        if (!_wcsicmp(command.c_str(), L"powershell.exe -NoLogo")) {
+            command +=
+                LR"( -NoExit -Command "$global:__xstPrompt=$function:prompt; function global:prompt { $rendered=& $global:__xstPrompt; $loc=(Get-Location).Path; $leaf=Split-Path -Leaf $loc; $Host.UI.RawUI.WindowTitle=if ($leaf) { $leaf } else { $loc }; $rendered }")";
+        }
+        HRESULT hr = n->pane->session.start(command, {80, 24});
+        if (FAILED(hr)) {
+            wchar_t msg[128];
+            swprintf_s(msg, L"Shell 启动失败 (0x%08lx)", hr);
+            MessageBoxW(hwnd, msg, L"xst", MB_ICONERROR);
+            return nullptr;
+        }
+        n->pane->title =
+            std::filesystem::path(config[L"shell"].substr(0, config[L"shell"].find(L' '))).stem().wstring();
+        if (textManager && SUCCEEDED(textManager->CreateDocumentMgr(&n->pane->document))) {
+            auto &p = *n->pane;
+            p.store.Attach(new TextStore(hwnd));
+            ComPtr<ITfContext> context;
+            TfEditCookie cookie;
+            if (FAILED(p.document->CreateContext(textClient, 0, static_cast<ITextStoreACP *>(p.store.Get()),
+                                                 &context, &cookie)) ||
+                FAILED(p.document->Push(context.Get()))) {
+                p.document.Reset();
+                p.store.Reset();
+            }
+        }
+        return n;
+    }
+    void focusInput() {
+        if (!textManager || pages.empty())
+            return;
+        ComPtr<ITfDocumentMgr> old;
+        textManager->AssociateFocus(hwnd, page().active->document.Get(), &old);
+        if (GetFocus() == hwnd)
+            textManager->SetFocus(page().active->document.Get());
+    }
+    void layoutNode(Node *n, RECT r) {
+        n->bounds = r;
+        if (n->pane) {
+            Pane &p = *n->pane;
+            int cols = std::clamp<int>((r.right - r.left - 2 * pad) / cw, 1, 1000);
+            int rows = std::clamp<int>((r.bottom - r.top - 2 * pad) / ch, 1, 500);
+            if (cols != p.cols || rows != p.rows) {
+                p.cols = cols;
+                p.rows = rows;
+                p.anchor = p.head = 0;
+                xst_resize(p.grid, cols, rows);
+                p.session.resize({SHORT(cols), SHORT(rows)});
+            }
+            return;
+        }
+        RECT a = r, b = r;
+        if (n->side) {
+            a.right = r.left + LONG((r.right - r.left) * n->ratio);
+            b.left = std::min(r.right, a.right + 4);
+        } else {
+            a.bottom = r.top + LONG((r.bottom - r.top) * n->ratio);
+            b.top = std::min(r.bottom, a.bottom + 4);
+        }
+        layoutNode(n->a.get(), a);
+        layoutNode(n->b.get(), b);
+    }
+    void layout() {
+        RECT r;
+        GetClientRect(hwnd, &r);
+        bar = dip(hwnd, pages.size() == 1 && page().name.empty() ? 36 : 42);
+        if (toolbar)
+            toolbar->resize(r.right, bar);
+        if (canvas && r.right > 0 && r.bottom > 0)
+            canvas->Resize(D2D1::SizeU(r.right, r.bottom));
+        r.top = std::min<LONG>(bar, r.bottom);
+        if (!pages.empty())
+            layoutNode(page().root.get(), r);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    void tabText(size_t i) {
+        if (!toolbar || pages.empty())
+            return;
+        std::vector<std::wstring> titles;
+        for (auto &p : pages)
+            titles.push_back(p.name.empty() ? p.active->title : p.name);
+        toolbar->update(titles, index, dark, pages.size() == 1 && page().name.empty());
+    }
+    void activate(size_t i) {
+        if (i >= pages.size())
+            return;
+        index = i;
+        divider = nullptr;
+        selecting = false;
+        surrogate = 0;
+        tabText(i);
+        SetFocus(hwnd);
+        focusInput();
+        layout();
+    }
+    void addTab() {
+        auto n = makePane();
+        if (!n)
+            return;
+        Page p;
+        p.active = n->pane.get();
+        p.root = std::move(n);
+        pages.push_back(std::move(p));
+        activate(pages.size() - 1);
+    }
+    void split(bool side) {
+        auto child = makePane();
+        if (!child)
+            return;
+        auto leaf = find(page().root, page().active);
+        auto tree = std::make_unique<Node>();
+        tree->side = side;
+        tree->a = std::move(*leaf);
+        tree->b = std::move(child);
+        page().active = tree->b->pane.get();
+        *leaf = std::move(tree);
+        layout();
+        SetFocus(hwnd);
+        focusInput();
+    }
+    Pane *prune(std::unique_ptr<Node> &root, Pane *p) {
+        if (root->pane)
+            return nullptr;
+        if (root->a->pane.get() == p || root->b->pane.get() == p) {
+            auto survivor = root->a->pane.get() == p ? std::move(root->b) : std::move(root->a);
+            root = std::move(survivor);
+            Node *nearest = root.get();
+            while (!nearest->pane)
+                nearest = nearest->a.get();
+            return nearest->pane.get();
+        }
+        if (auto next = prune(root->a, p))
+            return next;
+        return prune(root->b, p);
+    }
+    void removeTab(size_t i) {
+        if (i >= pages.size())
+            return;
+        divider = nullptr;
+        selecting = false;
+        pages.erase(pages.begin() + i);
+
+        if (pages.empty()) {
+            PostMessage(hwnd, WM_CLOSE, 0, 0);
+            return;
+        }
+        activate(i < index ? index - 1 : std::min(index, pages.size() - 1));
+    }
+    void closePane(size_t i, Pane *p) {
+        Page &t = pages[i];
+        divider = nullptr;
+        selecting = false;
+        if (t.root->pane.get() == p) {
+            removeTab(i);
+        } else {
+            bool focus = t.active == p;
+            auto nearest = prune(t.root, p);
+            if (focus)
+                t.active = nearest;
+            tabText(i);
+            if (i == index)
+                focusInput();
+            layout();
+        }
+    }
+    void apply() {
+        UINT dpi = GetDpiForWindow(hwnd);
+        em = std::clamp(_wtof(config[L"size"].c_str()), 6., 72.) * dpi / 72.;
+        bar = dip(hwnd, 48);
+        pad = MulDiv(10, dpi, 96);
+        DWORD light = 1, bytes = sizeof light;
+        RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &bytes);
+        dark = config[L"appearance"] == L"dark" || (config[L"appearance"] == L"system" && !light);
+        BOOL darkTitle = dark;
+        DwmSetWindowAttribute(hwnd, 20, &darkTitle, sizeof darkTitle);
+        auto frameColors = chrome(dark);
+        DwmSetWindowAttribute(hwnd, 35, &frameColors.bar, sizeof frameColors.bar);
+        DwmSetWindowAttribute(hwnd, 36, &frameColors.text, sizeof frameColors.text);
+        memcpy(ansi, dark ? xst_dark_ansi : xst_light_ansi, sizeof ansi);
+        std::wistringstream colors(config[dark ? L"dark-ansi" : L"light-ansi"]);
+        for (auto &c : ansi) {
+            unsigned n;
+            if (!(colors >> std::hex >> n))
+                break;
+            c = n;
+        }
+        for (int weight = 0; weight < 2; weight++) {
+            auto &format = weight ? bold : regular;
+            dw->CreateTextFormat(config[L"font"].c_str(), nullptr,
+                                 weight ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+                                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, em, L"",
+                                 format.ReleaseAndGetAddressOf());
+            if (format)
+                format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+        ComPtr<IDWriteTextLayout> sample;
+        symbols.Reset();
+        ComPtr<IDWriteFontCollection> fonts;
+        if (SUCCEEDED(dw->GetSystemFontCollection(&fonts))) {
+            for (auto family :
+                 {L"Symbols Nerd Font Mono", L"MesloLGM Nerd Font Mono", L"CaskaydiaCove Nerd Font Mono"}) {
+                UINT32 index;
+                BOOL exists;
+                if (SUCCEEDED(fonts->FindFamilyName(family, &index, &exists)) && exists &&
+                    SUCCEEDED(dw->CreateTextFormat(family, fonts.Get(), DWRITE_FONT_WEIGHT_NORMAL,
+                                                   DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, em,
+                                                   L"", &symbols))) {
+                    symbols->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    break;
+                }
+            }
+        }
+        if (regular && SUCCEEDED(dw->CreateTextLayout(L"M", 1, regular.Get(), 500, 500, &sample))) {
+            DWRITE_TEXT_METRICS m{};
+            sample->GetMetrics(&m);
+            cw = std::max(1, int(ceil(m.width)));
+            ch = std::max(1, int(ceil(m.height)));
+        }
+        auto opacity = std::clamp(_wtoi(config[L"opacity"].c_str()), 20, 100);
+        auto flags = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtr(hwnd, GWL_EXSTYLE, opacity < 100 ? flags | WS_EX_LAYERED : flags & ~WS_EX_LAYERED);
+        if (opacity < 100)
+            SetLayeredWindowAttributes(hwnd, 0, BYTE(opacity * 255 / 100), LWA_ALPHA);
+        imageStrength = std::clamp(_wtoi(config[L"image-strength"].c_str()), 0, 100) / 100.f;
+        const auto &hex = config[L"cursor-color"];
+        cursorColor = hex.size() == 7 ? wcstoul(hex.c_str() + 1, nullptr, 16) : 0x339cff;
+        if (config[L"cursor-accent"] == L"true") {
+            DWORD color;
+            BOOL opaque;
+            if (SUCCEEDED(DwmGetColorizationColor(&color, &opaque)))
+                cursorColor = color & 0xffffff;
+        }
+        wallpaper.Reset();
+        brush.Reset();
+        canvas.Reset();
+        layout();
+    }
+    void resources() {
+        if (canvas)
+            return;
+        RECT r;
+        GetClientRect(hwnd, &r);
+        auto props = D2D1::RenderTargetProperties();
+        props.dpiX = props.dpiY = 96;
+        if (FAILED(d2d->CreateHwndRenderTarget(
+                props, D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(r.right, r.bottom)), &canvas)))
+            return;
+        canvas->CreateSolidColorBrush(D2D1::ColorF(0u), &brush);
+        if (wic && !config[L"image"].empty()) {
+            ComPtr<IWICBitmapDecoder> decoder;
+            ComPtr<IWICBitmapFrameDecode> frame;
+            ComPtr<IWICFormatConverter> converted;
+            if (SUCCEEDED(wic->CreateDecoderFromFilename(config[L"image"].c_str(), nullptr, GENERIC_READ,
+                                                         WICDecodeMetadataCacheOnLoad, &decoder)) &&
+                SUCCEEDED(decoder->GetFrame(0, &frame)) &&
+                SUCCEEDED(wic->CreateFormatConverter(&converted)) &&
+                SUCCEEDED(converted->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                                WICBitmapDitherTypeNone, nullptr, 0,
+                                                WICBitmapPaletteTypeMedianCut)))
+                canvas->CreateBitmapFromWicBitmap(converted.Get(), &wallpaper);
+        }
+    }
+    void fill(float x, float y, float w, float h, unsigned rgb) {
+        brush->SetColor(D2D1::ColorF(rgb));
+        canvas->FillRectangle(D2D1::RectF(x, y, x + w, y + h), brush.Get());
+    }
+    struct Paint {
+        Workspace *ws;
+        Node *n;
+        int row;
+    };
+    static void cell(void *ctx, uint32_t col, const uint8_t *bytes, size_t len, uint8_t width, XStyle style) {
+        auto &d = *static_cast<Paint *>(ctx);
+        Workspace &w = *d.ws;
+        Pane &p = *d.n->pane;
+        uint32_t pos = d.row * (p.cols + 1) + col;
+        bool sel = pos < std::max(p.head, p.anchor) && pos + width > std::min(p.head, p.anchor);
+        if (!len && !sel && style.bg == UINT32_MAX && !(style.flags & 6))
+            return;
+        unsigned fg = xst_rgb(style.fg, w.dark ? 0xffffff : 0x1a1c1f, w.ansi),
+                 bg = xst_rgb(style.bg, w.dark ? 0x181818 : 0xffffff, w.ansi);
+        if (style.flags & 4)
+            std::swap(fg, bg);
+        if (sel) {
+            fg = 0xffffff;
+            bg = 0x346999;
+        }
+        float x = d.n->bounds.left + w.pad + col * w.cw, y = d.n->bounds.top + w.pad + d.row * w.ch;
+        if (sel || style.bg != UINT32_MAX || (style.flags & 4))
+            w.fill(x, y, width * w.cw, w.ch, bg);
+        if (!len)
+            return;
+        auto str = wide(reinterpret_cast<const char *>(bytes), int(len));
+        w.brush->SetColor(D2D1::ColorF(fg));
+        auto fmt = style.flags & 1 ? w.bold.Get() : w.regular.Get();
+        if (w.symbols && !str.empty() && str.front() >= 0xe000 && str.front() <= 0xf8ff)
+            fmt = w.symbols.Get();
+        if (fmt)
+            w.canvas->DrawTextW(str.data(), UINT32(str.size()), fmt,
+                                D2D1::RectF(x, y, x + width * w.cw, y + w.ch), w.brush.Get(),
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (style.flags & 2)
+            w.fill(x, y + w.ch - 2, width * w.cw, 1, fg);
+    }
+    void paint() {
+        resources();
+        if (!canvas || !brush)
+            return;
+        canvas->BeginDraw();
+        auto size = canvas->GetSize();
+        canvas->Clear(D2D1::ColorF(dark ? 0x181818 : 0xffffff));
+        if (wallpaper) {
+            auto image = wallpaper->GetSize();
+            float scale = std::max(size.width / image.width, size.height / image.height);
+            float width = image.width * scale, height = image.height * scale;
+            float left = (size.width - width) / 2, top = (size.height - height) / 2;
+            canvas->DrawBitmap(wallpaper.Get(), D2D1::RectF(left, top, left + width, top + height),
+                               imageStrength);
+        }
+        if (!pages.empty())
+            visit(page().root.get(), [&](Node *n) {
+                RECT r = n->bounds;
+                auto rect = D2D1::RectF(r.left, r.top, r.right, r.bottom);
+                brush->SetColor(D2D1::ColorF(dark ? 0xffffff : 0x000000, .18f));
+                if (r.left > 0)
+                    canvas->FillRectangle(D2D1::RectF(r.left - 2, r.top, r.left - 1, r.bottom), brush.Get());
+                if (r.top > bar)
+                    canvas->FillRectangle(D2D1::RectF(r.left, r.top - 2, r.right, r.top - 1), brush.Get());
+                canvas->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_ALIASED);
+                Pane &p = *n->pane;
+                Paint state{this, n, 0};
+                for (; state.row < p.rows; state.row++)
+                    xst_row(p.grid, state.row, true, &state, cell);
+                uint32_t x, y;
+                if (cursorLit && page().active == &p && (GetFocus() == hwnd) &&
+                    (xst_cursor(p.grid, &x, &y) & 1)) {
+                    auto &shape = config[L"cursor"];
+                    float left = r.left + pad + x * cw, top = r.top + pad + y * ch;
+                    if (shape == L"block") {
+                        brush->SetColor(D2D1::ColorF(cursorColor));
+                        canvas->DrawRectangle(D2D1::RectF(left, top, left + cw, top + ch), brush.Get());
+                    } else if (shape == L"underline")
+                        fill(left, top + ch - 2, cw, 2, cursorColor);
+                    else
+                        fill(left, top, 2, ch, cursorColor);
+                }
+                if (page().active == &p && p.store && !p.store->marked().empty()) {
+                    uint32_t cx, cy;
+                    xst_cursor(p.grid, &cx, &cy);
+                    auto &marked = p.store->marked();
+                    float left = r.left + pad + cx * cw, top = r.top + pad + cy * ch;
+                    brush->SetColor(D2D1::ColorF(dark ? 0xffffff : 0x1a1c1f));
+                    canvas->DrawTextW(marked.data(), UINT32(marked.size()), regular.Get(),
+                                      D2D1::RectF(left, top, r.right, top + ch), brush.Get());
+                }
+                canvas->PopAxisAlignedClip();
+            });
+        if (FAILED(canvas->EndDraw())) {
+            wallpaper.Reset();
+            brush.Reset();
+            canvas.Reset();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+    }
+    static void reply(void *ctx, const uint8_t *bytes, size_t len) {
+        static_cast<Pane *>(ctx)->session.send(reinterpret_cast<const char *>(bytes), len);
+    }
+    static void promptTitle(void *ctx, const uint8_t *bytes, size_t len) {
+        Pane &p = *static_cast<Pane *>(ctx);
+        auto line = wide(reinterpret_cast<const char *>(bytes), int(len));
+        auto stop = line.find(L'>');
+        if (stop != line.npos && line.rfind(L"PS ", 0) == 0) {
+            auto path = std::filesystem::path(line.substr(3, stop - 3));
+            auto name = path.filename().wstring();
+            p.title = name.empty() ? path.wstring() : name;
+        } else {
+            auto at = line.find(L'@'), colon = line.find(L':', at);
+            if (at != line.npos && colon != line.npos && at && colon > at + 1 &&
+                line.find_first_of(L" \t") > colon && line.find_first_of(L"#$", colon) != line.npos)
+                p.title = line.substr(at + 1, colon - at - 1);
+        }
+    }
+    void tick() {
+        for (size_t i = 0; i < pages.size(); i++) {
+            Pane *ended = nullptr;
+            visit(pages[i].root.get(), [&](Node *n) {
+                Pane &p = *n->pane;
+                std::string bytes;
+                p.drainText();
+                bool alive = p.session.poll(bytes);
+                if (!bytes.empty()) {
+                    if (xst_feed(p.grid, reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()))
+                        p.head = p.anchor = 0;
+                    xst_reply(p.grid, &p, reply);
+                    auto old = p.title;
+                    p.receiveTitle(bytes);
+                    xst_prompt_line(p.grid, &p, promptTitle);
+                    if (old != p.title && pages[i].active == &p)
+                        tabText(i);
+                    if (i == index)
+                        InvalidateRect(hwnd, &n->bounds, FALSE);
+                }
+                if (!alive)
+                    ended = &p;
+            });
+            if (ended) {
+                closePane(i, ended);
+                return;
+            }
+        }
+    }
+    void input(const std::string &bytes) {
+        if (pages.empty() || bytes.empty())
+            return;
+        Pane &p = *page().active;
+        xst_scroll(p.grid, -1000000);
+        p.head = p.anchor = 0;
+        p.drainText();
+        p.session.send(bytes.data(), bytes.size());
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    static void copied(void *ctx, const uint8_t *bytes, size_t len) {
+        auto s = wide(reinterpret_cast<const char *>(bytes), int(len));
+        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (s.size() + 1) * sizeof(wchar_t));
+        if (!mem)
+            return;
+        auto ptr = GlobalLock(mem);
+        if (!ptr) {
+            GlobalFree(mem);
+            return;
+        }
+        memcpy(ptr, s.c_str(), (s.size() + 1) * sizeof(wchar_t));
+        GlobalUnlock(mem);
+        if (OpenClipboard(static_cast<HWND>(ctx))) {
+            EmptyClipboard();
+            if (SetClipboardData(CF_UNICODETEXT, mem))
+                mem = nullptr;
+            CloseClipboard();
+        }
+        if (mem)
+            GlobalFree(mem);
+    }
+    void action(int id) {
+        if (id == Window) {
+            newWindow();
+            return;
+        }
+        if (id == Tab) {
+            addTab();
+            return;
+        }
+        if (id == Settings) {
+            showEditor(hwnd, false);
+            return;
+        }
+        if (pages.empty())
+            return;
+        Pane &p = *page().active;
+        switch (id) {
+        case Horizontal:
+        case Vertical:
+            split(id == Horizontal);
+            break;
+        case Close:
+            closePane(index, &p);
+            break;
+        case Next:
+            activate((index + 1) % pages.size());
+            break;
+        case Rename:
+            showEditor(hwnd, true);
+            break;
+        case Copy:
+            if (p.anchor != p.head)
+                xst_selection(p.grid, p.anchor, p.head, hwnd, copied);
+            break;
+        case Paste:
+            if (OpenClipboard(hwnd)) {
+                HANDLE h = GetClipboardData(CF_UNICODETEXT);
+                if (h) {
+                    auto *ptr = static_cast<const wchar_t *>(GlobalLock(h));
+                    if (ptr) {
+                        auto s = utf8(ptr);
+                        GlobalUnlock(h);
+                        std::string text;
+                        for (size_t j = 0; j < s.size(); j++) {
+                            if (s[j] == '\r' && j + 1 < s.size() && s[j + 1] == '\n')
+                                j++;
+                            text += s[j] == '\n' ? '\r' : s[j];
+                        }
+                        uint32_t x, y;
+                        if (xst_cursor(p.grid, &x, &y) & 4)
+                            text = "\033[200~" + text + "\033[201~";
+                        input(text);
+                    }
+                }
+                CloseClipboard();
+            }
+            break;
+        }
+    }
+    uint32_t hit(Node *n, int x, int y) {
+        auto &p = *n->pane;
+        return std::clamp<int>((y - n->bounds.top - pad) / ch, 0, p.rows - 1) * (p.cols + 1) +
+               std::clamp<int>((x - n->bounds.left - pad) / cw, 0, p.cols);
+    }
+    void ime() {
+        if (pages.empty())
+            return;
+        auto n = find(page().root, page().active);
+        uint32_t x, y;
+        xst_cursor(page().active->grid, &x, &y);
+        HIMC im = ImmGetContext(hwnd);
+        if (im) {
+            COMPOSITIONFORM form{
+                CFS_POINT,
+                {LONG((*n)->bounds.left + pad + x * cw), LONG((*n)->bounds.top + pad + y * ch)},
+                {}};
+            ImmSetCompositionWindow(im, &form);
+            CANDIDATEFORM candidate{0, CFS_CANDIDATEPOS, {form.ptCurrentPos.x, form.ptCurrentPos.y + ch}, {}};
+            ImmSetCandidateWindow(im, &candidate);
+            ImmReleaseContext(hwnd, im);
+        }
+    }
+    void positionInput() {
+        if (pages.empty() || !page().active->store)
+            return;
+        auto n = find(page().root, page().active)->get();
+        uint32_t x, y;
+        xst_cursor(page().active->grid, &x, &y);
+        LONG left = n->bounds.left + pad + x * cw, top = n->bounds.top + pad + y * ch;
+        page().active->store->location({left, top, left + cw, top + ch});
+    }
+};
+
+struct Editor {
+    HWND owner{};
+    bool rename = false;
+    std::unique_ptr<SettingsView> view;
+};
+static BOOL CALLBACK refreshWindow(HWND w, LPARAM) {
+    wchar_t name[64]{};
+    GetClassNameW(w, name, 64);
+    if (!wcscmp(name, L"xst-terminal"))
+        SendMessage(w, Refresh, 0, 0);
+    return TRUE;
+}
+static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    auto e = reinterpret_cast<Editor *>(GetWindowLongPtr(w, GWLP_USERDATA));
+    if (m == WM_NCCREATE) {
+        e = static_cast<Editor *>(reinterpret_cast<CREATESTRUCT *>(lp)->lpCreateParams);
+        SetWindowLongPtr(w, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(e));
+        return TRUE;
+    }
+    if (!e)
+        return DefWindowProcW(w, m, wp, lp);
+    if (m == WM_CREATE) {
+        auto ws = reinterpret_cast<Workspace *>(GetWindowLongPtr(e->owner, GWLP_USERDATA));
+        auto colors = chrome(ws->dark);
+        BOOL dark = ws->dark;
+        DwmSetWindowAttribute(w, 20, &dark, sizeof dark);
+        DwmSetWindowAttribute(w, 35, &colors.surface, sizeof colors.surface);
+        DwmSetWindowAttribute(w, 36, &colors.text, sizeof colors.text);
+        try {
+            e->view = makeSettingsView(
+                w, ws->dark, e->rename, ws->page().name.empty() ? ws->page().active->title : ws->page().name,
+                config, [e, ws](Values const &values, std::wstring const &name) -> std::wstring {
+                    if (e->rename) {
+                        if (!ws->pages.empty()) {
+                            ws->page().name = name;
+                            ws->tabText(ws->index);
+                        }
+                        return {};
+                    }
+                    auto v = values;
+                    bool valid =
+                        (v[L"appearance"] == L"system" || v[L"appearance"] == L"light" ||
+                         v[L"appearance"] == L"dark") &&
+                        !v[L"font"].empty() && !v[L"shell"].empty() && _wtoi(v[L"size"].c_str()) >= 6 &&
+                        _wtoi(v[L"size"].c_str()) <= 72 && _wtoi(v[L"opacity"].c_str()) >= 20 &&
+                        _wtoi(v[L"opacity"].c_str()) <= 100 &&
+                        (v[L"cursor"] == L"bar" || v[L"cursor"] == L"block" || v[L"cursor"] == L"underline");
+                    for (auto key : {L"dark-ansi", L"light-ansi"}) {
+                        std::wistringstream stream(v[key]);
+                        std::wstring word;
+                        int count = 0;
+                        while (stream >> word) {
+                            valid &= word.size() == 6 &&
+                                     word.find_first_not_of(L"0123456789abcdefABCDEF") == word.npos;
+                            count++;
+                        }
+                        valid &= count == 16;
+                    }
+                    valid = valid && v[L"cursor-color"].size() == 7 && v[L"cursor-color"][0] == L'#' &&
+                            v[L"cursor-color"].find_first_not_of(L"0123456789abcdefABCDEF", 1) ==
+                                std::wstring::npos;
+                    if (!validShortcuts(v))
+                        return L"请检查重复或无效的快捷键。";
+                    if (!valid)
+                        return L"请检查字号、不透明度、Shell 和调色板。";
+                    if (!saveSettings(v))
+                        return L"无法写入配置目录。";
+                    config = std::move(v);
+                    EnumThreadWindows(GetCurrentThreadId(), refreshWindow, 0);
+                    return {};
+                });
+            RECT r;
+            GetClientRect(w, &r);
+            e->view->resize(r.right, r.bottom);
+        } catch (...) {
+            return -1;
+        }
+        return 0;
+    }
+    if (m == WM_SIZE && e->view) {
+        e->view->resize(LOWORD(lp), HIWORD(lp));
+        return 0;
+    }
+    if (m == WM_GETMINMAXINFO) {
+        auto info = reinterpret_cast<MINMAXINFO *>(lp);
+        info->ptMinTrackSize = {dip(w, e->rename ? 320 : 500), dip(w, e->rename ? 220 : 360)};
+        return 0;
+    }
+    if (m == WM_DPICHANGED) {
+        auto r = reinterpret_cast<RECT *>(lp);
+        SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER);
+        return 0;
+    }
+    if (m == WM_CLOSE && e->view && !e->view->flush())
+        return 0;
+    if (m == WM_DESTROY) {
+        EnableWindow(e->owner, TRUE);
+        SetActiveWindow(e->owner);
+        return 0;
+    }
+    if (m == WM_NCDESTROY) {
+        delete e;
+        SetWindowLongPtr(w, GWLP_USERDATA, 0);
+    }
+    return DefWindowProcW(w, m, wp, lp);
+}
+static void showEditor(HWND owner, bool rename) {
+    auto *e = new Editor;
+    e->owner = owner;
+    e->rename = rename;
+    RECT r;
+    GetWindowRect(owner, &r);
+    HWND w = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"xst-editor",
+                             rename ? L"标签名称" : L"xst 设置", WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+                             r.left + dip(owner, 24), r.top + dip(owner, 24), dip(owner, rename ? 380 : 776),
+                             dip(owner, rename ? 220 : 560), owner, nullptr, instance, e);
+    if (w) {
+        EnableWindow(owner, FALSE);
+        ShowWindow(w, SW_SHOW);
+    }
+}
+static void contextMenu(HWND w, POINT pt) {
+    if (pt.x == -1 && pt.y == -1) {
+        pt = {12, 32};
+        ClientToScreen(w, &pt);
+    }
+    auto menu = CreatePopupMenu();
+    for (int i = 0; i < ActionCount; i++) {
+        auto label = std::wstring(actions[i].label) + L"\t" + config[std::wstring(L"key.") + actions[i].id];
+        AppendMenuW(menu, MF_STRING, 100 + i, label.c_str());
+    }
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, w, nullptr);
+    DestroyMenu(menu);
+    if (cmd)
+        PostMessage(w, WM_COMMAND, cmd, 0);
+}
+static int windows = 0;
+static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    auto ws = reinterpret_cast<Workspace *>(GetWindowLongPtr(w, GWLP_USERDATA));
+    if (m == WM_NCCREATE) {
+        ws = new Workspace;
+        ws->hwnd = w;
+        SetWindowLongPtr(w, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ws));
+        return TRUE;
+    }
+    if (!ws)
+        return DefWindowProcW(w, m, wp, lp);
+    int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+    switch (m) {
+    case WM_CREATE: {
+        windows++;
+
+        try {
+            ws->toolbar = makeWindowBar(
+                w, [ws](size_t i) { ws->activate(i); },
+                [ws](size_t from, size_t to) {
+                    auto page = std::move(ws->pages[from]);
+                    ws->pages.erase(ws->pages.begin() + from);
+                    ws->pages.insert(ws->pages.begin() + to, std::move(page));
+                },
+                [w](int action) { PostMessage(w, WM_COMMAND, 100 + action, 0); });
+            ws->toolbar->closeTab = [ws](size_t i) { ws->removeTab(i); };
+        } catch (...) {
+            return -1;
+        }
+        ws->apply();
+        ws->addTab();
+        SetTimer(w, 1, 24, nullptr);
+        return 0;
+    }
+    case Refresh:
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+        if (ws->toolbar) {
+            ws->apply();
+            ws->tabText(ws->index);
+        }
+        return 0;
+    case WM_DPICHANGED: {
+        auto r = reinterpret_cast<RECT *>(lp);
+        SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER);
+        ws->apply();
+        return 0;
+    }
+    case WM_SIZE:
+        if (wp != SIZE_MINIMIZED && ws->toolbar)
+            ws->layout();
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        BeginPaint(w, &ps);
+        ws->paint();
+        EndPaint(w, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_CONTEXTMENU:
+        contextMenu(w, {x, y});
+        return 0;
+    case WM_COMMAND:
+        if (!lp && LOWORD(wp) >= 100 && LOWORD(wp) < 100 + ActionCount)
+            ws->action(LOWORD(wp) - 100);
+        return 0;
+    case WM_TIMER: {
+        UINT interval = GetCaretBlinkTime();
+        bool lit = config[L"cursor-blink"] != L"true" || !interval || interval == INFINITE ||
+                   !(GetTickCount64() / interval % 2);
+        if (lit != ws->cursorLit) {
+            ws->cursorLit = lit;
+            if (GetFocus() == w)
+                InvalidateRect(w, nullptr, FALSE);
+        }
+        ws->tick();
+        ws->positionInput();
+        return 0;
+    }
+    case WM_SETFOCUS:
+        ws->focusInput();
+        [[fallthrough]];
+    case WM_KILLFOCUS:
+        InvalidateRect(w, nullptr, FALSE);
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: {
+        if (ws->pages.empty())
+            break;
+        Node *n = at(ws->page().root.get(), x, y);
+        if (!n)
+            break;
+        SetFocus(w);
+        SetCapture(w);
+        if (!n->pane)
+            ws->divider = n;
+        else {
+            auto &p = *n->pane;
+            ws->page().active = &p;
+            ws->focusInput();
+            ws->tabText(ws->index);
+            p.head = p.anchor = ws->hit(n, x, y);
+            ws->selecting = true;
+            if (m == WM_LBUTTONDBLCLK) {
+                xst_word_range(p.grid, p.head / (p.cols + 1), p.head % (p.cols + 1), &p.anchor, &p.head);
+                ws->selecting = false;
+            }
+        }
+        InvalidateRect(w, nullptr, FALSE);
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (ws->divider) {
+            Node *n = ws->divider;
+            RECT r = n->bounds;
+            int span = n->side ? r.right - r.left : r.bottom - r.top;
+            if (span > 0)
+                n->ratio = std::clamp(double(n->side ? x - r.left : y - r.top) / span, .05, .95);
+            ws->layout();
+        } else if (ws->selecting && !ws->pages.empty()) {
+            auto n = find(ws->page().root, ws->page().active);
+            ws->page().active->head = ws->hit(n->get(), x, y);
+            InvalidateRect(w, nullptr, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        ReleaseCapture();
+        [[fallthrough]];
+    case WM_CAPTURECHANGED:
+        ws->selecting = false;
+        ws->divider = nullptr;
+        return 0;
+    case WM_MOUSEWHEEL:
+        if (!ws->pages.empty()) {
+            POINT pt{x, y};
+            ScreenToClient(w, &pt);
+            auto n = at(ws->page().root.get(), pt.x, pt.y);
+            if (n && n->pane && xst_scroll(n->pane->grid, GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 3 : -3)) {
+                n->pane->anchor = n->pane->head = 0;
+                InvalidateRect(w, &n->bounds, FALSE);
+            }
+        }
+        return 0;
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN: {
+        if (ws->pages.empty())
+            break;
+        uint32_t cx, cy;
+        auto flags = xst_cursor(ws->page().active->grid, &cx, &cy);
+        if (wp >= VK_F1 && wp <= VK_F12) {
+            static const char *functionKeys[] = {"\033OP",   "\033OQ",   "\033OR",   "\033OS",
+                                                 "\033[15~", "\033[17~", "\033[18~", "\033[19~",
+                                                 "\033[20~", "\033[21~", "\033[23~", "\033[24~"};
+            ws->input(functionKeys[wp - VK_F1]);
+            return 0;
+        }
+        char arrow = wp == VK_LEFT    ? 'D'
+                     : wp == VK_RIGHT ? 'C'
+                     : wp == VK_UP    ? 'A'
+                     : wp == VK_DOWN  ? 'B'
+                     : wp == VK_HOME  ? 'H'
+                     : wp == VK_END   ? 'F'
+                                      : 0;
+        if (arrow) {
+            ws->input(std::string("\033") + (flags & 2 ? "O" : "[") + arrow);
+            return 0;
+        }
+        switch (wp) {
+        case VK_DELETE:
+            ws->input("\033[3~");
+            return 0;
+        case VK_INSERT:
+            ws->input("\033[2~");
+            return 0;
+        case VK_PRIOR:
+            ws->input("\033[5~");
+            return 0;
+        case VK_NEXT:
+            ws->input("\033[6~");
+            return 0;
+        }
+        break;
+    }
+    case WM_IME_STARTCOMPOSITION:
+        ws->ime();
+        break;
+    case WM_IME_CHAR:
+        SendMessageW(w, WM_CHAR, wp, lp);
+        return 0;
+    case WM_CHAR:
+    case WM_SYSCHAR: {
+        if (m == WM_SYSCHAR && (wp == 't' || wp == 'T')) {
+            contextMenu(w, {-1, -1});
+            return 0;
+        }
+        wchar_t c = wchar_t(wp);
+        if (c >= 0xd800 && c <= 0xdbff) {
+            ws->surrogate = c;
+            return 0;
+        }
+        std::wstring s;
+        if (ws->surrogate) {
+            s += ws->surrogate;
+            ws->surrogate = 0;
+        }
+        s += c == 8 ? wchar_t(127) : c;
+        ws->input((m == WM_SYSCHAR ? "\033" : "") + utf8(s));
+        return 0;
+    }
+    case WM_DESTROY:
+        if (textManager) {
+            ComPtr<ITfDocumentMgr> old;
+            textManager->AssociateFocus(w, nullptr, &old);
+        }
+        KillTimer(w, 1);
+        if (--windows == 0)
+            PostQuitMessage(0);
+        return 0;
+    case WM_NCDESTROY:
+        SetWindowLongPtr(w, GWLP_USERDATA, 0);
+        delete ws;
+        break;
+    }
+    return DefWindowProcW(w, m, wp, lp);
+}
+static HWND newWindow() {
+    HWND w = CreateWindowExW(0, L"xst-terminal", L"xst", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
+                             CW_USEDEFAULT, 960, 600, nullptr, nullptr, instance, nullptr);
+    if (w)
+        ShowWindow(w, SW_SHOW);
+    return w;
+}
+int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
+    instance = h;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    SetEnvironmentVariableW(L"TERM", L"xst");
+    SetEnvironmentVariableW(L"TERM_PROGRAM", L"xst");
+    SetEnvironmentVariableW(L"COLORTERM", L"truecolor");
+    if (FAILED(OleInitialize(nullptr)))
+        return 1;
+    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_TAB_CLASSES};
+    InitCommonControlsEx(&controls);
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.GetAddressOf())) ||
+        FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                   reinterpret_cast<IUnknown **>(dw.GetAddressOf()))))
+        return 1;
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = windowProc;
+    wc.hInstance = h;
+    wc.lpszClassName = L"xst-terminal";
+    wc.hIcon = LoadIconW(h, MAKEINTRESOURCEW(1));
+    wc.style = CS_DBLCLKS;
+    wc.hCursor = LoadCursor(nullptr, IDC_IBEAM);
+    RegisterClassW(&wc);
+    wc.lpszClassName = L"xst-editor";
+    wc.lpfnWndProc = editorProc;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    RegisterClassW(&wc);
+    if (SUCCEEDED(CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&textManager)))) {
+        if (SUCCEEDED(textManager->Activate(&textClient)))
+            textManager.As(&keyFilter);
+        else
+            textManager.Reset();
+    }
+    try {
+        startWinUI();
+    } catch (...) {
+        MessageBoxW(nullptr, L"需要 Windows 11 和 x64 Windows App Runtime 2.7。", L"xst", MB_ICONERROR);
+        return 1;
+    }
+    config = loadSettings();
+    if (!newWindow())
+        return 1;
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        HWND root = GetAncestor(msg.hwnd, GA_ROOT);
+        wchar_t cls[64]{};
+        GetClassNameW(root, cls, 64);
+        if (winuiMessage(msg))
+            continue;
+        if (!wcscmp(cls, L"xst-terminal") && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)) {
+            auto name = keyName(msg.wParam);
+            bool handled = false;
+            if (!name.empty())
+                for (int i = 0; i < ActionCount; i++)
+                    if (!_wcsicmp(name.c_str(), config[std::wstring(L"key.") + actions[i].id].c_str())) {
+                        SendMessage(root, WM_COMMAND, 100 + i, 0);
+                        handled = true;
+                        break;
+                    }
+            if (handled)
+                continue;
+            auto ws = reinterpret_cast<Workspace *>(GetWindowLongPtr(root, GWLP_USERDATA));
+            if (ws && msg.wParam == VK_F6) {
+                if (ws->pages.size() == 1 && ws->page().name.empty())
+                    contextMenu(root, {-1, -1});
+                else
+                    ws->toolbar->focus();
+                continue;
+            }
+            if (ws && msg.wParam == VK_ESCAPE && msg.hwnd != root) {
+                SetFocus(root);
+                continue;
+            }
+        }
+        if (keyFilter && !wcscmp(cls, L"xst-terminal") && msg.hwnd == root) {
+            BOOL handled = FALSE;
+            if (msg.message == WM_KEYDOWN &&
+                SUCCEEDED(keyFilter->TestKeyDown(msg.wParam, msg.lParam, &handled)) && handled &&
+                SUCCEEDED(keyFilter->KeyDown(msg.wParam, msg.lParam, &handled)) && handled)
+                continue;
+            if (msg.message == WM_KEYUP &&
+                SUCCEEDED(keyFilter->TestKeyUp(msg.wParam, msg.lParam, &handled)) && handled &&
+                SUCCEEDED(keyFilter->KeyUp(msg.wParam, msg.lParam, &handled)) && handled)
+                continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    keyFilter.Reset();
+    if (textManager)
+        textManager->Deactivate();
+    textManager.Reset();
+    wic.Reset();
+    dw.Reset();
+    d2d.Reset();
+    stopWinUI();
+    OleUninitialize();
+    return int(msg.wParam);
+}

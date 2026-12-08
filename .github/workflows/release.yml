@@ -18,7 +18,7 @@ jobs:
 
   publish:
     needs: verify
-    runs-on: ubuntu-24.04
+    runs-on: macos-15
     timeout-minutes: 10
     permissions:
       contents: write
@@ -35,7 +35,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           dmg="xst-${TAG#v}-arm64.dmg"
-          sha256sum --check "$dmg.sha256"
+          shasum -a 256 -c "$dmg.sha256"
           if draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft'); then
             if [[ "$draft" != true ]]; then
               echo "::notice::Release $TAG is already published"
