@@ -69,7 +69,10 @@ struct Pane {
                                                                                        : 0u;
                     if (prefix && osc.size() > prefix) {
                         auto name = wide(osc.data() + prefix, int(osc.size() - prefix));
-                        if (prefix == 4) {
+                        // ConPTY forwards console-title changes even when it consumes OSC 9;9.
+                        bool shellLocation = prefix == 2 && name.rfind(L"xst-cwd:", 0) == 0;
+                        if (shellLocation) name.erase(0, 8);
+                        if (prefix == 4 || shellLocation) {
                             if (name.size() > 2 && name.front() == L'"' && name.back() == L'"')
                                 name = name.substr(1, name.size() - 2);
                             if (std::filesystem::path(name).is_absolute()) directory = name;
@@ -186,7 +189,7 @@ struct Workspace {
         std::wstring command = shell;
         if (!_wcsicmp(command.c_str(), L"powershell.exe -NoLogo")) {
             command +=
-                LR"( -NoExit -Command "$global:__xstPrompt=$function:prompt; function global:prompt { $rendered=& $global:__xstPrompt; $loc=(Get-Location).Path; [Console]::Write(([string][char]27+']9;9;'+$loc+[char]7)); $leaf=Split-Path -Leaf $loc; $Host.UI.RawUI.WindowTitle=if ($leaf) { $leaf } else { $loc }; $rendered }")";
+                LR"( -NoExit -Command "$global:__xstPrompt=$function:prompt; function global:prompt { $rendered=& $global:__xstPrompt; $loc=Get-Location; if ($loc.Provider.Name -eq 'FileSystem') { $Host.UI.RawUI.WindowTitle='xst-cwd:'+$loc.ProviderPath }; $rendered }")";
         }
         HRESULT hr = pane.session.start(command, {80, 24}, directory.empty() ? nullptr : directory.c_str());
         if (FAILED(hr)) {
@@ -732,7 +735,6 @@ struct Workspace {
         auto stop = line.find(L'>');
         if (stop != line.npos && line.rfind(L"PS ", 0) == 0) {
             auto path = std::filesystem::path(line.substr(3, stop - 3));
-            if (path.is_absolute()) p.directory = path.wstring();
             auto name = path.filename().wstring();
             p.title = name.empty() ? path.wstring() : name;
         } else {

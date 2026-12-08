@@ -108,7 +108,9 @@ try {
     $savedDirectory = Join-Path $runDir '工作目录'
     New-Item -ItemType Directory -Path $savedDirectory | Out-Null
     Send-Command ("Set-Location -LiteralPath '" + $savedDirectory.Replace("'","''") + "'")
+    Send-Command "[IO.File]::WriteAllText((Join-Path (Get-Location) 'before-save'), 'ok')"
     $null = Record-Shell 'changed-dir'
+    if (!(Test-Path -LiteralPath (Join-Path $savedDirectory 'before-save'))) { throw '保存前 shell 未进入测试目录' }
     Invoke-Action 11
     if (!(Test-Path (Join-Path $runDir 'layout.txt'))) { throw '布局未保存' }
     Invoke-Action 12
@@ -118,7 +120,11 @@ try {
     $report = Join-Path $runDir 'restored-dir'
     Send-Command ("[IO.File]::WriteAllText('" + $report.Replace("'","''") + "',(Get-Location).Path)")
     for ($attempt=0; $attempt -lt 50 -and !(Test-Path $report); $attempt++) { Start-Sleep -Milliseconds 100 }
-    if ([IO.File]::ReadAllText($report) -ne $savedDirectory) { throw '活动分屏目录未恢复' }
+    $actualDirectory = [IO.File]::ReadAllText($report)
+    if (!(Test-Path -LiteralPath (Join-Path $actualDirectory 'before-save'))) {
+        $snapshot = Get-Content -Raw -Encoding utf8 (Join-Path $runDir 'layout.txt')
+        throw "活动分屏目录未恢复。期望 $savedDirectory，实际 $actualDirectory，布局 $snapshot"
+    }
     Invoke-Action 10
     $findBox = [XstTestWindow]::GetDlgItem($handle,201)
     $counter = [XstTestWindow]::GetDlgItem($handle,202)
