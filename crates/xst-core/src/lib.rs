@@ -607,10 +607,26 @@ impl Grid {
         let limit = self.rows.len() * stride - 1;
         let start = anchor.min(head).min(limit);
         let end = anchor.max(head).min(limit);
+        let origin = self.viewport_origin();
+        self.history_selection(origin + start as u64, origin + end as u64)
+    }
+    fn viewport_origin(&self) -> u64 {
+        (self.top_line - self.offset as u64) * (self.cols + 1) as u64
+    }
+    fn history_selection(&self, anchor: u64, head: u64) -> String {
+        let stride = self.cols + 1;
+        let first = (self.top_line - self.history.len() as u64) * stride as u64;
+        let last = (self.history.len() + self.rows.len()) * stride - 1;
+        let relative = |pos: u64| pos.saturating_sub(first).min(last as u64) as usize;
+        let start = relative(anchor.min(head));
+        let end = relative(anchor.max(head));
+        if start == end {
+            return String::new();
+        }
         let mut result = String::new();
         for y in start / stride..=end / stride {
             let mut occupied = result.len();
-            let wrapped = self.visit_row(y, |x, bytes, width, _| {
+            let wrapped = self.visit_absolute(y, |x, bytes, width, _| {
                 let pos = y * stride + x;
                 if pos >= end || pos + usize::from(width) <= start {
                     return;
@@ -1191,6 +1207,21 @@ mod abi {
         false
     }
     #[unsafe(no_mangle)]
+    pub extern "C" fn xst_viewport_origin(g: &Grid) -> u64 {
+        g.viewport_origin()
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn xst_history_selection(
+        g: &Grid,
+        a: u64,
+        b: u64,
+        ctx: *mut c_void,
+        visit: extern "C" fn(*mut c_void, *const u8, usize),
+    ) {
+        let text = g.history_selection(a, b);
+        visit(ctx, text.as_ptr(), text.len());
+    }
+    #[unsafe(no_mangle)]
     pub extern "C" fn xst_selection(
         g: &Grid,
         anchor: u32,
@@ -1294,6 +1325,18 @@ mod tests {
         g.scroll(i32::MAX);
         g.feed(b"\x1b[3J");
         assert_eq!((g.history.len(), g.offset, g.history_cells), (0, 0, 0));
+    }
+    #[test]
+    fn drag_selection_spans_history_and_live_rows_in_both_directions() {
+        let mut g = Grid::new(4, 2);
+        g.feed("ab中e\u{301}\r\n\r\nend".as_bytes());
+        let end = g.viewport_origin() + 5 + 3;
+        g.scroll(i32::MAX);
+        let start = g.viewport_origin() + 1;
+        assert_eq!(g.history_selection(end, start), "b中e\u{301}\n\nend");
+        g.scroll(i32::MIN);
+        g.feed(b"\r\nmore");
+        assert_eq!(g.history_selection(start, end), "b中e\u{301}\n\nend");
     }
     #[test]
     fn history_search_wraps_and_selects_display_cells() {

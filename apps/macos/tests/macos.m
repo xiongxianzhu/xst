@@ -138,6 +138,7 @@ static void updateTests(void) {
     [network finishTasksAndInvalidate];
 }
 @interface Terminal (ClipboardChecks)
+- (uint64_t)boundaryAtPoint:(NSPoint)point;
 - (void)pasteFromBoard:(NSPasteboard *)board;
 - (void)copyToBoard:(NSPasteboard *)board;
 @end
@@ -415,8 +416,9 @@ static void workspaceTest(Config *cfg) {
         [first setFrameSize:NSMakeSize(size.width - 48, size.height)];
         check(first.cols == originalCols, @"后台布局过渡保留终端列数");
         menuAction(menu, @"上一个标签页");
-        [first setValue:@0 forKey:@"anchor"];
-        [first setValue:@(first.cols + 3) forKey:@"head"];
+        uint64_t origin = [first boundaryAtPoint:NSMakePoint(0, NSMaxY(first.bounds))];
+        [first setValue:@(origin) forKey:@"anchor"];
+        [first setValue:@(origin + first.cols + 3) forKey:@"head"];
         check(first.cols == originalCols && [[first valueForKey:@"selectionText"] isEqual:[logLine stringByAppendingString:@"续"]],
               @"切换后保留右边缘及续行的完整文字");
     }
@@ -868,8 +870,9 @@ static void clipboardSelectionTest(Config *cfg) {
         [log appendFormat:@"line %03d\r\n", i];
     [term consume:[log dataUsingEncoding:NSUTF8StringEncoding]];
     NSString *(^firstRow)(void) = ^{
-        [term setValue:@0 forKey:@"anchor"];
-        [term setValue:@(term.cols) forKey:@"head"];
+        uint64_t origin = [term boundaryAtPoint:NSMakePoint(0, NSMaxY(term.bounds))];
+        [term setValue:@(origin) forKey:@"anchor"];
+        [term setValue:@(origin + term.cols) forKey:@"head"];
         [term copyToBoard:board];
         return [board stringForType:NSPasteboardTypeString];
     };
@@ -888,6 +891,26 @@ static void clipboardSelectionTest(Config *cfg) {
     check(indicator.window == win && indicator.doubleValue == 0 && [[indicator valueForKey:@"knobProportion"] doubleValue] < 1 &&
           NSHeight([[indicator valueForKey:@"knobRect"] rectValue]) >= 28, @"滚动到顶部显示滑块");
     check([firstRow() isEqual:@"line 000"] && ![latest isEqual:@"line 000"], @"滚轮可向上查看并复制最早输出");
+    NSPoint top = [term convertPoint:NSMakePoint(12, NSMaxY(term.bounds)-1) toView:nil];
+    NSPoint bottom = [term convertPoint:NSMakePoint(12 + 8*cw, 1) toView:nil];
+    tabMouse(win, NSEventTypeLeftMouseDown, top, 1);
+    tabMouse(win, NSEventTypeLeftMouseDragged, bottom, 1);
+    check(waitFor(3, ^BOOL {
+        return [[term valueForKey:@"selectionText"] containsString:@"line 015"];
+    }), @"拖到下边缘并停住可选中屏外行");
+    tabMouse(win, NSEventTypeLeftMouseUp, bottom, 1);
+    [term copyToBoard:board];
+    NSString *across = [board stringForType:NSPasteboardTypeString];
+    pump(.15);
+    check([across hasPrefix:@"line 000\nline 001"] && [across isEqual:[term valueForKey:@"selectionText"]],
+          @"跨屏复制包含起始行，松手后停止滚动");
+    tabMouse(win, NSEventTypeLeftMouseDown, bottom, 1);
+    tabMouse(win, NSEventTypeLeftMouseDragged, top, 1);
+    check(waitFor(3, ^BOOL { return [[term valueForKey:@"selectionText"] hasPrefix:@"line 000\n"]; }),
+          @"向上拖选回到首行");
+    tabMouse(win, NSEventTypeLeftMouseUp, top, 1);
+    [term copyToBoard:board];
+    check([[board stringForType:NSPasteboardTypeString] isEqual:across], @"反向跨屏拖选复制相同文本");
     indicator.doubleValue = .5;
     [indicator sendAction:indicator.action to:indicator.target];
     NSString *middle = firstRow();

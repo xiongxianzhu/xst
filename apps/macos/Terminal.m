@@ -208,7 +208,10 @@ typedef struct {
     TerminalCaret *_caret;
     MarkedTextView *_markedView;
     NSRect _inputAnchorOnScreen;
-    NSUInteger _anchor, _head;
+    uint64_t _anchor, _head, _paintOrigin;
+    NSTimer *_selectionTimer;
+    BOOL _selecting;
+    NSPoint _dragPoint;
     int _paintingRow;
     dispatch_source_t _blink;
     pid_t _sshPID;
@@ -300,6 +303,7 @@ typedef struct {
     if (![super resignFirstResponder])
         return NO;
     _hasFocus = NO;
+    [self endSelectionDrag];
     if (_marked.length) {
         [self.inputContext discardMarkedText];
         [self unmarkText];
@@ -313,16 +317,19 @@ typedef struct {
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
     return YES;
 }
-- (NSUInteger)boundaryForMouse:(NSEvent *)event {
-    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+- (uint64_t)boundaryAtPoint:(NSPoint)p {
     NSInteger row = MAX(0, MIN(_rows - 1, floor((NSHeight(self.bounds) - Pad - p.y) / _ch)));
     NSInteger col = MAX(0, MIN(_cols, round((p.x - Pad) / _cw)));
-    return row * (_cols + 1) + col;
+    return xst_viewport_origin(_grid) + row * (_cols + 1) + col;
 }
 - (void)mouseDown:(NSEvent *)event {
     [self.window makeFirstResponder:self];
-    _head = [self boundaryForMouse:event];
-    if (!(event.modifierFlags & NSEventModifierFlagShift)) {
+    BOOL extend = (event.modifierFlags & NSEventModifierFlagShift) != 0;
+    if (extend && !_anchor && !_head) _anchor = xst_viewport_origin(_grid);
+    _dragPoint = [self convertPoint:event.locationInWindow fromView:nil];
+    _head = [self boundaryAtPoint:_dragPoint];
+    _selecting = YES;
+    if (!extend) {
         _anchor = _head;
         if (event.clickCount == 2) {
             NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
@@ -331,8 +338,8 @@ typedef struct {
             uint32_t start, end;
             if (row >= 0 && row < _rows && col >= 0 && col < _cols &&
                 xst_word_range(_grid, (uint32_t)row, (uint32_t)col, &start, &end)) {
-                _anchor = start;
-                _head = end;
+                _anchor = xst_viewport_origin(_grid) + start;
+                _head = xst_viewport_origin(_grid) + end;
             }
         }
     }
@@ -409,10 +416,13 @@ typedef struct {
 - (BOOL)findText:(NSString *)text backward:(BOOL)backward {
     NSData *query = [text dataUsingEncoding:NSUTF8StringEncoding];
     uint32_t start, end;
-    if (!xst_find(_grid, query.bytes, query.length, backward ? MIN(_anchor, _head) : MAX(_anchor, _head),
+    uint64_t origin = xst_viewport_origin(_grid);
+    uint64_t boundary = backward ? MIN(_anchor, _head) : MAX(_anchor, _head);
+    uint32_t from = boundary > origin ? (uint32_t)MIN(boundary - origin, UINT32_MAX) : 0;
+    if (!xst_find(_grid, query.bytes, query.length, from,
                   backward, &start, &end)) return NO;
-    _anchor = start;
-    _head = end;
+    _anchor = xst_viewport_origin(_grid) + start;
+    _head = xst_viewport_origin(_grid) + end;
     [self updateRenderFrame];
     _force = YES;
     [_renderer setNeedsDisplay:YES];
@@ -421,7 +431,9 @@ typedef struct {
 }
 - (void)scrollLines:(int32_t)lines {
     if (xst_scroll(_grid, lines)) {
-        _anchor = _head = 0;
+        if (_selecting || _anchor != _head) _force = YES;
+        if (_selecting) _head = [self boundaryAtPoint:_dragPoint];
+        else _anchor = _head = 0;
         [_renderer setNeedsDisplay:YES];
         [self resetBlink];
     }
@@ -443,11 +455,44 @@ typedef struct {
     [self scrollLines:INT32_MIN];
     if (_scroller) [self hideScroller];
 }
+- (void)stopSelectionTimer {
+    [_selectionTimer invalidate];
+    _selectionTimer = nil;
+}
+- (void)endSelectionDrag {
+    [self stopSelectionTimer];
+    _selecting = NO;
+}
+- (int)selectionScrollStep {
+    CGFloat edge = MIN(_ch, NSHeight(self.bounds) / 4);
+    CGFloat up = _dragPoint.y - (NSMaxY(self.bounds) - edge);
+    CGFloat down = NSMinY(self.bounds) + edge - _dragPoint.y;
+    if (up <= 0 && down <= 0) return 0;
+    int lines = MIN(8, 1 + floor(MAX(up, down) / MAX(1, _ch)));
+    return up > 0 ? lines : -lines;
+}
+- (void)scrollSelection:(NSTimer *)timer {
+    uint64_t before = xst_viewport_origin(_grid);
+    [self scrollLines:self.selectionScrollStep];
+    if (before == xst_viewport_origin(_grid)) [self stopSelectionTimer];
+    else [self showScroller];
+}
 - (void)mouseDragged:(NSEvent *)event {
-    _head = [self boundaryForMouse:event];
+    if (!_selecting) return;
+    _dragPoint = [self convertPoint:event.locationInWindow fromView:nil];
+    _head = [self boundaryAtPoint:_dragPoint];
+    if (!self.selectionScrollStep) [self stopSelectionTimer];
+    else if (!_selectionTimer) {
+        _selectionTimer = [NSTimer timerWithTimeInterval:.05 target:self selector:@selector(scrollSelection:)
+                                               userInfo:nil repeats:YES];
+        [NSRunLoop.mainRunLoop addTimer:_selectionTimer forMode:NSRunLoopCommonModes];
+    }
     [self updateRenderFrame];
     _force = YES;
     [_renderer setNeedsDisplay:YES];
+}
+- (void)mouseUp:(NSEvent *)event {
+    [self endSelectionDrag];
 }
 static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
     [(NSMutableData *)(__bridge id)ctx appendBytes:p length:len];
@@ -479,7 +524,7 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
 }
 - (NSString *)selectionText {
     NSMutableData *bytes = [NSMutableData data];
-    xst_selection(_grid, (uint32_t)_anchor, (uint32_t)_head, (__bridge void *)bytes, CopyBytes);
+    xst_history_selection(_grid, _anchor, _head, (__bridge void *)bytes, CopyBytes);
     return [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
 }
 - (void)copyToBoard:(NSPasteboard *)board {
@@ -536,6 +581,7 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
     [super viewDidMoveToWindow];
     _suspended = NO;
     if (!self.window) {
+        [self endSelectionDrag];
         [self hideScroller];
         _hasFocus = NO;
         [self detachRenderer];
@@ -585,6 +631,7 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
     }
 }
 - (void)focusChanged:(NSNotification *)n {
+    if (!self.window.keyWindow) [self endSelectionDrag];
     [NSObject cancelPreviousPerformRequestsWithTarget:self
                                              selector:@selector(releaseInactiveStorage)
                                                object:nil];
@@ -813,6 +860,7 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
     int cols = MAX(1, MIN(1024, floor((self.bounds.size.width - 2 * Pad) / _cw)));
     int rows = MAX(1, MIN(1024, floor((self.bounds.size.height - 2 * Pad) / _ch)));
     if (cols != _cols || rows != _rows) {
+        [self endSelectionDrag];
         _anchor = _head = 0;
         _force = YES;
         _cols = cols;
@@ -829,7 +877,7 @@ static void Reply(void *ctx, const uint8_t *p, size_t n) {
     [(__bridge Session *)ctx send:[NSData dataWithBytes:p length:n]];
 }
 - (void)consume:(NSData *)data {
-    NSString *selected = _anchor != _head ? self.selectionText : nil;
+    NSString *selected = !_selecting && _anchor != _head ? self.selectionText : nil;
     BOOL scrolled = xst_feed(_grid, data.bytes, data.length);
     if (_searchNeedsRefresh) _searchNeedsRefresh();
     if (scrolled && _renderer && !_suspended) [self showScroller];
@@ -883,7 +931,7 @@ static NSArray<NSColor *> *ExtendedPalette(void) {
     _run->count = 0;
 }
 - (void)cell:(uint32_t)x bytes:(const uint8_t *)p length:(size_t)n width:(uint8_t)width style:(XStyle)s {
-    NSUInteger pos = _paintingRow * (_cols + 1) + x;
+    uint64_t pos = _paintOrigin + _paintingRow * (_cols + 1) + x;
     BOOL selected = _anchor != _head && pos < MAX(_anchor, _head) && pos + width > MIN(_anchor, _head);
     BOOL match = s.flags & (XST_SEARCH_CURRENT | XST_SEARCH_MATCH);
     if (!selected && !match && !n && s.bg == UINT32_MAX && !(s.flags & 6))
@@ -1027,6 +1075,7 @@ static void BlitBand(id<MTLBlitCommandEncoder> blit, id<MTLBuffer> buffer, id<MT
     run.count = 0;
     _run = &run;
     _rowContext = c;
+    _paintOrigin = xst_viewport_origin(_grid);
     for (int row = 0; row < _rows; row++) {
         if (!_force && !xst_row_dirty(_grid, row))
             continue;

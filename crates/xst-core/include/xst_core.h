@@ -31,6 +31,9 @@ bool xst_row(Grid *, uint32_t, bool, void *,
 uint32_t xst_cursor(const Grid *, uint32_t *, uint32_t *);
 void xst_prompt_line(const Grid *, void *, void (*)(void *, const uint8_t *, size_t));
 bool xst_word_range(const Grid *, uint32_t row, uint32_t col, uint32_t *start, uint32_t *end);
+/* Add a viewport boundary to this origin to anchor a selection across scrolls. */
+uint64_t xst_viewport_origin(const Grid *);
+void xst_history_selection(const Grid *, uint64_t, uint64_t, void *, void (*)(void *, const uint8_t *, size_t));
 void xst_selection(const Grid *, uint32_t, uint32_t, void *, void (*)(void *, const uint8_t *, size_t));
 void xst_reply(Grid *, void *, void (*)(void *, const uint8_t *, size_t));
 void xst_cell(const Grid *, uint32_t, uint32_t, void *,

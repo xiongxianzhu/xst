@@ -41,7 +41,7 @@ struct Pane {
     bool searching = false;
     Grid *grid = xst_new(80, 24);
     int cols = 80, rows = 24;
-    uint32_t anchor = 0, head = 0;
+    uint64_t anchor = 0, head = 0;
     std::wstring title = L"PowerShell";
     enum { Text, Escape, Osc, OscEscape } stream = Text;
     std::string osc;
@@ -169,7 +169,9 @@ struct Workspace {
     ComPtr<IDWriteTextFormat> regular, bold, symbols;
     int cw = 10, ch = 20, bar = 32, pad = 6;
     float em = 18;
-    bool dark = true, selecting = false;
+    bool dark = true, selecting = false, selectionMoved = false;
+    POINT dragPoint{};
+    ULONGLONG nextSelectionScroll = 0;
     Node *divider = nullptr;
     wchar_t surrogate = 0;
     uint32_t ansi[16]{};
@@ -627,12 +629,13 @@ struct Workspace {
         Workspace *ws;
         Node *n;
         int row;
+        uint64_t origin;
     };
     static void cell(void *ctx, uint32_t col, const uint8_t *bytes, size_t len, uint8_t width, XStyle style) {
         auto &d = *static_cast<Paint *>(ctx);
         Workspace &w = *d.ws;
         Pane &p = *d.n->pane;
-        uint32_t pos = d.row * (p.cols + 1) + col;
+        uint64_t pos = d.origin + d.row * (p.cols + 1) + col;
         bool sel = pos < std::max(p.head, p.anchor) && pos + width > std::min(p.head, p.anchor);
         bool highlighted = style.flags & (XST_SEARCH_MATCH | XST_SEARCH_CURRENT);
         if (!len && !sel && !highlighted && style.bg == UINT32_MAX && !(style.flags & 6))
@@ -691,7 +694,7 @@ struct Workspace {
                     canvas->FillRectangle(D2D1::RectF(r.left, r.top - 2, r.right, r.top - 1), brush.Get());
                 canvas->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_ALIASED);
                 Pane &p = *n->pane;
-                Paint state{this, n, 0};
+                Paint state{this, n, 0, xst_viewport_origin(p.grid)};
                 for (; state.row < p.rows; state.row++)
                     xst_row(p.grid, state.row, true, &state, cell);
                 uint32_t x, y;
@@ -753,7 +756,8 @@ struct Workspace {
                 p.drainText();
                 bool alive = p.session.poll(bytes);
                 if (!bytes.empty()) {
-                    if (xst_feed(p.grid, reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()))
+                    if (xst_feed(p.grid, reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()) &&
+                        !(selecting && i == index && &p == page().active))
                         p.head = p.anchor = 0;
                     if (p.searching && !searchText.empty()) searchPending = true;
                     xst_reply(p.grid, &p, reply);
@@ -845,7 +849,7 @@ struct Workspace {
             break;
         case Copy:
             if (p.anchor != p.head)
-                xst_selection(p.grid, p.anchor, p.head, hwnd, copied);
+                xst_history_selection(p.grid, p.anchor, p.head, hwnd, copied);
             break;
         case Paste:
             if (OpenClipboard(hwnd)) {
@@ -876,6 +880,22 @@ struct Workspace {
         auto &p = *n->pane;
         return std::clamp<int>((y - n->bounds.top - pad) / ch, 0, p.rows - 1) * (p.cols + 1) +
                std::clamp<int>((x - n->bounds.left - pad) / cw, 0, p.cols);
+    }
+    void scrollDragSelection() {
+        if (!selecting || !selectionMoved || pages.empty() || GetCapture() != hwnd) return;
+        Node *n = find(page().root, page().active)->get();
+        int edge = std::min<int>(ch, (n->bounds.bottom - n->bounds.top) / 4);
+        int up = n->bounds.top + edge - dragPoint.y;
+        int down = dragPoint.y - (n->bounds.bottom - edge);
+        if (up <= 0 && down <= 0) return;
+        auto now = GetTickCount64();
+        if (now < nextSelectionScroll) return;
+        nextSelectionScroll = now + 50;
+        int step = std::min(8, 1 + std::max(up, down) / std::max(1, ch));
+        if (xst_scroll(n->pane->grid, up > 0 ? step : -step)) {
+            n->pane->head = xst_viewport_origin(n->pane->grid) + hit(n, dragPoint.x, dragPoint.y);
+            InvalidateRect(hwnd, &n->bounds, FALSE);
+        }
     }
     void ime() {
         if (pages.empty())
@@ -1146,6 +1166,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 InvalidateRect(w, nullptr, FALSE);
         }
         ws->tick();
+        ws->scrollDragSelection();
         ws->positionInput();
         return 0;
     }
@@ -1171,10 +1192,18 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             ws->page().active = &p;
             ws->focusInput();
             ws->tabText(ws->index);
-            p.head = p.anchor = ws->hit(n, x, y);
+            uint32_t local = ws->hit(n, x, y);
+            uint64_t origin = xst_viewport_origin(p.grid);
+            p.head = p.anchor = origin + local;
+            ws->selectionMoved = false;
+            ws->dragPoint = {x, y};
             ws->selecting = true;
             if (m == WM_LBUTTONDBLCLK) {
-                xst_word_range(p.grid, p.head / (p.cols + 1), p.head % (p.cols + 1), &p.anchor, &p.head);
+                uint32_t start, end;
+                if (xst_word_range(p.grid, local / (p.cols + 1), local % (p.cols + 1), &start, &end)) {
+                    p.anchor = origin + start;
+                    p.head = origin + end;
+                }
                 ws->selecting = false;
             }
         }
@@ -1191,7 +1220,9 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             ws->layout();
         } else if (ws->selecting && !ws->pages.empty()) {
             auto n = find(ws->page().root, ws->page().active);
-            ws->page().active->head = ws->hit(n->get(), x, y);
+            ws->dragPoint = {x, y};
+            ws->selectionMoved = true;
+            ws->page().active->head = xst_viewport_origin(ws->page().active->grid) + ws->hit(n->get(), x, y);
             InvalidateRect(w, nullptr, FALSE);
         }
         return 0;
@@ -1207,8 +1238,10 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             POINT pt{x, y};
             ScreenToClient(w, &pt);
             auto n = at(ws->page().root.get(), pt.x, pt.y);
+            if (ws->selecting) n = find(ws->page().root, ws->page().active)->get();
             if (n && n->pane && xst_scroll(n->pane->grid, GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 3 : -3)) {
-                n->pane->anchor = n->pane->head = 0;
+                if (ws->selecting) n->pane->head = xst_viewport_origin(n->pane->grid) + ws->hit(n, pt.x, pt.y);
+                else n->pane->anchor = n->pane->head = 0;
                 InvalidateRect(w, &n->bounds, FALSE);
             }
         }
