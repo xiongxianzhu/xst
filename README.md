@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/xst.svg" width="96" height="96" alt="xst 终端提示符">
+  <img src="assets/xst-white.svg" width="96" height="96" alt="xst 终端提示符">
   <h1>xst</h1>
   <p>Super Terminal · 共享 Rust 终端内核，原生 macOS 和 Windows 客户端。</p>
   <p>
