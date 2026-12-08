@@ -27,7 +27,7 @@ jobs:
         with:
           name: macos-arm64
           path: release
-      - name: Publish verified DMG and checksum
+      - name: Publish verified DMG, checksum and update manifest
         working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -44,5 +44,6 @@ jobs:
           else
             gh release create "$TAG" --verify-tag --draft --title "xst $TAG" --generate-notes
           fi
-          gh release upload "$TAG" "$dmg" "$dmg.sha256" --clobber
+          gh release view "$TAG" --json body | jq --arg version "${TAG#v}" --arg dmg "$dmg" --arg sha "$(awk '{print $1}' "$dmg.sha256")" '{version: $version, notes: (.body // ""), macos_arm64: {file: $dmg, sha256: $sha}}' > latest.json
+          gh release upload "$TAG" "$dmg" "$dmg.sha256" latest.json --clobber
           gh release edit "$TAG" --draft=false

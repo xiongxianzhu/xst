@@ -51,6 +51,7 @@
 @interface TerminalWindow : XSTWindow
 @property(nonatomic, strong) Workspace *workspace;
 @property(nonatomic, strong) WindowTint *tint;
+@property(nonatomic, strong) NSTitlebarAccessoryViewController *releaseAccessory;
 @end
 @implementation TerminalWindow
 @end
@@ -286,6 +287,7 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
         [win.tint setNeedsDisplay:YES];
         [win.workspace applyConfig];
     }
+    [self refreshReleaseButtons];
     if (_windows.count) [self menus];
     [self updateStatusItem];
 }
@@ -318,6 +320,9 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     [self apply];
     [self newWindow:nil];
     [self loadDockIcon];
+    _updates = [Updates new];
+    _updates.availabilityChanged = ^{ [weak refreshReleaseButtons]; };
+    [_updates startMonitoring];
     if (_config.errorMessage)
         [self settings:nil];
 }
@@ -460,6 +465,35 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
 - (void)openFile:(id)sender {
     [_config openFile];
 }
+- (void)refreshReleaseButtons {
+    NSString *tag = _updates.availableTag;
+    for (TerminalWindow *win in _windows) {
+        if (!tag) {
+            if (win.releaseAccessory) {
+                NSUInteger index = [win.titlebarAccessoryViewControllers indexOfObject:win.releaseAccessory];
+                if (index != NSNotFound) [win removeTitlebarAccessoryViewControllerAtIndex:index];
+                win.releaseAccessory = nil;
+            }
+            continue;
+        }
+        if (!win.releaseAccessory) {
+            NSTitlebarAccessoryViewController *accessory = [NSTitlebarAccessoryViewController new];
+            NSButton *button = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"arrow.down.circle" accessibilityDescription:nil]
+                                                target:_updates action:@selector(showAvailableRelease)];
+            button.bordered = NO;
+            button.frame = NSMakeRect(0, 0, 32, 24);
+            accessory.view = button;
+            accessory.layoutAttribute = NSLayoutAttributeRight;
+            [win addTitlebarAccessoryViewController:accessory];
+            win.releaseAccessory = accessory;
+        }
+        NSButton *button = (NSButton *)win.releaseAccessory.view;
+        button.contentTintColor = XColor(_config.colors[@"accent"]);
+        button.image = [NSImage imageWithSystemSymbolName:_updates.availabilitySymbol accessibilityDescription:nil];
+        button.toolTip = _updates.availabilityText;
+        [button setAccessibilityLabel:button.toolTip];
+    }
+}
 - (void)updates:(id)sender {
     if (!_updates) _updates = [Updates new];
     [_updates check];
@@ -475,6 +509,7 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     [self menus];
 }
 - (void)applicationWillTerminate:(NSNotification *)n {
+    [_updates stopMonitoring];
     [_settings stop];
     for (TerminalWindow *win in _windows)
         [win.workspace stop];

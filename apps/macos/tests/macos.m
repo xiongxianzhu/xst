@@ -61,12 +61,16 @@ static NSString *releaseTag;
         return;
     }
     NSData *json =
-        [NSJSONSerialization dataWithJSONObject:@{@"tag_name" : releaseTag, @"body" : @"release notes"}
+        [NSJSONSerialization dataWithJSONObject:@{@"version" : releaseTag, @"notes" : @"release notes"}
                                         options:0
                                           error:nil];
+    BOOL fallback = [self.request.HTTPMethod isEqual:@"HEAD"];
+    NSString *expected = fallback ? @"/example/xst/releases/latest" : @"/example/xst/releases/latest/download/latest.json";
+    check([self.request.URL.host isEqual:@"github.com"] && [self.request.URL.path isEqual:expected], @"更新请求地址");
+    NSURL *finalURL = fallback ? [NSURL URLWithString:@"https://github.com/example/xst/releases/tag/v0.1.0"] : self.request.URL;
     NSHTTPURLResponse *response =
-        [[NSHTTPURLResponse alloc] initWithURL:self.request.URL
-                                    statusCode:[releaseTag isEqual:@"404"] ? 404 : 200
+        [[NSHTTPURLResponse alloc] initWithURL:finalURL
+                                    statusCode:[releaseTag isEqual:@"404"] ? 404 : (!fallback && [releaseTag isEqual:@"legacy"] ? 404 : 200)
                                    HTTPVersion:@"HTTP/1.1"
                                   headerFields:nil];
     [self.client URLProtocol:self didReceiveResponse:response cacheStoragePolicy:NSURLCacheStorageNotAllowed];
@@ -92,8 +96,9 @@ static void updateTests(void) {
     NSURLSession *network = [NSURLSession sessionWithConfiguration:config];
     for (NSArray *test in @[
              @[ @"", @"", @"尚未配置更新源" ], @[ @"example/xst", @"v0.1.0", @"当前已是最新版本" ],
-             @[ @"example/xst", @"v0.2.0", @"发现新版本 v0.2.0" ],
+             @[ @"example/xst", @"0.2.0", @"发现新版本 v0.2.0" ],
              @[ @"example/xst", NSNull.null, @"无法检查更新" ],
+             @[ @"example/xst", @"legacy", @"当前已是最新版本" ],
              @[ @"example/xst", @"404", @"未找到公开的稳定发布版" ]
          ]) {
         releaseTag = test[1] == NSNull.null ? nil : test[1];
@@ -105,11 +110,31 @@ static void updateTests(void) {
                       }) &&
                   [u.result isEqual:test[2]],
               test[2]);
-        if ([releaseTag isEqual:@"v0.2.0"])
+        if ([releaseTag isEqual:@"0.2.0"])
             check(
                 [u.releasePage.absoluteString isEqual:@"https://github.com/example/xst/releases/tag/v0.2.0"],
                 @"稳定版下载页");
     }
+    NSString *key = @"xst.update.example/xst";
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    id previous = [defaults objectForKey:key];
+    [defaults removeObjectForKey:key];
+    releaseTag = @"0.2.0";
+    UpdateProbe *autoProbe = [[UpdateProbe alloc] initWithRepository:@"example/xst" version:@"0.1.0" session:network];
+    [autoProbe startMonitoring];
+    check(waitFor(8, ^BOOL { return [autoProbe.availableTag isEqual:@"v0.2.0"]; }) && !autoProbe.result,
+          @"启动后静默检查，仅显示新版入口");
+    [autoProbe stopMonitoring];
+    NSMutableDictionary *state = [[defaults dictionaryForKey:key] mutableCopy];
+    check([state[@"next"] timeIntervalSinceNow] > 86390, @"成功后 24 小时再查");
+    state[@"ignored"] = @"v0.2.0";
+    [defaults setObject:state forKey:key];
+    [autoProbe startMonitoring];
+    check(!autoProbe.availableTag, @"重启后保留忽略版本");
+    [autoProbe check];
+    check(waitFor(2, ^BOOL { return [autoProbe.result isEqual:@"发现新版本 v0.2.0"]; }), @"手动检查不受间隔与忽略限制");
+    [autoProbe stopMonitoring];
+    if (previous) [defaults setObject:previous forKey:key]; else [defaults removeObjectForKey:key];
     [network finishTasksAndInvalidate];
 }
 @interface Terminal (ClipboardChecks)

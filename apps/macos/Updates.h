@@ -3,6 +3,13 @@
 - (instancetype)initWithRepository:(NSString *)repo
                            version:(NSString *)version
                            session:(NSURLSession *)session;
+@property(nonatomic, copy) void (^availabilityChanged)(void);
+@property(nonatomic, readonly) NSString *availableTag;
+@property(nonatomic, readonly) NSString *availabilityText;
+@property(nonatomic, readonly) NSString *availabilitySymbol;
+- (void)startMonitoring;
+- (void)stopMonitoring;
+- (void)showAvailableRelease;
 - (void)check;
 @end
 NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid);

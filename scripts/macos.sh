@@ -58,6 +58,9 @@ cp "$contents"/Resources/MenuPromptTemplate*.png "$helper/Contents/Resources/"
 xcrun clang -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 -Iapps/macos \
   apps/macos/settings-helper/main.m apps/macos/{Settings,Config,Language,Shortcuts,Session,Wallpaper,XSTWindow}.m \
   -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa -framework CoreText -framework QuartzCore -o "$helper/Contents/MacOS/xst-settings"
+xcrun clang -fobjc-arc -O2 -mmacosx-version-min=14.0 apps/macos/install-update.m \
+  -framework Foundation -framework Security -o "$contents/Helpers/xst-install"
+codesign --force --sign - "$contents/Helpers/xst-install"
 codesign --force --sign - "$helper"
 codesign --force --sign - "$bundle"
 echo "$bundle"
