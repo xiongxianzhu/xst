@@ -443,12 +443,18 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
         else
             [NSApp sendAction:action to:weak from:nil];
     };
+    _settings.launchFailed = ^(NSError *error) {
+        NSWindow *host = [weak activateTerminalWindow];
+        if (host) [[NSAlert alertWithError:error] beginSheetModalForWindow:host completionHandler:nil];
+    };
     [_settings showPage:page];
 }
 - (void)settings:(id)sender {
     [self openSettingsPage:SettingsPageCurrent];
 }
 - (void)about:(id)sender {
+    NSWindow *host = [self activateTerminalWindow];
+    if (!host) return;
     NSAlert *alert = [NSAlert new];
     alert.messageText = XText(@"关于 xst", @"About xst");
     NSString *build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"];
@@ -456,8 +462,9 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     alert.informativeText = [NSString stringWithFormat:XText(@"版本 %@", @"Version %@"), version];
     [alert addButtonWithTitle:XText(@"好", @"OK")];
     [alert addButtonWithTitle:@"GitHub"];
-    [NSApp activateIgnoringOtherApps:YES];
-    if ([alert runModal] == NSAlertSecondButtonReturn) XOpenProjectRepository();
+    [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse choice) {
+        if (choice == NSAlertSecondButtonReturn) XOpenProjectRepository();
+    }];
 }
 - (void)shortcuts:(id)sender {
     [self openSettingsPage:SettingsPageShortcuts];
@@ -494,8 +501,19 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
         [button setAccessibilityLabel:button.toolTip];
     }
 }
+- (TerminalWindow *)activateTerminalWindow {
+    TerminalWindow *win = _windows.lastObject;
+    if (NSApp.hidden) [NSApp unhide:nil];
+    if (win.miniaturized) {
+        [win deminiaturize:nil];
+        [win makeKeyAndOrderFront:nil];
+    }
+    if (!NSApp.isActive) [NSApp activate];
+    return win;
+}
 - (void)updates:(id)sender {
     if (!_updates) _updates = [Updates new];
+    [self activateTerminalWindow];
     [_updates check];
 }
 - (void)windowWillClose:(NSNotification *)n {

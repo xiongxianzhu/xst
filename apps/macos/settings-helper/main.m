@@ -73,11 +73,16 @@
 - (void)terminate:(id)sender {
     write(STDOUT_FILENO, "Q", 1);
 }
+- (void)sendDialogCommand:(char)command {
+    NSRunningApplication *terminal = [NSRunningApplication runningApplicationWithProcessIdentifier:getppid()];
+    if (terminal) [NSApp yieldActivationToApplication:terminal];
+    write(STDOUT_FILENO, &command, 1);
+}
 - (void)updates:(id)sender {
-    write(STDOUT_FILENO, "U", 1);
+    [self sendDialogCommand:'U'];
 }
 - (void)about:(id)sender {
-    write(STDOUT_FILENO,"A",1);
+    [self sendDialogCommand:'A'];
 }
 - (void)apply {
     NSString *mode = self.config.values[@"appearance"];

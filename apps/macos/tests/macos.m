@@ -4,6 +4,7 @@
 #import "App.h"
 #import "Settings.h"
 #import "Updates.h"
+#import <fcntl.h>
 
 static void check(BOOL ok, NSString *reason) {
     if (!ok) {
@@ -720,34 +721,94 @@ static NSButton *buttonNamed(NSView *view, NSString *title) {
     }
     return nil;
 }
-static void chooseAlertButton(NSString *expected, NSString *choice) {
-    NSTimer *timer = [NSTimer timerWithTimeInterval:.12 repeats:NO block:^(NSTimer *unused) {
-        NSWindow *window = NSApp.modalWindow;
-        check(window && buttonNamed(window.contentView, expected), [@"原生弹窗显示按钮 " stringByAppendingString:expected]);
-        NSButton *button = buttonNamed(window.contentView, choice);
-        check(button != nil, choice);
-        [button performClick:nil];
-    }];
-    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSModalPanelRunLoopMode];
-}
 @interface Updates (RestartChecks)
 - (void)updateReadyWithConsent:(NSFileHandle *)consent;
 @end
+static NSButton *waitForSheetButton(NSWindow *host, NSString *title) {
+    check(waitFor(3, ^BOOL {
+        NSWindow *sheet = host.attachedSheet;
+        return sheet.visible && sheet.keyWindow && buttonNamed(sheet.contentView, title);
+    }), [@"窗口附属弹窗显示按钮 " stringByAppendingString:title]);
+    return buttonNamed(host.attachedSheet.contentView, title);
+}
 static void restartPromptTest(void) {
     FixtureApplication *application = (FixtureApplication *)NSApp;
+    application.requestedExit = NO;
+    NSWindow *host = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 270, 150)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+        backing:NSBackingStoreBuffered defer:NO];
+    host.releasedWhenClosed = NO;
+    [host center];
+    [host makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    check(waitFor(3, ^BOOL { return NSApp.isActive && host.keyWindow; }), @"更新测试窗口获得焦点");
+
     Updates *updates = [[Updates alloc] initWithRepository:@"example/xst" version:@"0.1.0" session:nil];
     [updates setValue:@"v0.2.0" forKey:@"transferTag"];
+    NSAlert *other = [NSAlert new];
+    other.messageText = @"其他弹窗";
+    [other addButtonWithTitle:@"关闭其他弹窗"];
+    [other beginSheetModalForWindow:host completionHandler:nil];
+    waitForSheetButton(host, @"关闭其他弹窗");
+
+    [NSApp hide:nil];
+    check(waitFor(3, ^BOOL { return !NSApp.isActive; }), @"xst 已切到后台");
     NSPipe *pipe = [NSPipe pipe];
-    chooseAlertButton(@"立即重启", @"稍后重启");
-    [updates updateReadyWithConsent:pipe.fileHandleForWriting];
+    __block BOOL readyHandled = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [updates updateReadyWithConsent:pipe.fileHandleForWriting];
+        dispatch_async(dispatch_get_main_queue(), ^{ readyHandled = YES; });
+    });
+    check(waitFor(3, ^BOOL { return readyHandled; }) && !NSApp.isActive && !NSApp.modalWindow,
+          @"后台准备完成后主队列继续处理事件，xst 留在后台");
+    [NSApp unhide:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    [waitForSheetButton(host, @"关闭其他弹窗") performClick:nil];
+    NSButton *later = waitForSheetButton(host, @"稍后重启");
+    NSWindow *restart = host.attachedSheet;
+    [updates check];
+    [updates showAvailableRelease];
+    __block BOOL handledWhileShowing = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{ handledWhileShowing = YES; });
+    check(waitFor(3, ^BOOL { return handledWhileShowing; }) && host.attachedSheet == restart,
+          @"弹窗显示时主队列继续执行，重复检查复用重启提示");
+    check([later.keyEquivalent isEqual:@"\r"], [NSString stringWithFormat:@"回车默认稍后重启 (%@)", later.keyEquivalent]);
+    NSEvent *enter = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:restart.windowNumber context:nil
+        characters:@"\r" charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36];
+    check([restart performKeyEquivalent:enter], @"重启确认响应回车");
+    check(waitFor(3, ^BOOL { return !host.attachedSheet; }), @"回车关闭重启提示");
+    pump(.2);
+    check(!host.attachedSheet, @"取消后没有重复重启提示");
     check(!application.requestedExit && [updates.availabilitySymbol isEqual:@"arrow.clockwise.circle.fill"],
           @"稍后重启保留已准备好的更新");
-    chooseAlertButton(@"稍后重启", @"立即重启");
+    [host makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
     [updates check];
-    check(application.requestedExit && [[pipe.fileHandleForReading readDataOfLength:1]
-          isEqual:[@"Y" dataUsingEncoding:NSUTF8StringEncoding]], @"立即重启向安装助手发送确认");
+    [waitForSheetButton(host, @"立即重启") performClick:nil];
+    char bytes[2];
+    int fd = pipe.fileHandleForReading.fileDescriptor;
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    check(waitFor(3, ^BOOL { return application.requestedExit; }) &&
+          read(fd, bytes, sizeof bytes) == 1 && bytes[0] == 'Y' && read(fd, bytes, sizeof bytes) == 0,
+          @"立即重启只向安装助手发送一次确认并关闭管道");
     application.requestedExit = NO;
     [updates stopMonitoring];
+    check(waitFor(3, ^BOOL { return !host.attachedSheet; }), @"重启确认已关闭");
+    [host makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+
+    [updates setValue:@"v0.2.0" forKey:@"transferTag"];
+    [updates check];
+    waitForSheetButton(host, @"好");
+    NSPipe *prepared = [NSPipe pipe];
+    [updates updateReadyWithConsent:prepared.fileHandleForWriting];
+    waitForSheetButton(host, @"立即重启");
+    [updates stopMonitoring];
+    check(waitFor(3, ^BOOL { return !host.attachedSheet; }) && !application.requestedExit,
+          @"重启确认替换下载提示，退出时清理弹窗");
+    [host close];
+    NSLog(@"PASS 后台更新、弹窗排队、键盘焦点和重启确认");
 }
 @interface FixtureApp : App
 @end
@@ -773,11 +834,25 @@ static void dockTest(Config *cfg) {
     check([[appMenu itemWithTitle:@"设置"].keyEquivalent isEqual:@","] &&
           [appMenu itemWithTitle:@"检查更新"].action == @selector(updates:), @"应用菜单完整显示设置和检查更新");
     NSAppearance *appearance = NSApp.appearance;
+    NSWindow *native = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 270, 150)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable |
+                  NSWindowStyleMaskMiniaturizable
+        backing:NSBackingStoreBuffered defer:NO];
+    native.releasedWhenClosed = NO;
     for (NSAppearanceName mode in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
         NSApp.appearance = [NSAppearance appearanceNamed:mode];
-        chooseAlertButton(@"GitHub", @"好");
+        for (NSWindowButton kind = NSWindowCloseButton; kind <= NSWindowZoomButton; kind++) {
+            NSButton *button = [first standardWindowButton:kind], *reference = [native standardWindowButton:kind];
+            check(button && reference && !button.hidden && button.controlSize == reference.controlSize &&
+                  NSEqualSizes(button.frame.size, reference.frame.size), @"终端窗口按钮使用系统默认尺寸");
+        }
         menuAction(appMenu, @"关于 xst");
+        waitForSheetButton(first, @"GitHub");
+        [waitForSheetButton(first, @"好") performClick:nil];
+        check(waitFor(3, ^BOOL { return !first.attachedSheet; }), @"关于弹窗正常关闭");
+        [first makeKeyAndOrderFront:nil];
     }
+    [native close];
     NSApp.appearance = appearance;
     CGFloat originalOpacity = [cfg.values[@"opacity"] doubleValue];
     for (NSNumber *level in @[@1, @0.45, @0]) {
@@ -1194,7 +1269,6 @@ int main(void) {
         check([cfg.values[@"cursor"][@"color"] isEqual:chip.toolTip], @"点击色块保存光标颜色");
         [settings close];
         check([cfg.fileURL.path isEqual:file.path], @"配置文件实际路径");
-        restartPromptTest();
         tabHoverTest(cfg);
         workspaceTest(cfg);
         searchPanelTest(cfg);
@@ -1205,6 +1279,7 @@ int main(void) {
             shellTest(fish, cfg, dir);
         else
             NSLog(@"SKIP fish 未安装");
+        restartPromptTest();
         [NSFileManager.defaultManager removeItemAtURL:dir error:nil];
         NSLog(@"PASS 配置、设置面板、版本比较及 AppKit/PTY 集成");
     }

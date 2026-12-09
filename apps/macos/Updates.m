@@ -1,5 +1,6 @@
 #import "Language.h"
 #import "Updates.h"
+#import <errno.h>
 #import <fcntl.h>
 #import <unistd.h>
 static NSArray *Parts(NSString *s) {
@@ -27,8 +28,10 @@ NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid
         }
     return NSOrderedSame;
 }
+typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
+
 @implementation Updates {
-    BOOL _busy, _manual, _monitoring, _showingRestartPrompt;
+    BOOL _busy, _manual, _monitoring;
     NSTimer *_timer;
     NSMutableDictionary *_state;
     NSString *_stateKey;
@@ -37,6 +40,8 @@ NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid
     NSURLSessionDownloadTask *_download;
     NSString *_transferTag;
     NSFileHandle *_consent;
+    NSAlert *_pendingAlert, *_shownAlert;
+    UpdateAlertResponse _pendingResponse;
 }
 - (instancetype)init {
     return [self
@@ -51,8 +56,47 @@ NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid
         _repo = [repo copy];
         _version = [version copy];
         _network = session;
+        NSNotificationCenter *notifications = NSNotificationCenter.defaultCenter;
+        [notifications addObserver:self selector:@selector(retryAlert:) name:NSApplicationDidBecomeActiveNotification object:nil];
+        [notifications addObserver:self selector:@selector(retryAlert:) name:NSWindowDidBecomeKeyNotification object:nil];
+        [notifications addObserver:self selector:@selector(retryAlert:) name:NSWindowDidEndSheetNotification object:nil];
     }
     return self;
+}
+- (void)presentPendingAlert {
+    if (!_pendingAlert || _shownAlert || !NSApp.isActive || NSApp.modalWindow)
+        return;
+    NSWindow *window = NSApp.keyWindow ?: NSApp.mainWindow;
+    if (!window.canBecomeMainWindow || !window.visible || window.miniaturized || window.sheetParent || window.attachedSheet)
+        return;
+
+    NSAlert *alert = _pendingAlert;
+    UpdateAlertResponse response = _pendingResponse;
+    _pendingAlert = nil;
+    _pendingResponse = nil;
+    _shownAlert = alert;
+    __weak Updates *weak = self;
+    __weak NSAlert *shown = alert;
+    [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse choice) {
+        Updates *updates = weak;
+        if (!updates || !shown || updates->_shownAlert != shown) return;
+        updates->_shownAlert = nil;
+        if (response) response(updates, choice);
+        [updates retryAlert:nil];
+    }];
+}
+- (void)retryAlert:(NSNotification *)note {
+    if (!_pendingAlert) return;
+    // Activation and sheet notifications can precede AppKit's key-window update.
+    dispatch_async(dispatch_get_main_queue(), ^{ [self presentPendingAlert]; });
+}
+- (void)presentAlert:(NSAlert *)alert response:(UpdateAlertResponse)response {
+    _pendingAlert = alert;
+    _pendingResponse = [response copy];
+    // A completed transfer supersedes its own progress sheet.
+    NSWindow *sheet = _shownAlert.window;
+    [sheet.sheetParent endSheet:sheet returnCode:NSModalResponseAbort];
+    [self retryAlert:nil];
 }
 - (void)scheduleAfter:(NSTimeInterval)delay {
     [_timer invalidate];
@@ -80,10 +124,18 @@ NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid
     [self scheduleAfter:5];
 }
 - (void)stopMonitoring {
+    _monitoring = NO;
+    _manual = NO;
     [_download cancel];
+    _download = nil;
+    _transferTag = nil;
     [_consent closeFile];
     _consent = nil;
-    _monitoring = NO;
+    _pendingAlert = nil;
+    _pendingResponse = nil;
+    NSWindow *sheet = _shownAlert.window;
+    _shownAlert = nil;
+    [sheet.sheetParent endSheet:sheet returnCode:NSModalResponseAbort];
     [_timer invalidate];
     _timer = nil;
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
@@ -112,13 +164,15 @@ NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid
     return [NSString stringWithFormat:format, self.availableTag ?: @""];
 }
 - (void)showAvailableRelease {
+    if (_pendingAlert || _shownAlert) { [self presentPendingAlert]; return; }
     if (_consent) { [self confirmRestart]; return; }
     if (_transferTag) { [self message:self.availabilityText detail:XText(@"下载和校验在后台进行。", @"Downloading and verifying in the background.") url:nil]; return; }
     if (self.availableTag) [self presentTag:self.availableTag notes:_state[@"notes"] ?: @""];
 }
 - (void)failure:(NSString *)message detail:(NSString *)detail {
     [self recordResult:NO];
-    if (_manual) [self message:message detail:detail url:nil];
+    if (_manual && !_transferTag && !_shownAlert && !_pendingAlert)
+        [self message:message detail:detail url:nil];
 }
 - (void)message:(NSString *)message detail:(NSString *)detail url:(NSURL *)url {
     NSAlert *alert = [NSAlert new];
@@ -129,15 +183,15 @@ NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid
         [alert addButtonWithTitle:XText(@"稍后", @"Later")];
         [alert addButtonWithTitle:XText(@"忽略此版本", @"Ignore This Version")];
     }
-    [NSApp activateIgnoringOtherApps:YES];
-    NSModalResponse choice = [alert runModal];
-    if (choice == NSAlertThirdButtonReturn && url && _monitoring) {
-        _state[@"ignored"] = url.lastPathComponent;
-        [NSUserDefaults.standardUserDefaults setObject:_state forKey:_stateKey];
-        if (_availabilityChanged) _availabilityChanged();
-    }
-    if (choice == NSAlertFirstButtonReturn && url)
-        [NSWorkspace.sharedWorkspace openURL:url];
+    [self presentAlert:alert response:^(Updates *updates, NSModalResponse choice) {
+        if (choice == NSAlertThirdButtonReturn && url && updates->_monitoring) {
+            updates->_state[@"ignored"] = url.lastPathComponent;
+            [NSUserDefaults.standardUserDefaults setObject:updates->_state forKey:updates->_stateKey];
+            if (updates->_availabilityChanged) updates->_availabilityChanged();
+        }
+        if (choice == NSAlertFirstButtonReturn && url)
+            [NSWorkspace.sharedWorkspace openURL:url];
+    }];
 }
 - (void)showTag:(NSString *)tag notes:(NSString *)notes {
     NSString *current = _version;
@@ -153,7 +207,8 @@ NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid
         [_state removeObjectForKey:@"tag"];
         [_state removeObjectForKey:@"notes"];
         [self recordResult:YES];
-        if (_manual) [self message:XText(@"当前已是最新版本", @"You're up to date") detail:current url:nil];
+        if (_manual && !_transferTag && !_shownAlert && !_pendingAlert)
+            [self message:XText(@"当前已是最新版本", @"You're up to date") detail:current url:nil];
         return;
     }
     if (![tag hasPrefix:@"v"]) tag = [@"v" stringByAppendingString:tag];
@@ -161,7 +216,8 @@ NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid
     _state[@"tag"] = tag;
     _state[@"notes"] = notes;
     [self recordResult:YES];
-    if (_manual) [self presentTag:tag notes:notes];
+    if (_manual && !_transferTag && !_shownAlert && !_pendingAlert)
+        [self presentTag:tag notes:notes];
 }
 - (void)updateReadyWithConsent:(NSFileHandle *)consent {
     _consent = consent;
@@ -169,20 +225,25 @@ NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid
     [self confirmRestart];
 }
 - (void)confirmRestart {
-    if (!_consent || _showingRestartPrompt) return;
-    _showingRestartPrompt = YES;
+    NSFileHandle *consent = _consent;
+    if (!consent) return;
     NSAlert *alert = [NSAlert new];
     alert.messageText = [NSString stringWithFormat:XText(@"%@ 已准备好安装", @"%@ is ready to install"), _transferTag];
     alert.informativeText = XText(@"重启将关闭所有终端窗口和正在运行的会话。请先保存工作。", @"Restarting closes all terminal windows and running sessions. Save your work first.");
     [alert addButtonWithTitle:XText(@"稍后重启", @"Restart Later")];
     [alert addButtonWithTitle:XText(@"立即重启", @"Restart Now")];
-    [NSApp activateIgnoringOtherApps:YES];
-    NSModalResponse choice = [alert runModal];
-    _showingRestartPrompt = NO;
-    if (choice == NSAlertSecondButtonReturn && _consent) {
+    [self presentAlert:alert response:^(Updates *updates, NSModalResponse choice) {
+        if (choice != NSAlertSecondButtonReturn || updates->_consent != consent) return;
         char yes = 'Y';
-        if (write(_consent.fileDescriptor, &yes, 1) == 1) [NSApp terminate:nil];
-    }
+        ssize_t sent;
+        do {
+            sent = write(consent.fileDescriptor, &yes, 1);
+        } while (sent < 0 && errno == EINTR);
+        [consent closeFile];
+        updates->_consent = nil;
+        if (sent == 1) [NSApp terminate:nil];
+        else [updates transferFailed:[updates releasePageForTag:updates->_transferTag]];
+    }];
 }
 - (void)transferFailed:(NSURL *)page {
     _transferTag = nil;
@@ -209,40 +270,41 @@ NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid
             [fm moveItemAtURL:location toURL:image error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_download = nil;
-            NSURL *bundle = NSBundle.mainBundle.bundleURL;
-            NSTask *helper = [NSTask new];
-            helper.executableURL = [bundle URLByAppendingPathComponent:@"Contents/Helpers/xst-install"];
-            helper.arguments = @[bundle.path, image.path, hash, version];
-            NSPipe *input = [NSPipe pipe], *output = [NSPipe pipe];
-            helper.standardInput = input;
-            helper.standardOutput = output;
-            fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1);
-            if (!saved || !self->_monitoring || ![helper launchAndReturnError:nil]) {
-                [fm removeItemAtURL:dir error:nil];
-                [self transferFailed:page];
-                return;
-            }
+            BOOL prepare = saved && self->_monitoring;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                NSData *reply = [output.fileHandleForReading readDataOfLength:1];
+                NSFileHandle *consent = nil;
+                if (prepare) {
+                    NSURL *bundle = NSBundle.mainBundle.bundleURL;
+                    NSTask *helper = [NSTask new];
+                    helper.executableURL = [bundle URLByAppendingPathComponent:@"Contents/Helpers/xst-install"];
+                    helper.arguments = @[bundle.path, image.path, hash, version];
+                    NSPipe *input = [NSPipe pipe], *output = [NSPipe pipe];
+                    helper.standardInput = input;
+                    helper.standardOutput = output;
+                    fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1);
+                    if ([helper launchAndReturnError:nil]) {
+                        NSData *reply = [output.fileHandleForReading readDataOfLength:1];
+                        if (reply.length && *(const char *)reply.bytes == 'R')
+                            consent = input.fileHandleForWriting;
+                    }
+                    if (!consent) [input.fileHandleForWriting closeFile];
+                }
                 [fm removeItemAtURL:dir error:nil];
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (self->_monitoring && reply.length && *(const char *)reply.bytes == 'R') {
-                        [self updateReadyWithConsent:input.fileHandleForWriting];
-                    } else {
-                        [input.fileHandleForWriting closeFile];
-                        [self transferFailed:page];
-                    }
+                    if (!self->_monitoring) [consent closeFile];
+                    else if (consent) [self updateReadyWithConsent:consent];
+                    else [self transferFailed:page];
                 });
             });
         });
     }];
     [_download resume];
 }
+- (NSURL *)releasePageForTag:(NSString *)tag {
+    return [NSURL URLWithString:[NSString stringWithFormat:@"https://github.com/%@/releases/tag/%@", _repo, tag]];
+}
 - (void)presentTag:(NSString *)tag notes:(NSString *)notes {
-    NSString *current = _version, *repo = _repo;
-    NSURL *page = [NSURL
-        URLWithString:[NSString stringWithFormat:@"https://github.com/%@/releases/tag/%@", repo,
-                                                 tag]];
+    NSURL *page = [self releasePageForTag:tag];
     NSString *hash = _state[@"sha256"];
     if (hash.length && [_state[@"tag"] isEqual:tag] && !_transferTag) {
         NSAlert *alert = [NSAlert new];
@@ -251,20 +313,21 @@ NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid
         [alert addButtonWithTitle:XText(@"后台下载", @"Download in Background")];
         [alert addButtonWithTitle:XText(@"稍后", @"Later")];
         [alert addButtonWithTitle:XText(@"忽略此版本", @"Ignore This Version")];
-        NSModalResponse choice = [alert runModal];
-        if (choice == NSAlertFirstButtonReturn) [self downloadTag:tag hash:hash page:page];
-        if (choice == NSAlertThirdButtonReturn) {
-            _state[@"ignored"] = tag;
-            [NSUserDefaults.standardUserDefaults setObject:_state forKey:_stateKey];
-            if (_availabilityChanged) _availabilityChanged();
-        }
+        [self presentAlert:alert response:^(Updates *updates, NSModalResponse choice) {
+            if (choice == NSAlertFirstButtonReturn) [updates downloadTag:tag hash:hash page:page];
+            if (choice == NSAlertThirdButtonReturn) {
+                updates->_state[@"ignored"] = tag;
+                [NSUserDefaults.standardUserDefaults setObject:updates->_state forKey:updates->_stateKey];
+                if (updates->_availabilityChanged) updates->_availabilityChanged();
+            }
+        }];
         return;
     }
     [self
         message:[NSString stringWithFormat:XText(@"发现新版本 %@", @"New version %@"), tag]
          detail:[NSString
                     stringWithFormat:XText(@"当前版本 %@\n\n%@", @"Current version %@\n\n%@"),
-                                     current, [notes substringToIndex:MIN(notes.length, 1200)]]
+                                     _version, [notes substringToIndex:MIN(notes.length, 1200)]]
             url:page];
 }
 - (void)checkReleasePage {
@@ -292,6 +355,7 @@ NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid
     }] resume];
 }
 - (void)check {
+    if (_pendingAlert || _shownAlert) { [self presentPendingAlert]; return; }
     if (_transferTag) { [self showAvailableRelease]; return; }
     _manual = YES;
     if (!_busy) [self beginCheck];

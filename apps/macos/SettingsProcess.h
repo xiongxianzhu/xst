@@ -7,5 +7,6 @@
 - (void)showPage:(SettingsPage)page;
 - (void)stop;
 @property(nonatomic, copy) void (^action)(SEL);
+@property(nonatomic, copy) void (^launchFailed)(NSError *);
 @property(nonatomic, readonly) pid_t pid;
 @end

@@ -40,7 +40,7 @@
     __weak SettingsProcess *weak = self;
     NSError *error = nil;
     if (![task launchAndReturnError:&error]) {
-        [[NSAlert alertWithError:error] runModal];
+        if (self.launchFailed) self.launchFailed(error);
         return;
     }
     _task = task;
