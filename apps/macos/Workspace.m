@@ -52,6 +52,7 @@
 @property(nonatomic, copy) void (^drop)(void);
 @property(nonatomic, copy) void (^closeTab)(void);
 @property(nonatomic, strong) NSButton *closeButton;
+@property(nonatomic, strong) NSTextField *titleView;
 @property(nonatomic) BOOL current, editing, hover;
 @property(nonatomic) NSRect slot;
 @property(nonatomic, copy) NSString *hint;
@@ -75,7 +76,8 @@
     if (!self.closeButton.hidden &&
         NSPointInRect([self convertPoint:point fromView:self.superview], self.closeButton.frame))
         return self.closeButton;
-    return [super hitTest:point];
+    NSView *hit = [super hitTest:point];
+    return hit == self.titleView && !self.editing ? self : hit;
 }
 - (void)closeFromButton:(id)sender {
     self.closeTab();
@@ -97,33 +99,18 @@
     }
     if (self.editing)
         return;
-    NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
-    style.lineBreakMode = NSLineBreakByTruncatingTail;
-    NSColor *color = self.ink;
-    NSDictionary *attrs = @{
-        NSFontAttributeName : self.font,
-        NSForegroundColorAttributeName : color,
-        NSParagraphStyleAttributeName : style
-    };
-    CGFloat hintWidth = 0;
     if (self.hint.length) {
         NSDictionary *small = @{
             NSFontAttributeName : [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium],
-            NSForegroundColorAttributeName : color
+            NSForegroundColorAttributeName : self.ink
         };
         NSSize size = [self.hint sizeWithAttributes:small];
-        hintWidth = ceil(size.width) + 8;
         if (self.closeButton.hidden)
             [self.hint drawAtPoint:NSMakePoint(NSWidth(r) - 12 - size.width,
                                                round((NSHeight(self.bounds) - size.height) / 2))
                     withAttributes:small];
     }
-    hintWidth = MAX(19, hintWidth);
-    style.alignment = NSTextAlignmentCenter;
-    CGFloat h = ceil([self.title sizeWithAttributes:attrs].height);
-    [self.title drawInRect:NSMakeRect(12 + hintWidth, floor((NSHeight(r) - h) / 2) + 1,
-                                      MAX(0, NSWidth(r) - 2 * (12 + hintWidth)), h)
-            withAttributes:attrs];
+
 }
 - (CGFloat)dragOffset {
     return _dragOffset;
@@ -274,6 +261,16 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
         if (!b) {
             b = [TabButton buttonWithTitle:tab.name target:self action:@selector(clickTab:)];
             tab.button = b;
+            b.titleView = [NSTextField labelWithString:tab.name];
+            b.titleView.alignment = NSTextAlignmentCenter;
+            b.titleView.bordered = NO;
+            b.titleView.bezeled = NO;
+            b.titleView.drawsBackground = NO;
+            b.titleView.focusRingType = NSFocusRingTypeNone;
+            b.titleView.usesSingleLineMode = YES;
+            b.titleView.lineBreakMode = NSLineBreakByTruncatingTail;
+            [b.titleView setAccessibilityLabel:XText(@"标签标题", @"Tab title")];
+            [b addSubview:b.titleView];
             b.closeButton = [TabIconButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"xmark"
                                                                      accessibilityDescription:nil]
                                                     target:b
@@ -314,6 +311,9 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
         b.ground = XColor(_config.colors[@"background"]);
         b.accent = XColor(_config.colors[@"accent"]);
         b.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+        b.titleView.font = b.font;
+        b.titleView.textColor = b.ink;
+        if (!b.editing) b.titleView.stringValue = b.title;
         b.tag = [_tabs indexOfObject:tab];
         b.toolTip = tab.directory ?: tab.name;
         [b setAccessibilityValue:@(b.current)];
@@ -357,11 +357,16 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
         t.button.closeButton.frame = NSMakeRect(width - 31, 4, 24, 24);
         if (t != _dragTab)
             t.button.frame = t.button.slot;
+        NSTextField *title = t.button.titleView;
+        CGFloat inset = MAX(31, ceil([t.button.hint sizeWithAttributes:@{
+            NSFontAttributeName : [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium]
+        }].width) + 20);
+        CGFloat height = ceil(title.intrinsicContentSize.height);
+        title.frame = NSMakeRect(inset, floor((NSHeight(t.button.bounds) - height) / 2),
+                                 MAX(0, width - 2 * inset), height);
         x += width + 5;
     }
     _buttons.frame = NSMakeRect(0, 0, x + 3, 38);
-    if (_editingTab)
-        _titleField.frame = NSInsetRect(_editingTab.button.slot, 6, 3);
     [self syncTabHover];
 }
 - (void)jumpToTab:(NSMenuItem *)sender {
@@ -777,12 +782,9 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
         if (!_editingTab.button) [self refreshTabs];
         _editingTab.button.editing = YES;
         [_editingTab.button updateCloseButton];
-        _titleField = [NSTextField textFieldWithString:_current.name];
+        _titleField = _current.button.titleView;
+        _titleField.editable = YES;
         _titleField.delegate = self;
-        _titleField.alignment = NSTextAlignmentCenter;
-        _titleField.font = _current.button.font;
-        [_titleField setAccessibilityLabel:XText(@"标签标题", @"Tab title")];
-        [_buttons addSubview:_titleField positioned:NSWindowAbove relativeTo:nil];
         [NSNotificationCenter.defaultCenter addObserver:self
                                                selector:@selector(renameWindowResigned:)
                                                    name:NSWindowDidResignKeyNotification
@@ -811,7 +813,8 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
         tab.renamed = YES;
     }
     [field abortEditing];
-    [field removeFromSuperview];
+    field.editable = NO;
+    field.selectable = NO;
     tab.button.editing = NO;
     [tab.button updateCloseButton];
     [self refreshTabs];

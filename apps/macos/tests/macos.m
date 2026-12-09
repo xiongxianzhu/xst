@@ -559,9 +559,14 @@ static void workspaceTest(Config *cfg) {
     tabMouse(win, NSEventTypeLeftMouseDown, tabCenter(left), 1);
     tabMouse(win, NSEventTypeLeftMouseUp, tabCenter(left), 1);
     check(win.firstResponder == third, @"单击选中待重命名标签");
+    NSTextField *displayTitle = [left valueForKey:@"titleView"];
+    NSRect titleFrame = displayTitle.frame;
     tabMouse(win, NSEventTypeLeftMouseDown, tabCenter(left), 2);
     NSTextField *field = [ws valueForKey:@"titleField"];
     check(field.window == win && !win.attachedSheet && field.currentEditor != nil, [NSString stringWithFormat:@"双击进入标签内编辑：field=%@ win=%@ key=%d editor=%@ responder=%@",field,field.window,win.keyWindow,field.currentEditor,win.firstResponder]);
+    check(field == displayTitle && NSEqualRects(field.frame, titleFrame) &&
+          !field.bordered && !field.bezeled && !field.drawsBackground && field.focusRingType == NSFocusRingTypeNone,
+          @"编辑时沿用原位标题且无边框或焦点环");
     field.currentEditor.string = @"  开发  ";
     [win makeFirstResponder:third];
     check([win.title isEqual:@"开发"] && ![ws valueForKey:@"titleField"], @"移开焦点保存标签名称");
