@@ -103,11 +103,12 @@ try {
     [XstTestWindow]::DragMiddle($handle)
     $resized=Record-Shell 'resized'
     if ($resized[0] -ne $right[0] -or [int]$resized[1] -le [int]$right[1]) { throw '拖动分隔条后 PTY 尺寸错误' }
-    Invoke-Action 3
-    $bottom=Record-Shell 'bottom'
-    $savedDirectory = Join-Path $runDir '工作目录'
+    $savedDirectory = Join-Path $runDir '分屏 工作目录'
     New-Item -ItemType Directory -Path $savedDirectory | Out-Null
     Send-Command ("Set-Location -LiteralPath '" + $savedDirectory.Replace("'","''") + "'")
+    $null = Record-Shell 'parent-changed-dir'
+    Invoke-Action 3
+    $bottom=Record-Shell 'bottom'
     Send-Command "[IO.File]::WriteAllText((Join-Path (Get-Location) 'before-save'), 'ok')"
     $null = Record-Shell 'changed-dir'
     if (!(Test-Path -LiteralPath (Join-Path $savedDirectory 'before-save'))) { throw '保存前 shell 未进入测试目录' }
@@ -144,7 +145,9 @@ try {
     Invoke-Action 4
     if ((Record-Shell 'original-layout')[0] -ne $bottom[0]) { throw '恢复操作影响了原标签' }
     Invoke-Action 1
+    Send-Command "[IO.File]::WriteAllText((Join-Path (Get-Location) 'tab-cwd'), 'ok')"
     $third=Record-Shell 'third'
+    if (!(Test-Path -LiteralPath (Join-Path $savedDirectory 'tab-cwd'))) { throw '新标签未继承当前分屏目录' }
     Invoke-Action 5
     Invoke-Action 1
     $tab=Record-Shell 'tab'

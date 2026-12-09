@@ -462,6 +462,8 @@ static void workspaceTest(Config *cfg) {
     menuAction(menu, @"上一个标签页");
     shortcut(menu, win, @"t", NSEventModifierFlagCommand, 17);
     Terminal *inserted = (Terminal *)win.firstResponder;
+    check(waitFor(3, ^BOOL { return [inserted.session.workingDirectory isEqual:first.session.workingDirectory]; }),
+          @"新标签继承活动 shell 的工作目录");
     check(inserted != first && inserted != rightNeighbor, @"新建标签立即获得焦点");
     menuAction(menu, @"下一个标签页");
     check(win.firstResponder == rightNeighbor, @"原右侧标签顺延");
@@ -489,8 +491,14 @@ static void workspaceTest(Config *cfg) {
     menuAction(menu, @"关闭当前标签页");
     shortcut(menu, win, @"d", NSEventModifierFlagCommand, 2);
     Terminal *rightPane = (Terminal *)win.firstResponder;
+    check(waitFor(3, ^BOOL { return [rightPane.session.workingDirectory isEqual:first.session.workingDirectory]; }),
+          @"左右分屏继承当前目录");
+    [rightPane.session send:[@"cd /\r" dataUsingEncoding:NSUTF8StringEncoding]];
+    check(waitFor(5, ^BOOL { return [rightPane.session.workingDirectory isEqual:@"/"]; }), @"右侧分屏独立切换目录");
     shortcut(menu, win, @"D", NSEventModifierFlagCommand | NSEventModifierFlagShift, 2);
     Terminal *bottom = (Terminal *)win.firstResponder;
+    check(waitFor(3, ^BOOL { return [bottom.session.workingDirectory isEqual:@"/"]; }),
+          @"嵌套分屏从活动分屏继承最新目录");
     check(bottom != rightPane && rightPane != first, @"保存前已建立嵌套布局");
     [ws saveLayout:nil];
     [ws restoreLayout:nil];

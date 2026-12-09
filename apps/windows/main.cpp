@@ -219,6 +219,7 @@ struct Workspace {
         auto node = std::make_unique<Node>();
         node->pane = std::make_unique<Pane>();
         node->pane->shell = config[L"shell"];
+        if (!pages.empty()) node->pane->directory = page().active->directory;
         if (!startPane(*node->pane)) return {};
         return node;
     }

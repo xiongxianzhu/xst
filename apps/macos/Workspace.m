@@ -513,8 +513,10 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
 }
 - (void)newTab:(id)sender {
     SessionTab *tab = [SessionTab new];
-    tab.directory = NSHomeDirectory();
+    Session *source = _current.active.session;
+    tab.directory = source.workingDirectory ?: source.initialDirectory ?: NSHomeDirectory();
     Terminal *pane = [self newPaneForTab:tab];
+    pane.session.initialDirectory = tab.directory;
     tab.root = pane;
     tab.active = pane;
     [self insertTabAfterCurrent:tab];
@@ -538,6 +540,7 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
         return;
     }
     Terminal *pane = [self newPaneForTab:_current];
+    pane.session.initialDirectory = original.session.workingDirectory ?: original.session.initialDirectory;
     NSSplitView *split = (NSSplitView *)original.superview;
     if (split == _current.root && split.subviews.count == 1) {
         split.vertical = vertical;
