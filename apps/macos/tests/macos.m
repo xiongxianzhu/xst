@@ -367,6 +367,7 @@ static void searchPanelTest(Config *cfg) {
         NSTextField *counter = [ws valueForKey:@"matchCount"];
         NSView *bar = [ws valueForKey:@"searchBar"];
         [ws layoutSubtreeIfNeeded];
+        check(field.focusRingType == NSFocusRingTypeNone, @"搜索输入框聚焦时关闭系统粗边框");
         check(!win.attachedSheet && field.currentEditor == win.firstResponder && first.cols == cols && first.rows == rows &&
               NSContainsRect(ws.bounds, bar.frame) && NSMaxX(bar.frame) >= NSMaxX(ws.bounds)-6 &&
               NSMaxY(bar.frame) >= NSMaxY(ws.bounds)-6, [NSString stringWithFormat:@"右上角搜索栏 %@，窗口 %@，焦点 %@，网格 %d×%d -> %d×%d", NSStringFromRect(bar.frame), NSStringFromRect(ws.bounds), win.firstResponder, cols, rows, first.cols, first.rows]);
@@ -399,12 +400,20 @@ static void searchPanelTest(Config *cfg) {
     return self.useTestMouse ? self.testMouse : super.mouseLocationOutsideOfEventStream;
 }
 @end
-static void pointAtTab(TabHoverTestWindow *win, Workspace *ws, NSButton *button) {
-    win.testMouse = tabCenter(button);
+static void moveTabPointer(TabHoverTestWindow *win, Workspace *ws, NSPoint point) {
+    win.testMouse = point;
     win.useTestMouse = YES;
-    [ws mouseMoved:[NSEvent mouseEventWithType:NSEventTypeMouseMoved location:win.testMouse
+    [ws mouseMoved:[NSEvent mouseEventWithType:NSEventTypeMouseMoved location:point
         modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:win.windowNumber
         context:nil eventNumber:0 clickCount:0 pressure:0]];
+}
+static void pointAtTab(TabHoverTestWindow *win, Workspace *ws, NSButton *button) {
+    moveTabPointer(win, ws, tabCenter(button));
+}
+static NSData *tabIconSnapshot(NSButton *button) {
+    NSBitmapImageRep *rep = [button bitmapImageRepForCachingDisplayInRect:button.bounds];
+    [button cacheDisplayInRect:button.bounds toBitmapImageRep:rep];
+    return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
 }
 static void tabHoverTest(Config *cfg) {
     TabHoverTestWindow *win = [[TabHoverTestWindow alloc] initWithContentRect:NSMakeRect(0, 0, 290, 180)
@@ -412,6 +421,7 @@ static void tabHoverTest(Config *cfg) {
     win.releasedWhenClosed = NO;
     Workspace *ws = [[Workspace alloc] initWithConfig:cfg shell:@"/bin/sh"];
     win.contentView = ws;
+    [win center];
     [NSApp activateIgnoringOtherApps:YES];
     [win makeKeyAndOrderFront:nil];
     check(waitFor(3, ^BOOL { return NSApp.active && win.keyWindow; }), @"悬停测试窗口已激活");
@@ -420,10 +430,19 @@ static void tabHoverTest(Config *cfg) {
     NSScrollView *scroll = [ws valueForKey:@"strip"];
     NSClipView *clip = scroll.contentView;
     NSArray *tabs = [[ws valueForKey:@"tabs"] valueForKey:@"button"];
+    NSButton *close = [tabs[0] valueForKey:@"closeButton"];
+    NSButton *add = [ws valueForKey:@"add"];
     NSResponder *focus = win.firstResponder;
+    NSWindow *other = [[NSWindow alloc] initWithContentRect:win.frame styleMask:NSWindowStyleMaskTitled
+                                                 backing:NSBackingStoreBuffered defer:NO];
+    other.releasedWhenClosed = NO;
     for (NSAppearanceName mode in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
         win.appearance = [NSAppearance appearanceNamed:mode];
         [clip scrollToPoint:NSZeroPoint];
+        NSPoint targetPoint = [win convertPointToScreen:tabCenter(tabs[0])];
+        check(waitFor(3, ^BOOL {
+            return [NSWindow windowNumberAtPoint:targetPoint belowWindowWithWindowNumber:0] == win.windowNumber;
+        }), @"标签栏测试位置未被其他窗口遮挡");
         pointAtTab(win, ws, tabs[0]);
         for (NSNumber *index in @[@0, @1, @0]) {
             NSButton *target = tabs[index.unsignedIntegerValue];
@@ -438,8 +457,27 @@ static void tabHoverTest(Config *cfg) {
                        NSStringFromRect(clip.bounds), NSStringFromPoint(win.testMouse)]);
             }
         }
+        NSData *closeRest = tabIconSnapshot(close);
+        NSData *addRest = tabIconSnapshot(add);
+        pointAtTab(win, ws, close);
+        check(closeRest && ![closeRest isEqual:tabIconSnapshot(close)] &&
+              [addRest isEqual:tabIconSnapshot(add)], @"只有鼠标下的关闭按钮显示圆形底色");
+        pointAtTab(win, ws, tabs[0]);
+        check([closeRest isEqual:tabIconSnapshot(close)], @"鼠标离开关闭按钮时立即清除圆形底色");
+        pointAtTab(win, ws, add);
+        check(close.hidden && ![addRest isEqual:tabIconSnapshot(add)], @"移到加号时只高亮新标签按钮");
+        [other makeKeyAndOrderFront:nil];
+        check(waitFor(3, ^BOOL { return other.keyWindow; }) &&
+              ![[add valueForKey:@"hover"] boolValue], @"其他窗口获得焦点时清除加号的悬停状态");
+        [other orderOut:nil];
+        [win makeKeyAndOrderFront:nil];
+        check(waitFor(3, ^BOOL { return win.keyWindow; }), @"悬停测试窗口重新获得焦点");
+        moveTabPointer(win, ws, NSMakePoint(10, 10));
+        check([addRest isEqual:tabIconSnapshot(add)], @"鼠标离开加号时立即清除圆形底色");
         check(win.firstResponder == focus, @"滚动标签栏保留输入焦点");
     }
+    verifyShellInput(win);
+    [other close];
     [ws stop];
     [win close];
 }
@@ -451,6 +489,7 @@ static void workspaceTest(Config *cfg) {
     win.releasedWhenClosed = NO;
     Workspace *ws = [[Workspace alloc] initWithConfig:cfg shell:([NSFileManager.defaultManager isExecutableFileAtPath:@"/opt/homebrew/bin/fish"] ? @"/opt/homebrew/bin/fish" : @"/bin/sh")];
     win.contentView = ws;
+    [win center];
     [win makeKeyAndOrderFront:nil];
     [ws newTab:nil];
     NSMenu *menu = ws.sessionMenu;

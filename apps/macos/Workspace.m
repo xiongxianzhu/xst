@@ -3,39 +3,20 @@
 #import "Language.h"
 #import "Workspace.h"
 
+static const CGFloat AddTabButtonSize = 32;
+
 // Both tab-strip actions share a circular hover treatment and a larger hit area.
 @interface TabIconButton : NSButton
-@property(nonatomic) BOOL closeIcon;
+@property(nonatomic) BOOL closeIcon, hover;
 @end
-@implementation TabIconButton {
-    NSTrackingArea *_area;
-    BOOL _over;
-}
-- (void)updateTrackingAreas {
-    [super updateTrackingAreas];
-    if (_area)
-        [self removeTrackingArea:_area];
-    _area = [[NSTrackingArea alloc]
-        initWithRect:NSZeroRect
-             options:NSTrackingActiveInActiveApp | NSTrackingMouseEnteredAndExited | NSTrackingInVisibleRect
-               owner:self
-            userInfo:nil];
-    [self addTrackingArea:_area];
-    _over = self.window && NSPointInRect([self convertPoint:self.window.mouseLocationOutsideOfEventStream
-                                                   fromView:nil],
-                                         self.visibleRect);
-    [self setNeedsDisplay:YES];
-}
-- (void)mouseEntered:(NSEvent *)event {
-    _over = YES;
-    [self setNeedsDisplay:YES];
-}
-- (void)mouseExited:(NSEvent *)event {
-    _over = NO;
+@implementation TabIconButton
+- (void)setHover:(BOOL)hover {
+    if (_hover == hover) return;
+    _hover = hover;
     [self setNeedsDisplay:YES];
 }
 - (void)drawRect:(NSRect)dirty {
-    if (_over && NSApp.active) {
+    if (_hover && NSApp.active) {
         CGFloat size = self.closeIcon ? 20 : 28;
         NSRect circle =
             NSMakeRect(NSMidX(self.bounds) - size / 2, NSMidY(self.bounds) - size / 2, size, size);
@@ -51,7 +32,7 @@
 @property(nonatomic, copy) void (^rename)(void);
 @property(nonatomic, copy) void (^drop)(void);
 @property(nonatomic, copy) void (^closeTab)(void);
-@property(nonatomic, strong) NSButton *closeButton;
+@property(nonatomic, strong) TabIconButton *closeButton;
 @property(nonatomic, strong) NSTextField *titleView;
 @property(nonatomic) BOOL current, editing, hover;
 @property(nonatomic) NSRect slot;
@@ -169,6 +150,12 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
     return panes;
 }
 
+static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
+    // A view that does not clip its drawing can have a visibleRect larger than its bounds.
+    NSRect hitRect = NSIntersectionRect(view.bounds, view.visibleRect);
+    return NSPointInRect([view convertPoint:mouse fromView:nil], hitRect);
+}
+
 @interface Workspace () <NSSearchFieldDelegate>
 @end
 @implementation Workspace {
@@ -188,7 +175,7 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
     NSScrollView *_strip;
     SessionTab *_dragTab;
     NSBox *_dropMark;
-    NSButton *_add;
+    TabIconButton *_add;
 }
 - (instancetype)initWithConfig:(Config *)config shell:(NSString *)shell {
     if (!(self = [super initWithFrame:NSMakeRect(0, 0, 840, 480)]))
@@ -207,14 +194,7 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
     _buttons = [NSView new];
     _strip.documentView = _buttons;
     NSClipView *clip = _strip.contentView;
-    [clip addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
-        options:NSTrackingActiveInActiveApp | NSTrackingInVisibleRect | NSTrackingMouseMoved |
-                NSTrackingMouseEnteredAndExited owner:self userInfo:nil]];
     clip.postsBoundsChangedNotifications = YES;
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(tabHoverChanged:)
-        name:NSViewBoundsDidChangeNotification object:clip];
-    for (NSNotificationName name in @[NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification])
-        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(tabHoverChanged:) name:name object:NSApp];
     [self addSubview:_strip];
     _add = [TabIconButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"plus"
                                                     accessibilityDescription:nil]
@@ -222,13 +202,28 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
                                    action:@selector(newTab:)];
     _add.bordered = NO;
     [self addSubview:_add];
+    NSTrackingAreaOptions tracking = NSTrackingActiveInKeyWindow | NSTrackingMouseMoved |
+        NSTrackingMouseEnteredAndExited | NSTrackingEnabledDuringMouseDrag;
+    [clip addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:tracking | NSTrackingInVisibleRect owner:self userInfo:nil]];
+    [_add addTrackingArea:[[NSTrackingArea alloc]
+        initWithRect:NSMakeRect(0, 0, AddTabButtonSize, AddTabButtonSize)
+             options:tracking owner:self userInfo:nil]];
+    NSNotificationCenter *notifications = NSNotificationCenter.defaultCenter;
+    [notifications addObserver:self selector:@selector(tabHoverChanged:)
+        name:NSViewBoundsDidChangeNotification object:clip];
+    for (NSNotificationName name in @[NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification])
+        [notifications addObserver:self selector:@selector(tabHoverChanged:) name:name object:NSApp];
+    for (NSNotificationName name in @[NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
+                                      NSWindowDidMoveNotification, NSWindowDidChangeOcclusionStateNotification])
+        [notifications addObserver:self selector:@selector(tabWindowChanged:) name:name object:nil];
 }
 - (void)layout {
     [super layout];
     CGFloat bar = !_strip || _strip.hidden ? 0 : 38;
     _body.frame = NSMakeRect(0, 0, self.bounds.size.width, MAX(0, self.bounds.size.height - bar));
     _strip.frame = NSMakeRect(0, NSMaxY(_body.frame), MAX(0, self.bounds.size.width - 42), bar);
-    _add.frame = NSMakeRect(NSMaxX(_strip.frame) + 3, NSMaxY(_body.frame) + 3, 32, 32);
+    _add.frame = NSMakeRect(NSMaxX(_strip.frame) + 3, NSMaxY(_body.frame) + 3, AddTabButtonSize, AddTabButtonSize);
     [self layoutTabFrames];
     _current.root.frame = _body.bounds;
     [self layoutSearchBar];
@@ -244,6 +239,7 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
         if (_strip && !_strip.hidden) {
             _strip.hidden = YES;
             _add.hidden = YES;
+            [self syncTabHover];
             [self setNeedsLayout:YES];
         }
         [self layoutSubtreeIfNeeded];
@@ -277,7 +273,7 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
                                                     action:@selector(closeFromButton:)];
             b.closeButton.bordered = NO;
             b.closeButton.hidden = YES;
-            ((TabIconButton *)b.closeButton).closeIcon = YES;
+            b.closeButton.closeIcon = YES;
             b.closeButton.image = [b.closeButton.image
                 imageWithSymbolConfiguration:[NSImageSymbolConfiguration
                                                  configurationWithPointSize:10
@@ -330,20 +326,38 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
         [_buttons scrollRectToVisible:_current.button.frame];
 }
 - (void)syncTabHover {
+    // Both buttons and the tab background use the same pointer position.
+    NSWindow *window = self.window;
+    NSPoint mouse = NSZeroPoint;
     TabButton *hovered = nil;
-    if (self.window && NSApp.active && !_strip.hidden) {
-        NSPoint mouse = self.window.mouseLocationOutsideOfEventStream;
-        NSPoint point = [_buttons convertPoint:mouse fromView:nil];
-        if (NSPointInRect(point, _buttons.visibleRect)) {
+    BOOL overAdd = NO;
+    if (_strip && !_strip.hidden && NSApp.active && window.keyWindow && window.visible && !window.attachedSheet) {
+        mouse = window.mouseLocationOutsideOfEventStream;
+        overAdd = PointerInVisibleRect(_add, mouse);
+        if (!overAdd && PointerInVisibleRect(_buttons, mouse)) {
             NSView *hit = [_buttons hitTest:[_buttons.superview convertPoint:mouse fromView:nil]];
             while (hit && hit != _buttons && ![hit isKindOfClass:TabButton.class])
                 hit = hit.superview;
             if ([hit isKindOfClass:TabButton.class]) hovered = (TabButton *)hit;
         }
+        if ((overAdd || hovered) && [NSWindow windowNumberAtPoint:[window convertPointToScreen:mouse]
+                                     belowWindowWithWindowNumber:0] != window.windowNumber) {
+            overAdd = NO;
+            hovered = nil;
+        }
     }
-    for (SessionTab *tab in _tabs) tab.button.hover = (tab.button == hovered);
+    _add.hover = overAdd;
+    for (SessionTab *tab in _tabs) {
+        TabButton *button = tab.button;
+        button.hover = (button == hovered);
+        TabIconButton *close = button.closeButton;
+        close.hover = button.hover && !close.hidden && PointerInVisibleRect(close, mouse);
+    }
 }
 - (void)tabHoverChanged:(NSNotification *)note { [self syncTabHover]; }
+- (void)tabWindowChanged:(NSNotification *)note {
+    if (note.object == self.window) [self syncTabHover];
+}
 - (void)mouseEntered:(NSEvent *)event { [self syncTabHover]; }
 - (void)mouseExited:(NSEvent *)event { [self syncTabHover]; }
 - (void)mouseMoved:(NSEvent *)event { [self syncTabHover]; }
@@ -584,6 +598,7 @@ static NSArray<Terminal *> *Leaves(NSView *node) {
         _searchBar.fillColor = NSColor.controlBackgroundColor;
         _searchBar.contentViewMargins = NSMakeSize(0, 0);
         _searchField = [NSSearchField new];
+        _searchField.focusRingType = NSFocusRingTypeNone;
         _searchField.placeholderString = XText(@"搜索输出", @"Find in output");
         [_searchField setAccessibilityLabel:_searchField.placeholderString];
         _searchField.delegate = self;
