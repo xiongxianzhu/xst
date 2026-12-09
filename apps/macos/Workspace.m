@@ -916,11 +916,11 @@ static void ReclaimClosedSessions(void) {
     NSView *sibling = parent.subviews[parent.subviews[0] == pane ? 1 : 0];
     Terminal *target = tab.active == pane ? Leaves(sibling).firstObject : tab.active;
     NSWindow *window = tab == _current ? self.window : nil;
-    if (tab.root == parent && [sibling isKindOfClass:Terminal.class]) {
-        // Keep the surviving input client and its Metal surface attached throughout the merge.
-        tab.active = (Terminal *)sibling;
-        window.initialFirstResponder = sibling;
-        [window makeFirstResponder:sibling];
+    if (tab.root == parent) {
+        // Keep the surviving terminal views and their Metal surfaces attached as the split expands.
+        tab.active = target;
+        window.initialFirstResponder = target;
+        [window makeFirstResponder:target];
         [self stopPane:pane];
         [pane removeFromSuperview];
         [parent adjustSubviews];

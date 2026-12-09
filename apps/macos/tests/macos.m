@@ -835,6 +835,50 @@ static void restartPromptTest(void) {
                                                            @"Contents/MacOS/xst-settings"]];
 }
 @end
+static void closeRootSplitTest(NSWindow *win, Config *cfg) {
+    NSString *appearance = cfg.values[@"appearance"];
+    NSSize originalSize = [win contentRectForFrameRect:win.frame].size;
+    for (NSString *mode in @[@"dark", @"light"]) {
+        BOOL compact = [mode isEqual:@"light"];
+        [cfg setValueAt:@[@"appearance"] value:mode];
+        if (compact) [win setContentSize:NSMakeSize(290, 182)];
+        [win.contentView layoutSubtreeIfNeeded];
+        NSMenu *menu = NSApp.mainMenu;
+        Terminal *left = (Terminal *)win.firstResponder;
+        shortcut(menu, win, @"D", NSEventModifierFlagCommand | NSEventModifierFlagShift, 2);
+        Terminal *bottom = (Terminal *)win.firstResponder;
+        [win makeFirstResponder:left];
+        shortcut(menu, win, @"d", NSEventModifierFlagCommand, 2);
+        Terminal *right = (Terminal *)win.firstResponder;
+        NSSplitView *top = (NSSplitView *)left.superview;
+        NSSplitView *root = (NSSplitView *)bottom.superview;
+        check([top isKindOfClass:NSSplitView.class] && top.vertical && top == right.superview &&
+              [root isKindOfClass:NSSplitView.class] && !root.vertical &&
+              root.subviews.firstObject == top && root.subviews.lastObject == bottom &&
+              [win makeFirstResponder:bottom] && win.firstResponder == bottom, @"上方两个分屏、下方通栏并聚焦底部");
+        verifyShellInput(win);
+        CGFloat topHeight = NSHeight(left.bounds);
+        if (compact) {
+            committed(bottom, @" exit");
+            returnKey(bottom);
+        } else {
+            shortcut(menu, win, @"w", NSEventModifierFlagCommand, 13);
+        }
+        check(waitFor(3, ^BOOL {
+            return !bottom.window && left.window == win && right.window == win &&
+                   NSHeight(left.visibleRect) > topHeight && NSHeight(right.visibleRect) > topHeight &&
+                   [left valueForKey:@"pixels"] && [right valueForKey:@"pixels"] &&
+                   win.firstResponder == left && [left valueForKey:@"caret"];
+        }), @"关闭底部分屏后左右终端填满窗口并恢复绘制和光标");
+        verifyShellInput(win);
+        check([win makeFirstResponder:right] && win.firstResponder == right, @"右侧分屏可获得键盘焦点");
+        verifyShellInput(win);
+        shortcut(menu, win, @"w", NSEventModifierFlagCommand, 13);
+        check(win.firstResponder == left && !right.window, @"再次关闭分屏后恢复到左侧终端");
+    }
+    [win setContentSize:originalSize];
+    [cfg setValueAt:@[@"appearance"] value:appearance];
+}
 static void dockTest(Config *cfg) {
     App *app = [[FixtureApp alloc] initWithConfig:cfg];
     [app applicationDidFinishLaunching:[NSNotification
@@ -957,6 +1001,7 @@ static void dockTest(Config *cfg) {
         return [survivor valueForKey:@"renderer"] && [survivor valueForKey:@"caret"] != nil;
     }), @"剩余终端已绘制光标");
     verifyShellInput(second);
+    closeRootSplitTest(second, cfg);
     NSRect original = second.frame;
     NSPoint top = NSMakePoint(NSWidth(second.frame) / 2, NSMaxY(second.contentLayoutRect) + 8);
     tabMouse(second, NSEventTypeLeftMouseDown, top, 2);
