@@ -42,7 +42,8 @@ NSString *XDefaultShell(void) {
 - (NSString *)start:(NSString *)shell cols:(int)cols rows:(int)rows {
     _shell = [shell copy];
     NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
-    env[@"TERM"] = @"xst";
+    // Privileged programs and SSH hosts need a terminal type in their own database.
+    env[@"TERM"] = @"xterm-256color";
     env[@"COLORTERM"] = @"truecolor";
     env[@"SHELL"] = shell;
     env[@"TERM_PROGRAM"] = @"xst";
@@ -50,9 +51,6 @@ NSString *XDefaultShell(void) {
         [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"dev";
     if (!env[@"LANG"])
         env[@"LANG"] = @"en_US.UTF-8";
-    NSString *ti = [NSBundle.mainBundle pathForResource:@"terminfo" ofType:nil];
-    if (ti)
-        env[@"TERMINFO"] = ti;
     char **envp = calloc(env.count + 1, sizeof(char *));
     NSUInteger i = 0;
     for (NSString *k in env)

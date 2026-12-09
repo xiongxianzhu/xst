@@ -6,7 +6,8 @@ case "$mode" in build|run|dmg|pkg) ;; *) echo '用法：scripts/macos.sh [build|
 cargo build --locked --release
 bundle="$PWD/build/xst.app"
 contents="$bundle/Contents"
-mkdir -p "$contents/MacOS" "$contents/Resources/terminfo" build/xst.iconset
+mkdir -p "$contents/MacOS" "$contents/Resources" build/xst.iconset
+rm -rf "$contents/Resources/terminfo"
 cp apps/macos/Info.plist "$contents/Info.plist"
 if [[ -n "${XST_RELEASE_REPOSITORY:-}" ]]; then
   [[ "$XST_RELEASE_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || { echo '更新仓库应为 owner/repo' >&2; exit 2; }
@@ -46,7 +47,6 @@ for scale in 1 2; do
   sips -s format png -z "$((18*scale))" "$((18*scale))" assets/MenuPromptTemplate.svg \
     --out "$contents/Resources/MenuPromptTemplate${suffix}.png" >/dev/null
 done
-tic -o "$contents/Resources/terminfo" apps/macos/xst.terminfo
 xcrun clang -Icrates/xst-core/include -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 \
   apps/macos/{main,App,Config,Language,Session,SettingsProcess,Shortcuts,Terminal,Updates,Wallpaper,Workspace,XSTWindow}.m target/release/libxst_core.a -framework MetalKit -framework Metal -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa \
   -framework QuartzCore -framework CoreText -framework CoreGraphics -o "$contents/MacOS/xst"

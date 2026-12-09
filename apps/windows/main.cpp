@@ -1342,7 +1342,7 @@ static HWND newWindow() {
 int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     instance = h;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    SetEnvironmentVariableW(L"TERM", L"xst");
+    SetEnvironmentVariableW(L"TERM", L"xterm-256color");
     SetEnvironmentVariableW(L"TERM_PROGRAM", L"xst");
     SetEnvironmentVariableW(L"COLORTERM", L"truecolor");
     if (FAILED(OleInitialize(nullptr)))

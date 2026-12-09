@@ -210,21 +210,25 @@ static void shellTest(NSString *path, Config *config, NSURL *dir) {
     if ([path isEqual:@"/bin/zsh"]) {
         NSURL *fixture = [dir URLByAppendingPathComponent:@"fullscreen.txt"];
         [@"FULLSCREEN-CONTENT\n" writeToURL:fixture atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        for (NSString *program in @[@"/usr/bin/less -+F -+X", @"/usr/bin/vim -Nu NONE -i NONE -n -R"]) {
+        NSArray<NSArray<NSString *> *> *programs = @[
+            @[ [NSString stringWithFormat:@"/usr/bin/less -+F -+X '%@'", fixture.path], @"FULLSCREEN-CONTENT", @"q" ],
+            @[ [NSString stringWithFormat:@"/usr/bin/vim -Nu NONE -i NONE -n -R '%@'", fixture.path], @"FULLSCREEN-CONTENT", @":q!\r" ],
+            @[ @"/usr/bin/top -n 2 -s 1", @"Processes:", @"q" ],
+        ];
+        for (NSArray<NSString *> *program in programs) {
             [raw setLength:0];
-            committed(term, [NSString stringWithFormat:@" %@ '%@'", program, fixture.path]);
+            committed(term, [@" " stringByAppendingString:program[0]]);
             returnKey(term);
             NSData *enter = [@"\033[?1049h" dataUsingEncoding:NSUTF8StringEncoding];
             check(waitFor(6, ^BOOL {
                 return [raw rangeOfData:enter options:0 range:NSMakeRange(0, raw.length)].location != NSNotFound &&
-                       [term findText:@"FULLSCREEN-CONTENT" backward:YES];
-            }), [program stringByAppendingString:@" 使用备用屏显示文件"]);
-            NSString *quit = [program containsString:@"vim"] ? @":q!\r" : @"q";
-            [session send:[quit dataUsingEncoding:NSUTF8StringEncoding]];
+                       [term findText:program[1] backward:YES];
+            }), [program[0] stringByAppendingString:@" 使用备用屏显示内容"]);
+            committed(term, program[2]);
             NSData *leave = [@"\033[?1049l" dataUsingEncoding:NSUTF8StringEncoding];
             check(waitFor(4, ^BOOL {
                 return [raw rangeOfData:leave options:0 range:NSMakeRange(0, raw.length)].location != NSNotFound;
-            }) && ![term findText:@"FULLSCREEN-CONTENT" backward:YES], @"退出后主屏历史不含全屏文件内容");
+            }) && ![term findText:program[1] backward:YES], [program[0] stringByAppendingString:@" 退出后恢复主屏"]);
         }
     }
     NSString *command = @" printf '%s\\n' '";

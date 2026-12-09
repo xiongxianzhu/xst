@@ -51,7 +51,7 @@ function Invoke-Action([int]$id) {
     Start-Sleep -Milliseconds 250
 }
 function Record-Shell([string]$name) {
-    Send-Command ('[IO.File]::WriteAllText(''{0}'', "$PID $([Console]::WindowWidth) $([Console]::WindowHeight)")' -f (Join-Path $runDir $name).Replace("'","''"))
+    Send-Command ('[IO.File]::WriteAllText(''{0}'', "$PID $([Console]::WindowWidth) $([Console]::WindowHeight) $env:TERM")' -f (Join-Path $runDir $name).Replace("'","''"))
     $path = Join-Path $runDir $name
     for ($i=0; $i -lt 150; $i++) {
         if ((Test-Path -LiteralPath $path) -and (Get-Item -LiteralPath $path).Length) {
@@ -71,6 +71,7 @@ try {
     Start-Sleep -Milliseconds 600
     if (!$handle) { throw '未找到终端窗口' }
     $first=Record-Shell 'first'
+    if ($first[3] -ne 'xterm-256color') { throw 'Shell 未收到 xterm-256color' }
     Send-Command 'Start-Sleep -Seconds 30'
     Start-Sleep -Milliseconds 200
     [XstTestWindow]::SendMessage($handle,0x102,[IntPtr]3,[IntPtr]::Zero) | Out-Null
