@@ -46,6 +46,9 @@ static void returnKey(Terminal *t) { [t doCommandBySelector:@selector(insertNewl
 @interface ReleaseFixture : NSURLProtocol
 @end
 static NSString *releaseTag;
+static BOOL releaseHasAssets;
+static NSString *const ArmUpdateHash = @"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+static NSString *const IntelUpdateHash = @"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 @implementation ReleaseFixture
 + (BOOL)canInitWithRequest:(NSURLRequest *)request {
     return YES;
@@ -61,10 +64,12 @@ static NSString *releaseTag;
                                                  userInfo:nil]];
         return;
     }
-    NSData *json =
-        [NSJSONSerialization dataWithJSONObject:@{@"version" : releaseTag, @"notes" : @"release notes"}
-                                        options:0
-                                          error:nil];
+    NSMutableDictionary *manifest = [@{@"version" : releaseTag, @"notes" : @"release notes"} mutableCopy];
+    if (releaseHasAssets) {
+        manifest[@"macos_arm64"] = @{@"file" : @"xst-0.2.0-arm64.dmg", @"sha256" : ArmUpdateHash};
+        manifest[@"macos_x86_64"] = @{@"file" : @"xst-0.2.0-x86_64.dmg", @"sha256" : IntelUpdateHash};
+    }
+    NSData *json = [NSJSONSerialization dataWithJSONObject:manifest options:0 error:nil];
     BOOL fallback = [self.request.HTTPMethod isEqual:@"HEAD"];
     NSString *expected = fallback ? @"/example/xst/releases/latest" : @"/example/xst/releases/latest/download/latest.json";
     check([self.request.URL.host isEqual:@"github.com"] && [self.request.URL.path isEqual:expected], @"更新请求地址");
@@ -116,11 +121,18 @@ static void updateTests(void) {
                 [u.releasePage.absoluteString isEqual:@"https://github.com/example/xst/releases/tag/v0.2.0"],
                 @"稳定版下载页");
     }
+#if defined(__x86_64__)
+    NSString *key = @"xst.update.x86_64.example/xst";
+    NSString *expectedHash = IntelUpdateHash;
+#else
     NSString *key = @"xst.update.example/xst";
+    NSString *expectedHash = ArmUpdateHash;
+#endif
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     id previous = [defaults objectForKey:key];
     [defaults removeObjectForKey:key];
     releaseTag = @"0.2.0";
+    releaseHasAssets = YES;
     UpdateProbe *autoProbe = [[UpdateProbe alloc] initWithRepository:@"example/xst" version:@"0.1.0" session:network];
     [autoProbe startMonitoring];
     check(waitFor(8, ^BOOL { return [autoProbe.availableTag isEqual:@"v0.2.0"]; }) && !autoProbe.result,
@@ -128,12 +140,15 @@ static void updateTests(void) {
     [autoProbe stopMonitoring];
     NSMutableDictionary *state = [[defaults dictionaryForKey:key] mutableCopy];
     check([state[@"next"] timeIntervalSinceNow] > 86390, @"成功后 24 小时再查");
+    check([state[@"sha256"] isEqual:expectedHash], @"更新识别当前架构的安装包校验值");
     state[@"ignored"] = @"v0.2.0";
     [defaults setObject:state forKey:key];
     [autoProbe startMonitoring];
     check(!autoProbe.availableTag, @"重启后保留忽略版本");
+    releaseHasAssets = NO;
     [autoProbe check];
     check(waitFor(2, ^BOOL { return [autoProbe.result isEqual:@"发现新版本 v0.2.0"]; }), @"手动检查不受间隔与忽略限制");
+    check(![defaults dictionaryForKey:key][@"sha256"], @"更新清单缺失对应安装包时清除旧校验值");
     [autoProbe stopMonitoring];
     if (previous) [defaults setObject:previous forKey:key]; else [defaults removeObjectForKey:key];
     [network finishTasksAndInvalidate];

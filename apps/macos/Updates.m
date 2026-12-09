@@ -3,6 +3,19 @@
 #import <errno.h>
 #import <fcntl.h>
 #import <unistd.h>
+
+#if defined(__x86_64__)
+static NSString *const UpdateArchitecture = @"x86_64";
+static NSString *const UpdateStatePrefix = @"xst.update.x86_64.";
+#else
+static NSString *const UpdateArchitecture = @"arm64";
+static NSString *const UpdateStatePrefix = @"xst.update.";
+#endif
+
+static NSString *UpdateFileName(NSString *version) {
+    return [NSString stringWithFormat:@"xst-%@-%@.dmg", version, UpdateArchitecture];
+}
+
 static NSArray *Parts(NSString *s) {
     if (![s isKindOfClass:NSString.class])
         return nil;
@@ -115,7 +128,7 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
 - (void)wake:(NSNotification *)note { [self checkIfDue]; }
 - (void)startMonitoring {
     if (_monitoring || !_repo.length) return;
-    _stateKey = [@"xst.update." stringByAppendingString:_repo];
+    _stateKey = [UpdateStatePrefix stringByAppendingString:_repo];
     _state = [[NSUserDefaults.standardUserDefaults dictionaryForKey:_stateKey] mutableCopy] ?: [NSMutableDictionary dictionary];
     _monitoring = YES;
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(wake:)
@@ -256,7 +269,7 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
 - (void)downloadTag:(NSString *)tag hash:(NSString *)hash page:(NSURL *)page {
     if (_transferTag) return;
     NSString *version = [tag substringFromIndex:1];
-    NSString *file = [NSString stringWithFormat:@"xst-%@-arm64.dmg", version];
+    NSString *file = UpdateFileName(version);
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://github.com/%@/releases/download/%@/%@", _repo, tag, file]];
     if (!_network) _network = NSURLSession.sharedSession;
     _transferTag = tag;
@@ -399,11 +412,12 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
                                                                       (long)status]];
                       return;
                   }
-                  NSDictionary *asset = [result[@"macos_arm64"] isKindOfClass:NSDictionary.class] ? result[@"macos_arm64"] : nil;
+                  id entry = result[[@"macos_" stringByAppendingString:UpdateArchitecture]];
+                  NSDictionary *asset = [entry isKindOfClass:NSDictionary.class] ? entry : nil;
                   NSString *sha = asset[@"sha256"];
                   NSString *v = result[@"version"];
                   NSString *bare = Parts(v) && [v hasPrefix:@"v"] ? [v substringFromIndex:1] : v;
-                  NSString *expected = [NSString stringWithFormat:@"xst-%@-arm64.dmg", bare];
+                  NSString *expected = UpdateFileName(bare);
                   if ([asset[@"file"] isEqual:expected] && [sha isKindOfClass:NSString.class] && sha.length == 64 &&
                       [sha rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"] invertedSet]].location == NSNotFound)
                       self->_state[@"sha256"] = sha.lowercaseString;

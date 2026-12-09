@@ -4,7 +4,7 @@
   <p>Super Terminal · 共享 Rust 终端内核，原生 macOS 和 Windows 客户端。</p>
   <p>
     <img src="https://img.shields.io/badge/macOS-14%2B-343A40?style=for-the-badge&amp;logo=apple&amp;logoColor=white" alt="macOS 14 及以上">
-    <img src="https://img.shields.io/badge/Apple_Silicon-arm64-526476?style=for-the-badge" alt="Apple Silicon · arm64">
+    <img src="https://img.shields.io/badge/macOS-arm64_%2B_x86__64-526476?style=for-the-badge" alt="Apple Silicon · arm64 和 Intel · x86_64">
     <img src="https://img.shields.io/badge/Windows_11-x64-426789?style=for-the-badge" alt="Windows 11 x64">
     <img src="https://img.shields.io/badge/Rust-2024_Edition-995737?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="Rust 2024 Edition">
   </p>
@@ -34,7 +34,7 @@
 
 ## 快速开始
 
-**安装**　打开 ARM64 DMG，将 xst 拖入「应用程序」。适用于 macOS 14 及以上的 Apple Silicon Mac。
+**安装**　适用于 macOS 14 及以上。Apple Silicon Mac 下载 `-arm64.dmg`，Intel Mac 下载 `-x86_64.dmg`。打开 DMG，将 xst 拖入「应用程序」。
 
 **使用**　⌘T 新建标签，⌘D 左右分屏，⇧⌘D 上下分屏。按 ⌘, 打开设置，可切换 zsh、fish 或修改键位。
 
@@ -45,6 +45,8 @@
 ```bash
 ./scripts/macos.sh
 ```
+
+在 Apple Silicon 上打包 Intel DMG 时，先运行 `rustup target add x86_64-apple-darwin`，再运行 `./scripts/macos.sh dmg x86_64`。
 
 **Windows 11 x64**　安装 MSVC C++ 桌面开发工具、Windows 11 SDK、Rust MSVC 工具链和 [Windows App Runtime 2.7 x64](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/downloads)。首次构建会从 NuGet 下载带校验和的编译依赖并生成 C++/WinRT 头文件，在 PowerShell 中执行 `./scripts/windows.ps1 run`。单独构建使用 `build`，产物为 `build/windows/xst.exe`。运行该程序需要 x64 Microsoft Visual C++ 运行库和 Windows App Runtime 2.7。
 
@@ -60,7 +62,7 @@ Windows 可用 Ctrl+, 或终端右键菜单打开设置。默认使用 Ctrl+Shif
 
 ## 手动发布 macOS
 
-推送稳定版标签后，通常由 Actions 自动发布。若 Windows 检查阻断发布，待该标签的两项 macOS 检查通过后，可在仓库根目录使用 Python 3 单独发布 DMG：
+推送稳定版标签后，Actions 会发布两种架构的 DMG。若 Windows 检查阻断发布，待该标签的 macOS 检查通过后，可在仓库根目录使用 Python 3 单独发布 macOS 安装包：
 
 ```bash
 python3 scripts/publish-macos.py v0.1.30 --dry-run

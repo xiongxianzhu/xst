@@ -25,7 +25,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: macos-arm64
+          pattern: macos-*
+          merge-multiple: true
           path: release
       - name: Publish verified DMG, checksum and update manifest
         working-directory: release
@@ -34,8 +35,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          dmg="xst-${TAG#v}-arm64.dmg"
-          shasum -a 256 -c "$dmg.sha256"
+          arm64="xst-${TAG#v}-arm64.dmg"
+          intel="xst-${TAG#v}-x86_64.dmg"
+          shasum -a 256 -c "$arm64.sha256" "$intel.sha256"
           if draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft'); then
             if [[ "$draft" != true ]]; then
               echo "::notice::Release $TAG is already published"
@@ -44,6 +46,9 @@ jobs:
           else
             gh release create "$TAG" --verify-tag --draft --title "xst $TAG" --generate-notes
           fi
-          gh release view "$TAG" --json body | jq --arg version "${TAG#v}" --arg dmg "$dmg" --arg sha "$(awk '{print $1}' "$dmg.sha256")" '{version: $version, notes: (.body // ""), macos_arm64: {file: $dmg, sha256: $sha}}' > latest.json
-          gh release upload "$TAG" "$dmg" "$dmg.sha256" latest.json --clobber
+          gh release view "$TAG" --json body | jq --arg version "${TAG#v}" \
+            --arg arm64 "$arm64" --arg arm64_sha "$(awk '{print $1}' "$arm64.sha256")" \
+            --arg intel "$intel" --arg intel_sha "$(awk '{print $1}' "$intel.sha256")" \
+            '{version: $version, notes: (.body // ""), macos_arm64: {file: $arm64, sha256: $arm64_sha}, macos_x86_64: {file: $intel, sha256: $intel_sha}}' > latest.json
+          gh release upload "$TAG" "$arm64" "$arm64.sha256" "$intel" "$intel.sha256" latest.json --clobber
           gh release edit "$TAG" --draft=false

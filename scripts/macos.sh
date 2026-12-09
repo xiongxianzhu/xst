@@ -2,8 +2,21 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mode=${1:-run}
-case "$mode" in build|run|dmg|pkg) ;; *) echo '用法：scripts/macos.sh [build|run|dmg|pkg]' >&2; exit 2;; esac
-cargo build --locked --release
+case "$mode" in build|run|dmg|pkg) ;; *) echo '用法：scripts/macos.sh [build|run|dmg|pkg] [arm64|x86_64]' >&2; exit 2;; esac
+case "${2:-}" in
+  arm64) target=aarch64-apple-darwin ;;
+  x86_64) target=x86_64-apple-darwin ;;
+  '') target= ;;
+  *) echo 'macOS 架构应为 arm64 或 x86_64' >&2; exit 2 ;;
+esac
+if [[ -n "$target" ]]; then
+  cargo build --locked --release --target "$target"
+  core="target/$target/release/libxst_core.a"
+else
+  cargo build --locked --release
+  core=target/release/libxst_core.a
+fi
+arch=$(lipo -archs "$core")
 bundle="$PWD/build/xst.app"
 contents="$bundle/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources" build/xst.iconset
@@ -50,18 +63,18 @@ for scale in 1 2; do
   sips -s format png -z "$((18*scale))" "$((18*scale))" assets/MenuPromptTemplate.svg \
     --out "$contents/Resources/MenuPromptTemplate${suffix}.png" >/dev/null
 done
-xcrun clang -Icrates/xst-core/include -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 \
-  apps/macos/{main,App,Config,Language,Session,SettingsProcess,Shortcuts,Terminal,Updates,Wallpaper,Workspace,XSTWindow}.m target/release/libxst_core.a -framework MetalKit -framework Metal -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa \
+xcrun clang -arch "$arch" -Icrates/xst-core/include -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 \
+  apps/macos/{main,App,Config,Language,Session,SettingsProcess,Shortcuts,Terminal,Updates,Wallpaper,Workspace,XSTWindow}.m "$core" -framework MetalKit -framework Metal -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa \
   -framework QuartzCore -framework CoreText -framework CoreGraphics -o "$contents/MacOS/xst"
 helper="$contents/Helpers/xst-settings.app"
 mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
 cp "$contents/Info.plist" "$helper/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier com.quwei.xst.settings' -c 'Set :CFBundleExecutable xst-settings' -c 'Set :CFBundleName xst Settings' -c 'Delete :CFBundleIconFile' -c 'Add :LSUIElement bool true' "$helper/Contents/Info.plist"
 cp "$contents"/Resources/MenuPromptTemplate*.png "$helper/Contents/Resources/"
-xcrun clang -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 -Iapps/macos \
+xcrun clang -arch "$arch" -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 -Iapps/macos \
   apps/macos/settings-helper/main.m apps/macos/{Settings,Config,Language,Shortcuts,Session,Wallpaper,XSTWindow}.m \
   -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa -framework CoreText -framework QuartzCore -o "$helper/Contents/MacOS/xst-settings"
-xcrun clang -fobjc-arc -O2 -mmacosx-version-min=14.0 apps/macos/install-update.m \
+xcrun clang -arch "$arch" -fobjc-arc -O2 -mmacosx-version-min=14.0 apps/macos/install-update.m \
   -framework Foundation -framework Security -o "$contents/Helpers/xst-install"
 codesign --force --sign - "$contents/Helpers/xst-install"
 codesign --force --sign - "$helper"
@@ -73,7 +86,6 @@ if [[ $mode == pkg ]]; then python3 scripts/package-macos.py "$bundle"; fi
 
 if [[ $mode == dmg ]]; then
   version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$contents/Info.plist")
-  arch=$(lipo -archs "$contents/MacOS/xst")
   stage=$(mktemp -d "$PWD/build/.dmg.XXXXXX")
   trap 'rm -rf "$stage"' EXIT
   mkdir "$stage/payload"

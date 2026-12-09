@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""从指定稳定版标签的 GitHub Actions 产物发布 macOS ARM64 安装包。"""
+"""从指定稳定版标签的 GitHub Actions 产物发布 macOS 安装包。"""
 import argparse
 import hashlib
 import io
@@ -15,6 +15,7 @@ import zipfile
 
 REPO = "xiongxianzhu/xst"
 API = f"https://api.github.com/repos/{REPO}"
+ARCHITECTURES = ("arm64", "x86_64")
 
 
 class Redirect(urllib.request.HTTPRedirectHandler):
@@ -62,7 +63,11 @@ class GitHub:
                 return
 
 
-def release_files(gh, tag, name):
+def dmg_name(tag, arch):
+    return f"xst-{tag[1:]}-{arch}.dmg"
+
+
+def release_files(gh, tag):
     sha = gh.request(f"{API}/commits/{tag}")["sha"]
     runs = gh.pages(f"actions/workflows/release.yml/runs?event=push&head_sha={sha}", "workflow_runs")
     run = next((r for r in runs if r["head_branch"] == tag and r["head_sha"] == sha), None)
@@ -70,28 +75,48 @@ def release_files(gh, tag, name):
         raise ValueError("请先推送标签，并等待该标签的 Release 工作流结束。")
     path = f"actions/runs/{run['id']}"
     jobs = {j["name"]: j["conclusion"] for j in gh.pages(path + "/jobs", "jobs")}
-    for job in ("verify / macOS arm64 DMG", "verify / Rust core (macos-15)"):
+    arches = ARCHITECTURES if "verify / macOS x86_64 DMG" in jobs else ("arm64",)
+    required_jobs = ["verify / Rust core (macos-15)"]
+    required_jobs.extend(f"verify / macOS {arch} DMG" for arch in arches)
+    for job in required_jobs:
         if jobs.get(job) != "success":
             raise ValueError(f"macOS 检查未通过：{job}")
-    artifacts = gh.pages(path + "/artifacts", "artifacts")
-    artifact = next((a for a in artifacts if a["name"] == "macos-arm64" and not a["expired"]), None)
-    if not artifact:
-        raise ValueError("macos-arm64 产物不存在或已过期，请重新运行标签工作流。")
-    with zipfile.ZipFile(io.BytesIO(gh.request(artifact["archive_download_url"], binary=True))) as archive:
-        files = {n: archive.read(n) for n in (name, name + ".sha256")}
+    artifacts = {a["name"]: a for a in gh.pages(path + "/artifacts", "artifacts") if not a["expired"]}
+    files = {}
+    for arch in arches:
+        artifact = artifacts.get(f"macos-{arch}")
+        if not artifact:
+            raise ValueError(f"macos-{arch} 产物不存在或已过期，请重新运行标签工作流。")
+        name = dmg_name(tag, arch)
+        with zipfile.ZipFile(io.BytesIO(gh.request(artifact["archive_download_url"], binary=True))) as archive:
+            for filename in (name, name + ".sha256"):
+                files[filename] = archive.read(filename)
     print(run["html_url"])
     return files
 
 
-def verify(files, tag, name):
-    digest = hashlib.sha256(files[name]).hexdigest()
-    if files[name + ".sha256"].decode().split() != [digest, name]:
-        raise ValueError("DMG 与 SHA-256 校验文件不一致")
+def verify(files, tag):
+    installers = {}
+    expected = set()
+    for arch in ARCHITECTURES:
+        name = dmg_name(tag, arch)
+        checksum = name + ".sha256"
+        if arch == "x86_64" and name not in files and checksum not in files:
+            continue
+        expected.update((name, checksum))
+        digest = hashlib.sha256(files[name]).hexdigest()
+        if files[checksum].decode().split() != [digest, name]:
+            raise ValueError(f"{name} 与 SHA-256 校验文件不一致")
+        installers[f"macos_{arch}"] = {"file": name, "sha256": digest}
     if "latest.json" in files:
+        expected.add("latest.json")
         manifest = json.loads(files["latest.json"])
-        if manifest["version"] != tag[1:] or manifest["macos_arm64"] != {"file": name, "sha256": digest}:
+        manifest_installers = {key: value for key, value in manifest.items() if key.startswith("macos_")}
+        if manifest["version"] != tag[1:] or manifest_installers != installers:
             raise ValueError("更新清单与 DMG 不一致")
-    return digest
+    if set(files) != expected:
+        raise ValueError("附件与预期不符")
+    return installers
 
 
 def main():
@@ -103,20 +128,18 @@ def main():
     tag = args.tag
     if not re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", tag):
         parser.error("标签格式应为 v主.次.修订")
-    name = f"xst-{tag[1:]}-arm64.dmg"
-    expected = {name, name + ".sha256", "latest.json"}
     gh = GitHub()
     release = next((r for r in gh.pages("releases") if r["tag_name"] == tag), None)
     if release and not release["draft"]:
         assets = {a["name"]: a for a in release["assets"]}
-        if set(assets) != expected:
-            raise ValueError("已公开版本的附件与预期不符，已停止。")
+        if "latest.json" not in assets:
+            raise ValueError("已公开版本缺少更新清单，已停止。")
         files = {n: gh.request(a["url"], binary=True) for n, a in assets.items()}
-        print("已公开，校验通过：", verify(files, tag, name), release["html_url"])
+        print("已公开，校验通过：", verify(files, tag), release["html_url"])
         return
 
-    files = release_files(gh, tag, name)
-    digest = verify(files, tag, name)
+    files = release_files(gh, tag)
+    installers = verify(files, tag)
     if release:
         notes = release["body"] or ""
     elif args.notes_file:
@@ -124,17 +147,19 @@ def main():
     else:
         notes = gh.request(API + "/releases/generate-notes",
                            json.dumps({"tag_name": tag}).encode())["body"]
-    files["latest.json"] = json.dumps({"version": tag[1:], "notes": notes,
-        "macos_arm64": {"file": name, "sha256": digest}}, ensure_ascii=False, indent=2).encode()
-    verify(files, tag, name)
-    print("附件：", ", ".join(files), "\nSHA-256：", digest)
+    files["latest.json"] = json.dumps({"version": tag[1:], "notes": notes, **installers},
+                                     ensure_ascii=False, indent=2).encode()
+    verify(files, tag)
+    print("附件：", ", ".join(files))
+    for asset in installers.values():
+        print(asset["file"], "SHA-256：", asset["sha256"])
     if args.dry_run:
         return
     if not release:
         release = gh.request(API + "/releases", json.dumps({
             "tag_name": tag, "name": "xst " + tag, "body": notes, "draft": True}).encode())
     assets = {a["name"]: a for a in release["assets"]}
-    if set(assets) - expected:
+    if set(assets) - set(files):
         raise ValueError("草稿含其他附件，请先在 GitHub 核对。")
     for n, content in files.items():
         if n in assets:
@@ -145,7 +170,7 @@ def main():
                    content, content_type="application/json" if n == "latest.json" else "application/octet-stream")
     published = gh.request(release["url"], b'{"draft":false}', method="PATCH")
     attachments = {a["name"]: gh.request(a["url"], binary=True) for a in published["assets"]}
-    if set(attachments) != expected or verify(attachments, tag, name) != digest:
+    if set(attachments) != set(files) or verify(attachments, tag) != installers:
         raise ValueError("发布后附件核验失败")
     print(published["html_url"])
 
