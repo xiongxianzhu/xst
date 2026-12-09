@@ -1339,10 +1339,25 @@ static HWND newWindow() {
         ShowWindow(w, SW_SHOW);
     return w;
 }
+static const wchar_t *terminalType(const wchar_t *database) {
+    if (database && *database) {
+        const std::filesystem::path root(database);
+        if (root.is_absolute()) {
+            for (const wchar_t *bucket : {L"x", L"78"}) {
+                std::error_code error;
+                const auto path = root / bucket / L"xterm-xst";
+                if (std::filesystem::is_regular_file(path, error) &&
+                    std::ifstream(path, std::ios::binary).peek() != std::char_traits<char>::eof())
+                    return L"xterm-xst";
+            }
+        }
+    }
+    return L"xterm-256color";
+}
 int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     instance = h;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    SetEnvironmentVariableW(L"TERM", L"xterm-256color");
+    SetEnvironmentVariableW(L"TERM", terminalType(_wgetenv(L"TERMINFO")));
     SetEnvironmentVariableW(L"TERM_PROGRAM", L"xst");
     SetEnvironmentVariableW(L"COLORTERM", L"truecolor");
     if (FAILED(OleInitialize(nullptr)))

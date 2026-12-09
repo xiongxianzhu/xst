@@ -14,3 +14,4 @@
 @end
 NSArray<NSString *> *XShells(void);
 NSString *XDefaultShell(void);
+NSString *XTerminalTypeInDatabase(NSString *directory);

@@ -38,6 +38,8 @@
 
 **使用**　⌘T 新建标签，⌘D 左右分屏，⇧⌘D 上下分屏。按 ⌘, 打开设置，可切换 zsh、fish 或修改键位。
 
+**终端类型**　找到 [xterm-xst 条目](assets/xterm-xst.terminfo) 时，新会话会优先使用它，缺少时回退到 `xterm-256color`。macOS 检查 `/usr/share/terminfo`，让 `top` 等系统程序也能读取该定义。Windows 启动时检查 `TERMINFO` 指定的绝对目录。SSH 远端收到 `TERM=xterm-xst` 时，可把定义文件复制到远端并运行 `tic -x -o "$HOME/.terminfo" xterm-xst.terminfo`。
+
 **源码运行**　在 Mac 上安装支持 Rust 2024 Edition 的工具链和 Xcode Command Line Tools，在仓库根目录执行：
 
 ```bash

@@ -37,10 +37,15 @@ public static class XstTestWindow {
 $runDir = Join-Path ([IO.Path]::GetTempPath()) ('xst-test-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $runDir | Out-Null
 $previousConfig = $env:XST_CONFIG_DIR
+$previousTerminfo = $env:TERMINFO
 $env:XST_CONFIG_DIR = $runDir
+$env:TERMINFO = $runDir
 try {
     $app = Start-Process -FilePath "$OutputDirectory/xst.exe" -WorkingDirectory $runDir -WindowStyle Hidden -PassThru
-} finally { $env:XST_CONFIG_DIR = $previousConfig }
+} finally {
+    $env:XST_CONFIG_DIR = $previousConfig
+    $env:TERMINFO = $previousTerminfo
+}
 function Send-Command([string]$text) {
     foreach ($c in ($text + [char]13).ToCharArray()) {
         [XstTestWindow]::SendMessage($handle,0x102,[IntPtr][int]$c,[IntPtr]::Zero) | Out-Null

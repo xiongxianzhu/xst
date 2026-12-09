@@ -8,6 +8,9 @@ bundle="$PWD/build/xst.app"
 contents="$bundle/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources" build/xst.iconset
 rm -rf "$contents/Resources/terminfo"
+mkdir -p "$contents/Resources/terminfo"
+cp assets/xterm-xst.terminfo "$contents/Resources/"
+/usr/bin/tic -x -o "$contents/Resources/terminfo" assets/xterm-xst.terminfo
 cp apps/macos/Info.plist "$contents/Info.plist"
 if [[ -n "${XST_RELEASE_REPOSITORY:-}" ]]; then
   [[ "$XST_RELEASE_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || { echo '更新仓库应为 owner/repo' >&2; exit 2; }

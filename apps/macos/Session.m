@@ -2,6 +2,7 @@
 #import <util.h>
 #import <libproc.h>
 #import <sys/ioctl.h>
+#import <sys/stat.h>
 #import <sys/sysctl.h>
 #import <pwd.h>
 #import <sys/wait.h>
@@ -24,6 +25,15 @@ NSString *XDefaultShell(void) {
     struct passwd *pw = getpwuid(getuid());
     return pw && pw->pw_shell[0] && !access(pw->pw_shell, X_OK) ? @(pw->pw_shell) : @"/bin/zsh";
 }
+NSString *XTerminalTypeInDatabase(NSString *directory) {
+    // Apple's ncurses uses hexadecimal directory names (78 is 'x').
+    NSString *entry = [directory stringByAppendingPathComponent:@"78/xterm-xst"];
+    const char *path = entry.fileSystemRepresentation;
+    struct stat info;
+    if (!stat(path, &info) && S_ISREG(info.st_mode) && info.st_size > 0 && !access(path, R_OK))
+        return @"xterm-xst";
+    return @"xterm-256color";
+}
 @implementation Session {
     int _master;
     pid_t _pid;
@@ -42,8 +52,8 @@ NSString *XDefaultShell(void) {
 - (NSString *)start:(NSString *)shell cols:(int)cols rows:(int)rows {
     _shell = [shell copy];
     NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
-    // Privileged programs and SSH hosts need a terminal type in their own database.
-    env[@"TERM"] = @"xterm-256color";
+    // Use the system database that setuid programs such as top can also read.
+    env[@"TERM"] = XTerminalTypeInDatabase(@"/usr/share/terminfo");
     env[@"COLORTERM"] = @"truecolor";
     env[@"SHELL"] = shell;
     env[@"TERM_PROGRAM"] = @"xst";

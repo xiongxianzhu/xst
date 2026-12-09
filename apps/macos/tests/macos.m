@@ -210,8 +210,14 @@ static void shellTest(NSString *path, Config *config, NSURL *dir) {
     if ([path isEqual:@"/bin/zsh"]) {
         NSURL *fixture = [dir URLByAppendingPathComponent:@"fullscreen.txt"];
         [@"FULLSCREEN-CONTENT\n" writeToURL:fixture atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSString *database = [NSFileManager.defaultManager.currentDirectoryPath
+            stringByAppendingPathComponent:@"build/xst.app/Contents/Resources/terminfo"];
+        check([XTerminalTypeInDatabase(database) isEqual:@"xterm-xst"], @"已编译的能力库选择 xterm-xst");
+        check([XTerminalTypeInDatabase(dir.path) isEqual:@"xterm-256color"], @"缺少条目时选择 xterm-256color");
         NSArray<NSArray<NSString *> *> *programs = @[
             @[ [NSString stringWithFormat:@"/usr/bin/less -+F -+X '%@'", fixture.path], @"FULLSCREEN-CONTENT", @"q" ],
+            @[ [NSString stringWithFormat:@"TERMINFO='%@' TERM=xterm-xst /usr/bin/less -+F -+X '%@'",
+                database, fixture.path], @"FULLSCREEN-CONTENT", @"q" ],
             @[ [NSString stringWithFormat:@"/usr/bin/vim -Nu NONE -i NONE -n -R '%@'", fixture.path], @"FULLSCREEN-CONTENT", @":q!\r" ],
             @[ @"/usr/bin/top -n 2 -s 1", @"Processes:", @"q" ],
         ];
@@ -247,14 +253,16 @@ static void shellTest(NSString *path, Config *config, NSURL *dir) {
     check(!NSEqualRects(first, after), @"输入法坐标随网格变化");
     committed(term, @"曲尾科技");
     check(!term.hasMarkedText, @"确认后清除预编辑");
-    committed(term, [NSString stringWithFormat:@"' > '%@'; stty size >> '%@'", file, file]);
+    committed(term, [NSString stringWithFormat:@"' > '%@'; stty size >> '%@'; printf '%%s\\n' \"$TERM\" >> '%@'",
+                     file, file, file]);
     returnKey(term);
-    NSString *expected = [NSString stringWithFormat:@"曲尾科技\n%d %d\n", term.rows, term.cols];
+    NSString *expected = [NSString stringWithFormat:@"曲尾科技\n%d %d\n%@\n", term.rows, term.cols,
+                          XTerminalTypeInDatabase(@"/usr/share/terminfo")];
     BOOL ok = waitFor(15, ^BOOL {
         return [readFile(file) isEqual:expected];
     });
     check(ok, [NSString
-                  stringWithFormat:@"%@ 中文命令 / 行列，期望 %@，收到 %@", path, expected, readFile(file)]);
+                  stringWithFormat:@"%@ 中文命令 / 行列 / TERM，期望 %@，收到 %@", path, expected, readFile(file)]);
     NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
     [board setString:@"第一行\r\n\r\nlast" forType:NSPasteboardTypeString];
     NSString *dest = [file stringByAppendingString:@".paste"];

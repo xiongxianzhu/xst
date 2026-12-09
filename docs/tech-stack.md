@@ -20,7 +20,7 @@ CI 采用 GitHub Actions，在 macOS 和 Windows runner 上分别执行 rustfmt�
 
 ## 自研内核的第一个兼容目标
 
-先让 shell 能正确编辑一行，再支持全屏应用。第一批实现回车、换行、退格、制表、自动折行、光标移动、擦除及 SGR 颜色。第二批加入滚动区域、插删行、备用屏幕、模式切换、设备状态查询和括号粘贴。会话使用通用的 `TERM=xterm-256color`，让系统程序和 SSH 主机从各自的终端能力库读取定义。macOS 集成测试覆盖 zsh、fish、top、less 和 Vim，Windows 单独验证 ConPTY 和 PowerShell 编辑行为。
+先让 shell 能正确编辑一行，再支持全屏应用。第一批实现回车、换行、退格、制表、自动折行、光标移动、擦除及 SGR 颜色。第二批加入滚动区域、插删行、备用屏幕、模式切换、设备状态查询和括号粘贴。构建会附带 [`xterm-xst` 定义](../assets/xterm-xst.terminfo)，macOS 同时将它编译到应用资源中。会话仅在平台指定的能力库已有该条目时使用 `xterm-xst`，否则回退到 `xterm-256color`。macOS 集成测试覆盖 zsh、fish、top、less 和 Vim，Windows 单独验证 ConPTY 和 PowerShell 编辑行为。
 
 协议测试直接向内核输入字节，检查最终网格、光标、样式和协议回复。对每条短用例穷举切分位置，覆盖中文 UTF-8 和控制序列分包。加入超长或截断控制串、宽字符末列折行、连续缩放及备用屏切换用例。维护公开的能力清单，标明可用序列与已知差异。
 
