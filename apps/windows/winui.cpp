@@ -5,6 +5,7 @@
 #include <shlwapi.h>
 #include <shcore.h>
 #include <winrt/Windows.Storage.Streams.h>
+#include <winrt/Windows.System.h>
 #undef GetCurrentTime
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Graphics.h>
@@ -25,6 +26,7 @@
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Interop.h>
 #include "settings.hpp"
+#include "icon_resources.h"
 using namespace winrt;
 namespace X = Microsoft::UI::Xaml;
 namespace C = X::Controls;
@@ -81,25 +83,31 @@ void stopWinUI() {
     }
 }
 
-// Use the alpha channel of the packaged project logo as the sidebar template.
-static C::Grid brandMark(){
+static C::Grid brandMark(const std::wstring &style, double side, bool asTemplate){
     auto module=GetModuleHandleW(nullptr);
-    auto resource=FindResourceW(module,MAKEINTRESOURCEW(2),RT_RCDATA);
+    auto id = style == L"classic" ? XST_MARK_CLASSIC : XST_MARK_CURSOR_CAT;
+    auto resource=FindResourceW(module,MAKEINTRESOURCEW(id),RT_RCDATA);
     check_bool(resource!=nullptr);
     auto bytes=static_cast<const BYTE*>(LockResource(LoadResource(module,resource)));
     com_ptr<IStream> stream;stream.attach(SHCreateMemStream(bytes,SizeofResource(module,resource)));
     check_bool(bool(stream));
     Windows::Storage::Streams::IRandomAccessStream random{nullptr};
     check_hresult(CreateRandomAccessStreamOverStream(stream.get(),BSOS_DEFAULT,guid_of<Windows::Storage::Streams::IRandomAccessStream>(),put_abi(random)));
-    C::Grid mark;mark.Width(36);mark.Height(36);
+    C::Grid mark;mark.Width(side);mark.Height(side);
     auto comp=X::Hosting::ElementCompositionPreview::GetElementVisual(mark).Compositor();
     auto image=M::LoadedImageSurface::StartLoadFromStream(random);
-    auto mask=comp.CreateMaskBrush();mask.Mask(comp.CreateSurfaceBrush(image));
-    auto ink=comp.CreateColorBrush();mask.Source(ink);
-    auto tint=[ink](auto const& element){ink.Color(element.ActualTheme()==X::ElementTheme::Dark?
-        Windows::UI::Color{255,234,236,241}:Windows::UI::Color{255,37,40,45});};
-    tint(mark);mark.ActualThemeChanged([tint](auto&& element,auto&&){tint(element);});
-    auto visual=comp.CreateSpriteVisual();visual.RelativeSizeAdjustment({1,1});visual.Brush(mask);
+    auto surface = comp.CreateSurfaceBrush(image);
+    auto visual=comp.CreateSpriteVisual();visual.RelativeSizeAdjustment({1,1});
+    if (asTemplate) {
+        auto mask=comp.CreateMaskBrush();mask.Mask(surface);
+        auto ink=comp.CreateColorBrush();mask.Source(ink);
+        auto tint=[ink](auto const& element){ink.Color(element.ActualTheme()==X::ElementTheme::Dark?
+            Windows::UI::Color{255,234,236,241}:Windows::UI::Color{255,37,40,45});};
+        tint(mark);mark.ActualThemeChanged([tint](auto&& element,auto&&){tint(element);});
+        visual.Brush(mask);
+    } else {
+        visual.Brush(surface);
+    }
     X::Hosting::ElementCompositionPreview::SetElementChildVisual(mark,visual);
     return mark;
 }
@@ -310,7 +318,21 @@ class GlassSettings final : public SettingsView {
     X::Hosting::DesktopWindowXamlSource island;
     C::Grid root;
     C::StackPanel fields, groups;
+    C::StackPanel brand{nullptr};
+    C::RadioButton catChoice{nullptr}, classicChoice{nullptr};
     C::TextBlock error, heading;
+    static constexpr const wchar_t *sections[] = {L"外观", L"配色", L"终端", L"快捷键", L"关于"};
+    struct SettingLocation {
+        int section;
+        std::wstring title, group, display;
+        bool matches(const hstring &query) const {
+            if (query.empty())
+                return false;
+            auto text = display + L" " + group;
+            return FindStringOrdinal(FIND_FROMSTART, text.c_str(), -1, query.c_str(), -1, TRUE) >= 0;
+        }
+    };
+    std::map<std::wstring, X::UIElement> visibleSettings;
     C::TextBox name{nullptr};
     Values persisted;
     void commit() {
@@ -363,6 +385,41 @@ class GlassSettings final : public SettingsView {
         C::Grid::SetColumn(control, 1);
         r.Children().Append(control);
     }
+    void iconPicker() {
+        C::Grid cards;
+        cards.ColumnSpacing(8);
+        catChoice = C::RadioButton();
+        classicChoice = C::RadioButton();
+        auto card = [&](C::RadioButton button, const wchar_t *label, std::wstring value, int column) {
+            cards.ColumnDefinitions().Append(C::ColumnDefinition());
+            button.HorizontalAlignment(X::HorizontalAlignment::Stretch);
+            button.HorizontalContentAlignment(X::HorizontalAlignment::Center);
+            button.MinWidth(0);
+            button.Padding({4, 5, 4, 5});
+            button.CornerRadius({7, 7, 7, 7});
+            if (!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast())
+                button.Background(M::SolidColorBrush(Windows::UI::Color{22, 128, 128, 128}));
+            C::StackPanel artwork;
+            artwork.Children().Append(brandMark(value, 40, value == L"classic"));
+            auto caption = text(label, 13);
+            caption.HorizontalAlignment(X::HorizontalAlignment::Center);
+            artwork.Children().Append(caption);
+            button.Content(artwork);
+            X::Automation::AutomationProperties::SetName(button, label);
+            button.IsChecked(draft.at(L"appIcon") == value);
+            button.Checked([this, value](auto &&, auto &&) {
+                if (draft.at(L"appIcon") != value) {
+                    draft[L"appIcon"] = value;
+                    commit();
+                }
+            });
+            C::Grid::SetColumn(button, column);
+            cards.Children().Append(button);
+        };
+        card(catChoice, L"幻彩光标猫", L"cursor-cat", 0);
+        card(classicChoice, L"经典", L"classic", 1);
+        fields.Children().Append(cards);
+    }
     void slider(const wchar_t *label, std::wstring key, int min) {
         auto r = row(label);
         C::Slider s;
@@ -401,8 +458,8 @@ class GlassSettings final : public SettingsView {
         });
         put(r, sw);
     }
-    void imagePicker() {
-        auto r = row(L"背景图片");
+    void imagePicker(const wchar_t *label) {
+        auto r = row(label);
         C::StackPanel panel;
         panel.Spacing(4);
         C::StackPanel buttons;
@@ -469,8 +526,8 @@ class GlassSettings final : public SettingsView {
         });
         put(r, box);
     }
-    void cursorColor() {
-        auto r = row(L"光标颜色");
+    void cursorColor(const wchar_t *label) {
+        auto r = row(label);
         C::StackPanel line;
         line.Spacing(8);
         line.Orientation(C::Orientation::Horizontal);
@@ -517,8 +574,7 @@ class GlassSettings final : public SettingsView {
         line.Children().Append(hex);
         put(r, line);
     }
-    void palette(const wchar_t *label, std::wstring key) {
-        group(label);
+    void palette(std::wstring key) {
         std::wistringstream in(draft[key]);
         for (int line = 0; line < 2; line++) {
             auto r = row(line ? L"高亮" : L"标准");
@@ -569,11 +625,40 @@ class GlassSettings final : public SettingsView {
             put(r, strip);
         }
     }
+    template<class F> void eachSetting(int section, F add) {
+        if (section == 0) {
+            add(L"应用图标", L"应用图标", [&](auto) { iconPicker(); });
+            add(L"文字", L"等宽字体", [&](auto label) { input(label, L"font"); });
+            add(L"文字", L"字号（pt）", [&](auto label) { input(label, L"size"); });
+            add(L"窗口", L"窗口不透明度", [&](auto label) { slider(label, L"opacity", 20); });
+            add(L"窗口", L"主题", [&](auto label) {
+                choices(label, L"appearance", {L"跟随系统", L"浅色", L"深色"}, {L"system", L"light", L"dark"});
+            });
+            add(L"窗口", L"背景图片", [&](auto label) { imagePicker(label); });
+            add(L"窗口", L"图片强度", [&](auto label) { slider(label, L"image-strength", 0); });
+            add(L"输入光标", L"光标", [&](auto label) {
+                choices(label, L"cursor", {L"竖线", L"下划线", L"方块"}, {L"bar", L"underline", L"block"});
+            });
+            add(L"输入光标", L"光标颜色", [&](auto label) { cursorColor(label); });
+            add(L"输入光标", L"跟随强调色", [&](auto label) { toggle(label, L"cursor-accent"); });
+            add(L"输入光标", L"光标闪烁", [&](auto label) { toggle(label, L"cursor-blink"); });
+        } else if (section == 1) {
+            add(L"深色 ANSI 调色板", L"深色 ANSI 调色板", [&](auto) { palette(L"dark-ansi"); });
+            add(L"浅色 ANSI 调色板", L"浅色 ANSI 调色板", [&](auto) { palette(L"light-ansi"); });
+        } else if (section == 2) {
+            add(L"会话", L"启动命令", [&](auto label) { input(label, L"shell"); });
+        } else if (section == 3) {
+            for (auto &action : actions)
+                add(L"组合键", action.label, [&](auto label) { input(label, std::wstring(L"key.") + action.id); });
+        }
+    }
     void page(int i) {
+        visibleSettings.clear();
         groups.Children().Clear();
+        catChoice = nullptr;
+        classicChoice = nullptr;
         error.Text(L"");
-        const wchar_t *labels[] = {L"外观", L"配色", L"终端", L"快捷键", L"关于"};
-        heading.Text(labels[i]);
+        heading.Text(sections[i]);
         if (i == 0) {
             auto preview = glassCard(dark);
             auto sample = text(L"❯ xst    Aa 0123    中文", 18);
@@ -581,34 +666,86 @@ class GlassSettings final : public SettingsView {
             sample.FontSize(std::clamp(_wtof(draft[L"size"].c_str()), 6., 72.) * 96. / 72.);
             preview.Child(sample);
             groups.Children().Append(preview);
-            group(L"文字");
-            input(L"等宽字体", L"font");
-            input(L"字号（pt）", L"size");
-            group(L"窗口");
-            slider(L"窗口不透明度", L"opacity", 20);
-            choices(L"主题", L"appearance", {L"跟随系统", L"浅色", L"深色"}, {L"system", L"light", L"dark"});
-            imagePicker();
-            slider(L"图片强度", L"image-strength", 0);
-            group(L"输入光标");
-            choices(L"光标", L"cursor", {L"竖线", L"下划线", L"方块"}, {L"bar", L"underline", L"block"});
-            cursorColor();
-            toggle(L"跟随强调色", L"cursor-accent");
-            toggle(L"光标闪烁", L"cursor-blink");
-        } else if (i == 1) {
-            palette(L"深色 ANSI 调色板", L"dark-ansi");
-            palette(L"浅色 ANSI 调色板", L"light-ansi");
-        } else if (i == 2) {
-            group(L"会话");
-            input(L"启动命令", L"shell");
-        } else if (i == 3) {
-            group(L"组合键");
-            for (auto &a : actions)
-                input(a.label, std::wstring(L"key.") + a.id);
-        } else {
+        }
+        std::wstring lastGroup;
+        eachSetting(i, [&](const wchar_t *groupName, const wchar_t *label, auto build) {
+            if (lastGroup != groupName) {
+                group(groupName);
+                lastGroup = groupName;
+            }
+            auto first = fields.Children().Size();
+            build(label);
+            visibleSettings.emplace(label, fields.Children().GetAt(first));
+        });
+        if (i == 4) {
             group(L"xst");
             fields.Children().Append(text(L"Super Terminal · Windows 11", 16));
             fields.Children().Append(text(L"Rust / WinUI 3 / DirectWrite", 13));
         }
+    }
+    void addSearch(C::StackPanel sidebar, C::ListView navigation) {
+        std::vector<SettingLocation> index;
+        for (int section = 0; section < 4; ++section)
+            eachSetting(section, [&](const wchar_t *group, const wchar_t *title, auto) {
+                index.push_back({section, title, group, std::wstring(title) + L" · " + sections[section]});
+            });
+
+        C::AutoSuggestBox search;
+        search.PlaceholderText(L"搜索设置");
+        search.UpdateTextOnSelect(false);
+        X::Automation::AutomationProperties::SetName(search, L"搜索设置");
+        X::Automation::AutomationProperties::SetAutomationId(search, L"SettingsSearch");
+        X::Input::KeyboardAccelerator shortcut;
+        shortcut.Key(Windows::System::VirtualKey::F);
+        shortcut.Modifiers(Windows::System::VirtualKeyModifiers::Control);
+        shortcut.Invoked([search](auto &&, auto const &args) {
+            search.Focus(X::FocusState::Keyboard);
+            args.Handled(true);
+        });
+        root.KeyboardAccelerators().Append(shortcut);
+        auto empty = text(L"未找到设置项", 12);
+        empty.Visibility(X::Visibility::Collapsed);
+        search.TextChanged([index, empty](C::AutoSuggestBox const &box, auto const &) {
+            auto query = box.Text();
+            box.Items().Clear();
+            for (const auto &setting : index)
+                if (setting.matches(query))
+                    box.Items().Append(box_value(hstring(setting.display)));
+            empty.Visibility(!query.empty() && box.Items().Size() == 0 ? X::Visibility::Visible
+                                                                        : X::Visibility::Collapsed);
+            box.IsSuggestionListOpen(box.Items().Size() != 0);
+        });
+        search.PreviewKeyDown([](auto const &sender, X::Input::KeyRoutedEventArgs const &args) {
+            auto box = sender.template as<C::AutoSuggestBox>();
+            if (args.Key() == Windows::System::VirtualKey::Escape && !box.Text().empty()) {
+                box.Text(L"");
+                box.IsSuggestionListOpen(false);
+                args.Handled(true);
+            }
+        });
+        search.QuerySubmitted([this, index, navigation](C::AutoSuggestBox const &box, auto const &args) {
+            auto chosen = args.ChosenSuggestion();
+            auto display = chosen ? std::wstring(unbox_value<hstring>(chosen)) : std::wstring{};
+            auto query = args.QueryText();
+            auto hit = std::find_if(index.begin(), index.end(), [&](const auto &s) {
+                return chosen ? s.display == display : s.matches(query);
+            });
+            if (hit == index.end())
+                return;
+            box.Text(L"");
+            box.IsSuggestionListOpen(false);
+            navigation.SelectedIndex(hit->section);
+            auto row = visibleSettings.find(hit->title);
+            if (row != visibleSettings.end()) {
+                root.UpdateLayout();
+                row->second.StartBringIntoView();
+                auto first = X::Input::FocusManager::FindFirstFocusableElement(row->second);
+                if (auto control = first.try_as<C::Control>())
+                    control.Focus(X::FocusState::Keyboard);
+            }
+        });
+        sidebar.Children().Append(search);
+        sidebar.Children().Append(empty);
     }
 
   public:
@@ -632,7 +769,6 @@ class GlassSettings final : public SettingsView {
         layout.RowDefinitions().Append(footer);
         if (!ren) {
             C::ListView list;
-            const wchar_t *labels[] = {L"外观", L"配色", L"终端", L"快捷键", L"关于"};
             C::Symbol icons[] = {C::Symbol::Font, C::Symbol::Pictures, C::Symbol::DockLeft,
                                  C::Symbol::Keyboard, C::Symbol::Help};
             for (int i = 0; i < 5; i++) {
@@ -641,7 +777,7 @@ class GlassSettings final : public SettingsView {
                 line.Orientation(C::Orientation::Horizontal);
                 C::SymbolIcon icon(icons[i]);
                 line.Children().Append(icon);
-                line.Children().Append(text(labels[i], 13));
+                line.Children().Append(text(sections[i], 13));
                 list.Items().Append(line);
             }
             list.SelectedIndex(0);
@@ -652,8 +788,10 @@ class GlassSettings final : public SettingsView {
             });
             C::StackPanel sidebar;
             sidebar.Spacing(14);
-            C::StackPanel brand;brand.Orientation(C::Orientation::Horizontal);brand.Spacing(4);brand.Children().Append(brandMark());
+            brand = C::StackPanel();brand.Orientation(C::Orientation::Horizontal);brand.Spacing(4);
+            brand.Children().Append(brandMark(draft.at(L"appIcon"), 36, true));
             auto wordmark=text(L"xst",22);wordmark.VerticalAlignment(X::VerticalAlignment::Center);brand.Children().Append(wordmark);sidebar.Children().Append(brand);
+            addSearch(sidebar, list);
             sidebar.Children().Append(list);
             layout.Children().Append(sidebar);
         }
@@ -707,6 +845,14 @@ class GlassSettings final : public SettingsView {
         island.SiteBridge().Show();
     }
     void resize(int width, int height) override { island.SiteBridge().MoveAndResize({0, 0, width, height}); }
+    void setAppIcon(const std::wstring &value) override {
+        draft[L"appIcon"] = value;
+        persisted[L"appIcon"] = value;
+        if (brand)
+            brand.Children().SetAt(0, brandMark(value, 36, true));
+        if (catChoice)
+            (value == L"classic" ? classicChoice : catChoice).IsChecked(true);
+    }
     bool flush() override {
         commit();
         return rename || persisted == draft;

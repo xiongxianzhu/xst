@@ -18,6 +18,9 @@
 #include <cmath>
 #include <memory>
 #include "settings.hpp"
+#include "icon_resources.h"
+#include <tuple>
+#include <type_traits>
 #include "session.hpp"
 #include "chrome.hpp"
 #include "xst_core.h"
@@ -34,6 +37,27 @@ static HINSTANCE instance;
 constexpr UINT Refresh = WM_APP + 1;
 static HWND newWindow();
 static void showEditor(HWND owner, bool rename);
+
+static void applyWindowIcons(HWND window) {
+    struct DestroyLoadedIcon {
+        void operator()(HICON icon) const { DestroyIcon(icon); }
+    };
+    // Each window borrows these handles. Release them after the last window closes.
+    using Icon = std::unique_ptr<std::remove_pointer_t<HICON>, DestroyLoadedIcon>;
+    static std::map<std::tuple<int, int, int>, Icon> icons;
+    const int resource = config.at(L"appIcon") == L"cursor-cat" ? XST_ICON_CURSOR_CAT : XST_ICON_CLASSIC;
+    const UINT dpi = GetDpiForWindow(window);
+    for (int kind : {ICON_SMALL, ICON_BIG}) {
+        int width = GetSystemMetricsForDpi(kind == ICON_SMALL ? SM_CXSMICON : SM_CXICON, dpi);
+        int height = GetSystemMetricsForDpi(kind == ICON_SMALL ? SM_CYSMICON : SM_CYICON, dpi);
+        auto &icon = icons[{resource, width, height}];
+        if (!icon)
+            icon.reset(static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(resource), IMAGE_ICON,
+                                                     width, height, 0)));
+        if (icon && SendMessageW(window, WM_GETICON, kind, 0) != reinterpret_cast<LRESULT>(icon.get()))
+            SendMessageW(window, WM_SETICON, kind, reinterpret_cast<LPARAM>(icon.get()));
+    }
+}
 
 struct Pane {
     Session session;
@@ -528,6 +552,7 @@ struct Workspace {
         }
     }
     void apply() {
+        applyWindowIcons(hwnd);
         UINT dpi = GetDpiForWindow(hwnd);
         em = std::clamp(_wtof(config[L"size"].c_str()), 6., 72.) * dpi / 72.;
         bar = dip(hwnd, 48);
@@ -935,10 +960,12 @@ struct Editor {
     bool rename = false;
     std::unique_ptr<SettingsView> view;
 };
-static BOOL CALLBACK refreshWindow(HWND w, LPARAM) {
+static BOOL CALLBACK refreshWindow(HWND w, LPARAM iconChanged) {
     wchar_t name[64]{};
     GetClassNameW(w, name, 64);
     if (!wcscmp(name, L"xst-terminal"))
+        SendMessage(w, Refresh, 0, 0);
+    else if (iconChanged && !wcscmp(name, L"xst-editor"))
         SendMessage(w, Refresh, 0, 0);
     return TRUE;
 }
@@ -952,6 +979,7 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (!e)
         return DefWindowProcW(w, m, wp, lp);
     if (m == WM_CREATE) {
+        applyWindowIcons(w);
         auto ws = reinterpret_cast<Workspace *>(GetWindowLongPtr(e->owner, GWLP_USERDATA));
         auto colors = chrome(ws->dark);
         BOOL dark = ws->dark;
@@ -970,6 +998,8 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                         return {};
                     }
                     auto v = values;
+                    if (v[L"appIcon"] != L"classic" && v[L"appIcon"] != L"cursor-cat")
+                        return L"请选择有效的应用图标。";
                     bool valid =
                         (v[L"appearance"] == L"system" || v[L"appearance"] == L"light" ||
                          v[L"appearance"] == L"dark") &&
@@ -997,8 +1027,9 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                         return L"请检查字号、不透明度、Shell 和调色板。";
                     if (!saveSettings(v))
                         return L"无法写入配置目录。";
+                    bool iconChanged = config.at(L"appIcon") != v.at(L"appIcon");
                     config = std::move(v);
-                    EnumThreadWindows(GetCurrentThreadId(), refreshWindow, 0);
+                    EnumThreadWindows(GetCurrentThreadId(), refreshWindow, iconChanged);
                     return {};
                 });
             RECT r;
@@ -1007,6 +1038,11 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         } catch (...) {
             return -1;
         }
+        return 0;
+    }
+    if (m == Refresh && e->view) {
+        applyWindowIcons(w);
+        e->view->setAppIcon(config.at(L"appIcon"));
         return 0;
     }
     if (m == WM_SIZE && e->view) {
@@ -1019,6 +1055,7 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (m == WM_DPICHANGED) {
+        applyWindowIcons(w);
         auto r = reinterpret_cast<RECT *>(lp);
         SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER);
         return 0;
@@ -1373,7 +1410,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     wc.lpfnWndProc = windowProc;
     wc.hInstance = h;
     wc.lpszClassName = L"xst-terminal";
-    wc.hIcon = LoadIconW(h, MAKEINTRESOURCEW(1));
+    wc.hIcon = LoadIconW(h, MAKEINTRESOURCEW(XST_ICON_CURSOR_CAT));
     wc.style = CS_DBLCLKS;
     wc.hCursor = LoadCursor(nullptr, IDC_IBEAM);
     RegisterClassW(&wc);

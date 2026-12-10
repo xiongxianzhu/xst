@@ -68,8 +68,18 @@ static NSString *const MesloDownload =
 
 @interface SettingsWindow : XSTWindow
 @property(nonatomic, weak) NSTextField *hexField;
+@property(nonatomic, weak) NSSearchField *settingsSearch;
 @end
 @implementation SettingsWindow
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    NSEventModifierFlags modifiers = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    if (self.settingsSearch && modifiers == NSEventModifierFlagCommand &&
+        [event.charactersIgnoringModifiers.lowercaseString isEqual:@"f"]) {
+        [self.settingsSearch selectText:nil];
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
 - (void)sendEvent:(NSEvent *)event {
     NSTextField *field = self.hexField;
     if (event.type == NSEventTypeLeftMouseDown && field.currentEditor &&
@@ -102,6 +112,36 @@ static NSString *const MesloDownload =
     tick.lineCapStyle = NSLineCapStyleRound;
     tick.lineJoinStyle = NSLineJoinStyleRound;
     [tick stroke];
+}
+@end
+
+@interface IconChoiceButton : NSButton
+@end
+@implementation IconChoiceButton
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (void)drawFocusRingMask {
+    [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:9 yRadius:9] fill];
+}
+- (void)drawRect:(NSRect)dirty {
+    BOOL selected = self.state == NSControlStateValueOn;
+    NSColor *tint = selected ? NSColor.controlAccentColor : NSColor.labelColor;
+    [[tint colorWithAlphaComponent:self.highlighted ? .23 : (selected ? .15 : .055)] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:9 yRadius:9] fill];
+    CGFloat center = NSMidX(self.bounds);
+    [self.image drawInRect:NSMakeRect(center - 32, 5, 64, 64) fromRect:NSZeroRect
+                 operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+    NSDictionary *attrs = @{NSFontAttributeName: self.font, NSForegroundColorAttributeName: NSColor.labelColor};
+    NSSize size = [self.title sizeWithAttributes:attrs];
+    [self.title drawAtPoint:NSMakePoint(round(center - size.width / 2), NSHeight(self.bounds) - size.height - 7)
+             withAttributes:attrs];
+    if (selected) {
+        NSImage *check = [NSImage imageWithSystemSymbolName:@"checkmark" accessibilityDescription:nil];
+        check = [check imageWithSymbolConfiguration:[NSImageSymbolConfiguration
+                                                        configurationWithPaletteColors:@[NSColor.controlAccentColor]]];
+        [check drawInRect:NSMakeRect(NSWidth(self.bounds) - 19, 6, 13, 13) fromRect:NSZeroRect
+                operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+    }
 }
 @end
 
@@ -170,7 +210,33 @@ static NSString *const MesloDownload =
 }
 @end
 
-@interface Settings () <NSPopoverDelegate>
+@interface SettingsSearchItem : NSObject
+@property(nonatomic, copy) NSString *title, *location, *searchable;
+@property(nonatomic) NSUInteger page;
+@property(nonatomic, strong) NSView *view;
+@end
+@implementation SettingsSearchItem
+@end
+
+@interface SettingsResultsTable : NSTableView
+@end
+@implementation SettingsResultsTable
+- (void)keyDown:(NSEvent *)event {
+    if ([event.charactersIgnoringModifiers isEqual:@"\r"] || [event.charactersIgnoringModifiers isEqual:@"\3"]) {
+        [self sendAction:self.action to:self.target];
+    } else if (event.keyCode == 53) {
+        NSSearchField *field = ((SettingsWindow *)self.window).settingsSearch;
+        field.stringValue = @"";
+        [field sendAction:field.action to:field.target];
+        [field selectText:nil];
+    } else {
+        [super keyDown:event];
+    }
+}
+@end
+
+@interface Settings () <NSPopoverDelegate, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate>
+- (void)indexSetting:(NSString *)title view:(NSView *)view keys:(NSArray<NSString *> *)keys;
 @end
 @implementation Settings {
     NSPopUpButton *_fonts, *_preset;
@@ -187,9 +253,19 @@ static NSString *const MesloDownload =
     NSMutableArray<NSView *> *_pages;
     NSView *_canvas;
     NSScrollView *_scroll;
+    NSSearchField *_settingsSearch;
+    NSTableView *_resultsTable;
+    NSScrollView *_resultsScroll;
+    NSTextField *_noResults;
+    NSMutableArray<SettingsSearchItem *> *_searchIndex;
+    NSArray<SettingsSearchItem *> *_matches;
+    NSString *_groupName;
     BOOL _fontsLoaded;
     SampleBox *_sampleBox;
     NSButton *_removePhoto;
+    NSArray<IconChoiceButton *> *_iconChoices;
+    NSImageView *_sidebarLogo, *_aboutLogo;
+    NSString *_shownAppIcon;
     NSTextField *_photoName, *_photoPercent;
     NSTextField *_cursorHex;
     NSTextField *_sample, *_samplePath, *_sampleBranch;
@@ -239,14 +315,164 @@ static NSString *const MesloDownload =
 - (void)choosePage:(NSButton *)sender {
     self.selectedPage = sender.tag;
 }
-- (void)setSelectedPage:(NSUInteger)index {
-    if (index >= _pages.count)
+- (void)indexSetting:(NSString *)title view:(NSView *)view keys:(NSArray<NSString *> *)keys {
+    SettingsSearchItem *item = [SettingsSearchItem new];
+    item.page = [_sections indexOfObjectIdenticalTo:_section];
+    item.title = title;
+    item.view = view;
+    item.location = [NSString stringWithFormat:@"%@ › %@", _navButtons[item.page].title, _groupName];
+    item.searchable = [@[title, item.location, [keys componentsJoinedByString:@" "]] componentsJoinedByString:@" "];
+    [_searchIndex addObject:item];
+}
+- (void)controlTextDidChange:(NSNotification *)note {
+    if (note.object == _settingsSearch) [self updateSearch:nil];
+}
+- (void)updateSearch:(id)sender {
+    NSString *query = [_settingsSearch.stringValue stringByTrimmingCharactersInSet:
+                       NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    _scroll.hidden = query.length > 0;
+    _resultsScroll.hidden = !query.length;
+    _noResults.hidden = YES;
+    if (!query.length) {
+        _matches = nil;
+        [_resultsTable reloadData];
         return;
-    [self cancelRecording];
-    NSButton *navigation = _navButtons[index];
-    self.window.initialFirstResponder = navigation;
-    [self.window makeFirstResponder:navigation];
-    _selectedPage = index;
+    }
+    // Lazy setting pages stay unloaded until the user actually searches.
+    if (_loadedPages.count < _pages.count) {
+        for (NSUInteger page = 0; page < _pages.count; page++) [self loadPage:page];
+        [self refresh];
+    }
+    NSArray *terms = [query componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    _matches = [_searchIndex filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:
+        ^BOOL(SettingsSearchItem *item, NSDictionary *bindings) {
+            for (NSString *term in terms)
+                if (term.length && ![item.searchable localizedStandardContainsString:term]) return NO;
+            return YES;
+        }]];
+    [_resultsTable reloadData];
+    _noResults.hidden = _matches.count > 0;
+    if (_matches.count) {
+        [_resultsTable selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+        [_resultsTable scrollRowToVisible:0];
+    }
+}
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
+    return _matches.count;
+}
+- (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
+    BOOL name = [column.identifier isEqual:@"name"];
+    NSTableCellView *cell = [tableView makeViewWithIdentifier:column.identifier owner:self];
+    if (!cell) {
+        cell = [NSTableCellView new];
+        cell.identifier = column.identifier;
+        NSTextField *text = [NSTextField labelWithString:@""];
+        text.lineBreakMode = NSLineBreakByTruncatingTail;
+        text.font = [NSFont systemFontOfSize:name ? 13 : 12];
+        text.textColor = name ? NSColor.labelColor : NSColor.secondaryLabelColor;
+        text.translatesAutoresizingMaskIntoConstraints = NO;
+        [cell addSubview:text];
+        cell.textField = text;
+        [NSLayoutConstraint activateConstraints:@[
+            [text.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:2],
+            [text.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor constant:-2],
+            [text.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor]
+        ]];
+    }
+    cell.textField.stringValue = name ? _matches[row].title : _matches[row].location;
+    return cell;
+}
+static NSControl *FocusableSetting(NSView *view) {
+    if ([view isKindOfClass:NSControl.class] && ((NSControl *)view).enabled && view.acceptsFirstResponder)
+        return (NSControl *)view;
+    for (NSView *child in view.subviews) {
+        NSControl *found = FocusableSetting(child);
+        if (found) return found;
+    }
+    return nil;
+}
+- (void)openSearchResult:(id)sender {
+    NSInteger row = _resultsTable.selectedRow;
+    if (row < 0 || (NSUInteger)row >= _matches.count) return;
+    SettingsSearchItem *item = _matches[row];
+    self.selectedPage = item.page;
+    [self.window.contentView layoutSubtreeIfNeeded];
+    NSControl *target = FocusableSetting(item.view);
+    if (target) [self.window makeFirstResponder:target];
+    [item.view scrollRectToVisible:NSInsetRect(item.view.bounds, 0, -12)];
+}
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)editor doCommandBySelector:(SEL)command {
+    if (control != _settingsSearch || editor.hasMarkedText) return NO;
+    if (command == @selector(cancelOperation:)) {
+        _settingsSearch.stringValue = @"";
+        [self updateSearch:nil];
+        [self.window makeFirstResponder:_navButtons[_selectedPage]];
+        return YES;
+    }
+    if (_resultsScroll.hidden) return NO;
+    if (command == @selector(insertNewline:)) {
+        [self openSearchResult:nil];
+        return YES;
+    }
+    if ((command == @selector(moveUp:) || command == @selector(moveDown:)) && _matches.count) {
+        NSInteger row = _resultsTable.selectedRow + (command == @selector(moveUp:) ? -1 : 1);
+        row = MAX(0, MIN((NSInteger)_matches.count - 1, row));
+        [_resultsTable selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
+        [_resultsTable scrollRowToVisible:row];
+        return YES;
+    }
+    return NO;
+}
+- (void)installSearchInRail:(NSView *)rail {
+    _searchIndex = [NSMutableArray array];
+    _settingsSearch = [[NSSearchField alloc] initWithFrame:NSMakeRect(12, NSHeight(rail.bounds) - 98, 150, 24)];
+    _settingsSearch.autoresizingMask = NSViewMinYMargin;
+    _settingsSearch.placeholderString = XText(@"搜索设置", @"Search settings");
+    [_settingsSearch setAccessibilityLabel:_settingsSearch.placeholderString];
+    _settingsSearch.delegate = self;
+    _settingsSearch.sendsSearchStringImmediately = YES;
+    _settingsSearch.target = self;
+    _settingsSearch.action = @selector(updateSearch:);
+    ((SettingsWindow *)self.window).settingsSearch = _settingsSearch;
+    [rail addSubview:_settingsSearch];
+    _resultsTable = [SettingsResultsTable new];
+    _resultsTable.headerView = nil;
+    _resultsTable.dataSource = self;
+    _resultsTable.delegate = self;
+    _resultsTable.rowHeight = 32;
+    _resultsTable.style = NSTableViewStyleInset;
+    _resultsTable.backgroundColor = NSColor.clearColor;
+    [_resultsTable setAccessibilityLabel:XText(@"搜索结果", @"Search results")];
+    for (NSString *key in @[@"name", @"location"]) {
+        NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:key];
+        column.width = [key isEqual:@"name"] ? 230 : 210;
+        column.resizingMask = NSTableColumnAutoresizingMask;
+        [_resultsTable addTableColumn:column];
+    }
+    _resultsTable.target = self;
+    _resultsTable.action = @selector(openSearchResult:);
+    _resultsTable.doubleAction = @selector(openSearchResult:);
+    NSView *root = self.window.contentView;
+    _resultsScroll = [[NSScrollView alloc] initWithFrame:NSInsetRect(_scroll.frame, 20, 16)];
+    _resultsScroll.autoresizingMask = NSViewHeightSizable | NSViewWidthSizable;
+    _resultsScroll.hasVerticalScroller = YES;
+    _resultsScroll.autohidesScrollers = YES;
+    _resultsScroll.drawsBackground = NO;
+    _resultsScroll.documentView = _resultsTable;
+    _resultsScroll.hidden = YES;
+    [root addSubview:_resultsScroll];
+    _noResults = [NSTextField labelWithString:XText(@"没有找到匹配的设置", @"No matching settings")];
+    _noResults.textColor = NSColor.secondaryLabelColor;
+    _noResults.alignment = NSTextAlignmentCenter;
+    _noResults.translatesAutoresizingMaskIntoConstraints = NO;
+    _noResults.hidden = YES;
+    [root addSubview:_noResults];
+    [NSLayoutConstraint activateConstraints:@[
+        [_noResults.centerXAnchor constraintEqualToAnchor:_resultsScroll.centerXAnchor],
+        [_noResults.centerYAnchor constraintEqualToAnchor:_resultsScroll.centerYAnchor]
+    ]];
+}
+- (void)loadPage:(NSUInteger)index {
     if (![_loadedPages containsIndex:index]) {
         [_loadedPages addIndex:index];
         _section = _sections[index];
@@ -268,6 +494,22 @@ static NSString *const MesloDownload =
             [self addShortcuts];
             break;
         }
+    }
+}
+- (void)setSelectedPage:(NSUInteger)index {
+    if (index >= _pages.count)
+        return;
+    if (_settingsSearch.stringValue.length) {
+        _settingsSearch.stringValue = @"";
+        [self updateSearch:nil];
+    }
+    [self cancelRecording];
+    NSButton *navigation = _navButtons[index];
+    self.window.initialFirstResponder = navigation;
+    [self.window makeFirstResponder:navigation];
+    _selectedPage = index;
+    if (![_loadedPages containsIndex:index]) {
+        [self loadPage:index];
         [self refresh];
     }
     for (NSUInteger i = 0; i < _pages.count; i++) {
@@ -366,7 +608,7 @@ static NSString *const MesloDownload =
         [self group:[group isEqual:@"general"]
                         ? XText(@"窗口与应用", @"Window and application")
                         : ([group isEqual:@"tabs"] ? XText(@"标签页", @"Tabs") : XText(@"分屏", @"Panes"))];
-        _content.spacing = 7;
+        _content.spacing = 12;
         for (NSArray *cmd in commands) {
             NSString *act = cmd[1];
             NSString *category =
@@ -380,23 +622,27 @@ static NSString *const MesloDownload =
                                    target:self
                                    action:@selector(changeShortcut:)];
             button.identifier = act;
-            button.controlSize = NSControlSizeSmall;
-            button.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightMedium];
-            [button.widthAnchor constraintEqualToConstant:96].active = YES;
+            button.controlSize = NSControlSizeLarge;
+            button.font = [NSFont monospacedSystemFontOfSize:15 weight:NSFontWeightMedium];
+            [button.widthAnchor constraintEqualToConstant:120].active = YES;
+            [button.heightAnchor constraintEqualToConstant:32].active = YES;
             [button setAccessibilityLabel:[NSString stringWithFormat:XText(@"更改%@的快捷键",
                                                                            @"Change shortcut for %@"),
                                                                      cmd[0]]];
             _keyButtons[act] = button;
-            NSStackView *row = [NSStackView
-                stackViewWithViews:@[ [NSTextField labelWithString:cmd[0]], [NSView new], button ]];
+            NSTextField *label = [NSTextField labelWithString:cmd[0]];
+            label.font = [NSFont systemFontOfSize:14];
+            NSStackView *row = [NSStackView stackViewWithViews:@[ label, [NSView new], button ]];
             [_content addArrangedSubview:row];
             [row.widthAnchor constraintEqualToAnchor:_content.widthAnchor].active = YES;
+            [self indexSetting:cmd[0] view:button keys:@[[@"shortcuts." stringByAppendingString:act]]];
         }
     }
     NSButton *reset = [NSButton buttonWithTitle:XText(@"恢复默认快捷键", @"Restore Default Shortcuts")
                                          target:self
                                          action:@selector(resetShortcuts:)];
     [_section addArrangedSubview:reset];
+    [self indexSetting:reset.title view:reset keys:@[]];
 }
 - (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     if (context == &SettingsAppearanceContext) {
@@ -411,6 +657,7 @@ static NSString *const MesloDownload =
         [NSEvent removeMonitor:_keyMonitor];
 }
 - (void)group:(NSString *)name {
+    _groupName = name;
     NSView *previous = _section.arrangedSubviews.lastObject;
     if (previous)
         [_section setCustomSpacing:24 afterView:previous];
@@ -451,6 +698,23 @@ static NSString *const MesloDownload =
     [row.heightAnchor constraintGreaterThanOrEqualToConstant:34].active = YES;
     if (label.length && [v isKindOfClass:NSControl.class])
         [v setAccessibilityLabel:label];
+    if (label.length) {
+        NSMutableArray *keys = [NSMutableArray array];
+        for (NSControl *control in _controls) {
+            if (control != v && ![control isDescendantOf:v]) continue;
+            NSString *key = control.identifier;
+            [keys addObject:key];
+            if ([key hasPrefix:@"theme."] || [key hasPrefix:@"ansi."]) {
+                NSString *part = [key hasPrefix:@"theme."] ? [key substringFromIndex:6] : key;
+                [keys addObjectsFromArray:@[[@"light." stringByAppendingString:part],
+                                             [@"dark." stringByAppendingString:part]]];
+            }
+        }
+        if (v.identifier.length && ![keys containsObject:v.identifier]) [keys addObject:v.identifier];
+        if ([keys containsObject:@"theme.preset"]) [keys addObjectsFromArray:@[@"light.preset", @"dark.preset"]];
+        if ([keys containsObject:@"font.size"]) [keys addObject:XText(@"字体", @"Font")];
+        [self indexSetting:label view:v keys:keys];
+    }
 }
 - (void)switchRow:(NSString *)label key:(NSString *)key {
     NSSwitch *toggle = [NSSwitch new];
@@ -698,8 +962,41 @@ static NSString *const MesloDownload =
     [self selectFont];
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:MesloDownload]];
 }
+- (void)selectAppIcon:(IconChoiceButton *)button {
+    [_config setValueAt:@[ @"appIcon" ] value:button.identifier];
+}
+- (void)buildAppIconChoices {
+    [self group:XText(@"应用图标", @"App icon")];
+    NSStackView *choices = [NSStackView new];
+    choices.spacing = 10;
+    [choices setAccessibilityRole:NSAccessibilityRadioGroupRole];
+    [choices setAccessibilityLabel:XText(@"应用图标", @"App icon")];
+    NSString *defaultName = XText(@"幻彩光标猫（默认）", @"Prism Cursor Cat (Default)");
+    NSFont *font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    CGFloat width = ceil([defaultName sizeWithAttributes:@{NSFontAttributeName: font}].width) + 20;
+    for (NSString *style in @[@"cursor-cat", @"classic"]) {
+        NSString *name = [style isEqual:@"cursor-cat"] ? defaultName : XText(@"经典", @"Classic");
+        IconChoiceButton *button = [IconChoiceButton buttonWithTitle:name target:self action:@selector(selectAppIcon:)];
+        [button setButtonType:NSButtonTypeRadio];
+        button.identifier = style;
+        button.bordered = NO;
+        button.focusRingType = NSFocusRingTypeExterior;
+        button.font = font;
+        button.image = XAppIcon(style, 64);
+        [button setAccessibilityElement:YES];
+        [button setAccessibilityRole:NSAccessibilityRadioButtonRole];
+        [button setAccessibilityLabel:name];
+        [button.widthAnchor constraintEqualToConstant:width].active = YES;
+        [button.heightAnchor constraintEqualToConstant:92].active = YES;
+        [choices addArrangedSubview:button];
+        [self indexSetting:name view:button keys:@[@"appIcon", style]];
+    }
+    _iconChoices = choices.arrangedSubviews;
+    [_content addArrangedSubview:choices];
+}
 - (void)buildAppearance {
     [self addSample];
+    [self buildAppIconChoices];
     [self group:XText(@"文字", @"Typography")];
     _fonts = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     [self bind:_fonts key:@"font.family"];
@@ -740,8 +1037,9 @@ static NSString *const MesloDownload =
     _photoName.lineBreakMode = NSLineBreakByTruncatingMiddle;
     _photoName.textColor = NSColor.secondaryLabelColor;
     [_photoName.widthAnchor constraintLessThanOrEqualToConstant:115].active = YES;
-    [self row:XText(@"背景图片", @"Background image")
-         view:[NSStackView stackViewWithViews:@[ choose, _removePhoto, _photoName ]]];
+    NSStackView *photoActions = [NSStackView stackViewWithViews:@[ choose, _removePhoto, _photoName ]];
+    photoActions.identifier = @"backgroundImagePath";
+    [self row:XText(@"背景图片", @"Background image") view:photoActions];
     NSSlider *strength = [NSSlider sliderWithValue:.22 minValue:0 maxValue:1 target:nil action:NULL];
     [strength.widthAnchor constraintEqualToConstant:200].active = YES;
     [self bind:strength key:@"backgroundImageOpacity"];
@@ -776,6 +1074,7 @@ static NSString *const MesloDownload =
     [self group:XText(@"主题预设", @"Theme preset")];
     _preset = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     _preset.target = self;
+    _preset.identifier = @"theme.preset";
     _preset.action = @selector(selectPreset:);
     [self row:XText(@"配色方案", @"Color scheme") view:_preset];
     [self group:XText(@"界面颜色", @"Interface colors")];
@@ -807,13 +1106,13 @@ static NSString *const MesloDownload =
 }
 - (void)buildAbout {
     [self group:@"xst"];
-    NSImageView *logo = [NSImageView imageViewWithImage:XAppIcon(72)];
-    [logo setAccessibilityLabel:XText(@"xst 应用图标", @"xst app icon")];
+    _aboutLogo = [NSImageView imageViewWithImage:XAppIcon(_config.values[@"appIcon"], 72)];
+    [_aboutLogo setAccessibilityLabel:XText(@"xst 应用图标", @"xst app icon")];
     NSStackView *details = [NSStackView new];
     details.orientation = NSUserInterfaceLayoutOrientationVertical;
     details.alignment = NSLayoutAttributeLeading;
     details.spacing = _content.spacing;
-    NSStackView *row = [NSStackView stackViewWithViews:@[logo, details]];
+    NSStackView *row = [NSStackView stackViewWithViews:@[_aboutLogo, details]];
     row.spacing = 16;
     [_content addArrangedSubview:row];
     _content = details;
@@ -876,6 +1175,8 @@ static NSString *const MesloDownload =
     actions.spacing = 10;
     [_content setCustomSpacing:12 afterView:path];
     [_content addArrangedSubview:actions];
+    [self indexSetting:open.title view:open keys:@[@"config.json"]];
+    [self indexSetting:folder.title view:folder keys:@[]];
 }
 - (instancetype)initWithConfig:(Config *)cfg {
     return [self initWithConfig:cfg page:SettingsPageAppearance];
@@ -905,19 +1206,16 @@ static NSString *const MesloDownload =
     NSView *rail = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 174, 560)];
     rail.autoresizingMask = NSViewHeightSizable;
     [w.contentView addSubview:rail];
-    NSImage *mark = [NSBundle.mainBundle imageForResource:@"MenuPromptTemplate"];
-    mark.template = YES;
-    NSImageView *logo = [NSImageView new];
-    logo.image = mark;
-    logo.contentTintColor = NSColor.labelColor;
-    logo.imageScaling = NSImageScaleProportionallyUpOrDown;
-    logo.frame = NSMakeRect(24, 504, 26, 26);
-    logo.autoresizingMask = NSViewMinYMargin;
-    [rail addSubview:logo];
+    _sidebarLogo = [NSImageView new];
+    _sidebarLogo.contentTintColor = NSColor.labelColor;
+    _sidebarLogo.imageScaling = NSImageScaleProportionallyUpOrDown;
+    _sidebarLogo.frame = NSMakeRect(24, 504, 26, 26);
+    _sidebarLogo.autoresizingMask = NSViewMinYMargin;
+    [rail addSubview:_sidebarLogo];
     NSTextField *brand = [NSTextField labelWithString:@"xst"];
     brand.font = [NSFont systemFontOfSize:20 weight:NSFontWeightSemibold];
     [brand sizeToFit];
-    [brand setFrameOrigin:NSMakePoint(59, round(NSMidY(logo.frame) - NSHeight(brand.frame) / 2))];
+    [brand setFrameOrigin:NSMakePoint(59, round(NSMidY(_sidebarLogo.frame) - NSHeight(brand.frame) / 2))];
     brand.autoresizingMask = NSViewMinYMargin;
     [rail addSubview:brand];
     _navigation = [NSStackView new];
@@ -926,7 +1224,7 @@ static NSString *const MesloDownload =
     _navigation.translatesAutoresizingMaskIntoConstraints = NO;
     [rail addSubview:_navigation];
     [NSLayoutConstraint activateConstraints:@[
-        [_navigation.topAnchor constraintEqualToAnchor:rail.topAnchor constant:76],
+        [_navigation.topAnchor constraintEqualToAnchor:rail.topAnchor constant:111],
         [_navigation.leadingAnchor constraintEqualToAnchor:rail.leadingAnchor constant:12]
     ]];
     _scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(174, 30, 602, 530)];
@@ -938,6 +1236,7 @@ static NSString *const MesloDownload =
     _canvas = [[SettingsDocument alloc] initWithFrame:_scroll.bounds];
     _scroll.documentView = _canvas;
     [w.contentView addSubview:_scroll];
+    [self installSearchInRail:rail];
     [self addPage:XText(@"外观", @"Appearance") symbol:@"circle.lefthalf.filled"];
     [self addPage:XText(@"配色", @"Colors") symbol:@"swatchpalette"];
     [self addPage:XText(@"终端", @"Terminal") symbol:@"terminal"];
@@ -1032,6 +1331,16 @@ static NSString *const MesloDownload =
     [_config setValueAt:@[ _config.themeName, @"preset" ] value:sender.selectedItem.representedObject];
 }
 - (void)refresh {
+    NSString *style = _config.values[@"appIcon"];
+    if (![_shownAppIcon isEqual:style]) {
+        _shownAppIcon = [style copy];
+        _sidebarLogo.image = XMenuIcon(style);
+        if (_aboutLogo) _aboutLogo.image = XAppIcon(style, 72);
+    }
+    for (IconChoiceButton *choice in _iconChoices) {
+        choice.state = [choice.identifier isEqual:style] ? NSControlStateValueOn : NSControlStateValueOff;
+        [choice setAccessibilityValue:@(choice.state)];
+    }
     NSDictionary *colors = _config.colors;
     NSColor *ground = XColor(colors[@"background"]);
     CGFloat brightness = .2126 * ground.redComponent + .7152 * ground.greenComponent + .0722 * ground.blueComponent;
@@ -1118,9 +1427,14 @@ static NSString *const MesloDownload =
         _photoName.stringValue = XText(@"图片不可用", @"Image unavailable");
     [_sampleBox setNeedsDisplay:YES];
     if (_sample) [self updateSample];
-    for (NSArray *cmd in (_keyButtons ? XShortcutCommands() : nil))
-        if (![_recording isEqual:cmd[1]])
-            _keyButtons[cmd[1]].title = XKeyLabel(XBinding(cmd, _config.values[@"shortcuts"]));
+    for (NSArray *cmd in (_keyButtons ? XShortcutCommands() : nil)) {
+        if ([_recording isEqual:cmd[1]]) continue;
+        NSButton *button = _keyButtons[cmd[1]];
+        NSString *keys = XKeyLabel(XBinding(cmd, _config.values[@"shortcuts"]));
+        button.attributedTitle = [[NSAttributedString alloc] initWithString:keys attributes:@{
+            NSFontAttributeName : button.font, NSKernAttributeName : @2, NSForegroundColorAttributeName : NSColor.labelColor
+        }];
+    }
     if (!_recording)
         _status.stringValue = _config.errorMessage ?: @"";
 }

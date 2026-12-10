@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/xst-white.svg" width="96" height="96" alt="xst 终端提示符">
+  <img src="assets/icons/cursor-cat/xst-white.svg" width="96" height="96" alt="xst 幻彩光标猫">
   <h1>xst</h1>
   <p>Super Terminal · 共享 Rust 终端内核，原生 macOS 和 Windows 客户端。</p>
   <p>
@@ -37,6 +37,10 @@
 **安装**　适用于 macOS 14 及以上。Apple Silicon Mac 下载 `-arm64.dmg`，Intel Mac 下载 `-x86_64.dmg`。打开 DMG，将 xst 拖入「应用程序」。
 
 **使用**　⌘T 新建标签，⌘D 左右分屏，⇧⌘D 上下分屏。按 ⌘, 打开设置，可切换 zsh、fish 或修改键位。
+
+**应用图标**　默认使用幻彩光标猫。在「设置 → 外观 → 应用图标」点击预览卡片，即可切换为经典 `>_`。选择会保存到本机，立即更新 macOS 程序坞和已启用的菜单栏图标，以及 Windows 的运行中窗口图标。Finder 和资源管理器中的应用文件使用打包时的默认图标。
+
+**查找设置**　在设置左上角输入配置项名称，选择结果可直接跳到对应控件。macOS 可按 ⌘F 聚焦搜索框，用方向键选择，按回车定位。
 
 **命令完成提醒（macOS）**　命令运行至少 10 秒，结束时如果你正在其他标签或窗口，原标签会出现圆点，回到该标签后清除。如果你切到了其他应用，xst 还会请求程序坞图标跳动一次。默认静音，可在「设置 → 终端 → 命令完成提醒」开启系统声音或关闭提醒。zsh 和 fish 新会话自动支持，其他 shell 需发送 OSC 133 的命令开始和结束标记。用 `&` 启动的后台作业有独立的生命周期，提醒跟随前台命令。
 

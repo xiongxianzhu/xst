@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">xst · 光标猫</title>
+  <defs>
+    <linearGradient id="sky" gradientUnits="userSpaceOnUse" x1="32" y1="232" x2="208" y2="14">
+      <stop offset="0" stop-color="#5866D9"/>
+      <stop offset="0.29" stop-color="#9964F3"/>
+      <stop offset="0.54" stop-color="#E550BB"/>
+      <stop offset="0.76" stop-color="#FF6163"/>
+      <stop offset="1" stop-color="#FFAD28"/>
+    </linearGradient>
+    <radialGradient id="ice" gradientUnits="userSpaceOnUse" cx="3" cy="248" r="139">
+      <stop stop-color="#60EBFC" stop-opacity="1"/>
+      <stop offset="1" stop-color="#60EBFC" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="pink" gradientUnits="userSpaceOnUse" cx="22" cy="29" r="157">
+      <stop stop-color="#FF88BD" stop-opacity="0.74"/>
+      <stop offset="1" stop-color="#FF88BD" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sun" gradientUnits="userSpaceOnUse" cx="220" cy="8" r="137">
+      <stop stop-color="#FFE062" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#FFE062" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="berry" gradientUnits="userSpaceOnUse" cx="244" cy="228" r="159">
+      <stop stop-color="#CD3DCE" stop-opacity="0.88"/>
+      <stop offset="1" stop-color="#CD3DCE" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="tangerine" gradientUnits="userSpaceOnUse" cx="197" cy="47" r="129">
+      <stop stop-color="#FF882F" stop-opacity="0.71"/>
+      <stop offset="1" stop-color="#FF882F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" gradientUnits="userSpaceOnUse" x1="42" y1="0" x2="184" y2="256">
+      <stop offset="0" stop-color="#FFF5E4"/>
+      <stop offset="0.47" stop-color="#FFB3C9"/>
+      <stop offset="1" stop-color="#B1D2FF"/>
+    </linearGradient>
+    <rect id="tile" x="1" y="1" width="254" height="254" rx="57"/>
+    <linearGradient id="fur" gradientUnits="userSpaceOnUse" x1="176" y1="45" x2="87" y2="211">
+      <stop offset="0" stop-color="#FFF9E5"/>
+      <stop offset="0.36" stop-color="#FFEBDC"/>
+      <stop offset="0.7" stop-color="#F8CCEB"/>
+      <stop offset="1" stop-color="#CAD1FF"/>
+    </linearGradient>
+    <path id="head" fill-rule="evenodd" d="M52 89 C52 76 48 59 47 46 C46 40 49 38 55 40
+      C69 45 87 56 100 65 C115 60 129 60 144 62
+      C152 53 162 43 172 36 C177 32 181 34 182 41
+      L186 77 C200 91 205 106 206 120
+      C208 125 214 127 220 129 Q224 131 221 135
+      C217 140 212 143 204 145 Q201 146 204 147 L210 150
+      Q213 152 209 155 C201 163 192 166 183 168
+      C169 189 151 200 129 204
+      C104 209 78 204 59 191 Q54 187 60 186 L68 185
+      C47 173 34 155 32 135 Q31 129 36 131 L43 133
+      C39 116 42 101 52 89 Z"/>
+  </defs>
+  <use href="#tile" fill="url(#sky)"/>
+  <use href="#tile" fill="url(#pink)"/>
+  <use href="#tile" fill="url(#berry)"/>
+  <use href="#tile" fill="url(#tangerine)"/>
+  <use href="#tile" fill="url(#sun)"/>
+  <use href="#tile" fill="url(#ice)"/>
+  <use href="#tile" fill="none" stroke="url(#rim)" stroke-width="1.15" opacity=".65"/>
+  <g transform="translate(2 6)">
+    <use href="#head" fill="url(#fur)"/>
+    <path d="M129 103 Q130.7 100.3 133.5 102 L149.1 110.8
+      Q153.1 113.1 149.4 115.9 L133.8 127 Q131.2 128.7 129.4 126
+      L128.3 124.2 Q127.1 122.3 129.2 120.8 L139.7 113.7
+      L129.8 108.2 Q127.4 106.8 128.5 104.3 Z" fill="#4E2D55"/>
+    <path d="M182.9 97.6 C185.3 97.2 187.5 99.9 188.1 103.3
+      C188.7 107.1 187.4 110 185.1 110.4 C182.7 110.8 180.5 108.3 179.9 104.7
+      C179.4 101.2 180.6 98 182.9 97.6 Z" fill="#4E2D55"/>
+    <path d="M165.8 127.2 Q166.9 125.2 170 124.8 L179 124 Q182 124 181.5 126.5
+      Q180.2 131.1 175.7 134.2 Q173.8 135.4 171.8 134 Q168 131.3 165.8 128.7 Q165.4 128 165.8 127.2 Z" fill="#94536F"/>
+  </g>
+</svg>

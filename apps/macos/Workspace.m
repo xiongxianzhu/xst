@@ -37,8 +37,9 @@ static const NSTimeInterval MinimumCommandDuration = 10;
 @property(nonatomic, strong) NSTextField *titleView;
 @property(nonatomic) BOOL current, editing, hover, unseenCompletion;
 @property(nonatomic) NSRect slot;
+@property(nonatomic, readonly) NSRect hoverBounds;
 @property(nonatomic, copy) NSString *hint;
-@property(nonatomic, strong) NSColor *ink, *ground, *accent;
+@property(nonatomic, strong) NSColor *ink, *accent;
 @property(nonatomic, copy) void (^reorder)(NSEvent *);
 @end
 @implementation TabButton {
@@ -64,20 +65,25 @@ static const NSTimeInterval MinimumCommandDuration = 10;
 - (void)closeFromButton:(id)sender {
     self.closeTab();
 }
+- (NSRect)hoverBounds {
+    return NSInsetRect(self.bounds, 1, 3);
+}
 - (void)drawRect:(NSRect)dirty {
     NSRect r = NSInsetRect(self.bounds, 0, 1);
-    if (_hover && NSApp.active) {
-        NSColor *fill = [self.ground blendedColorWithFraction:_dragging ? .27 : .15 ofColor:self.ink];
-        [fill setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:r xRadius:6 yRadius:6] fill];
+    if ((_hover && NSApp.active) || _dragging) {
+        NSRect bounds = self.hoverBounds;
+        CGFloat radius = NSHeight(bounds) / 2;
+        NSBezierPath *capsule = [NSBezierPath bezierPathWithRoundedRect:bounds xRadius:radius yRadius:radius];
+        [[self.ink colorWithAlphaComponent:_dragging ? .14 : .08] setFill];
+        [capsule fill];
+        if (_dragging) {
+            [self.accent setStroke];
+            [capsule stroke];
+        }
     }
     if (self.current) {
         [self.accent setFill];
         NSRectFill(NSMakeRect(NSMinX(r), self.isFlipped ? NSMaxY(r) - 2 : NSMinY(r), NSWidth(r), 2));
-    }
-    if (_dragging) {
-        [self.accent setStroke];
-        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(r, 1, 1) xRadius:5 yRadius:5] stroke];
     }
     if (self.editing)
         return;
@@ -179,6 +185,7 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     SessionTab *_current;
     NSView *_body, *_buttons;
     NSScrollView *_strip;
+    NSVisualEffectView *_tabHoverGlass;
     SessionTab *_dragTab;
     NSBox *_dropMark;
     TabIconButton *_add;
@@ -205,6 +212,15 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     _strip.borderType = NSNoBorder;
     _buttons = [NSView new];
     _strip.documentView = _buttons;
+    _tabHoverGlass = [NSVisualEffectView new];
+    _tabHoverGlass.material = NSVisualEffectMaterialHeaderView;
+    _tabHoverGlass.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+    _tabHoverGlass.alphaValue = .62;
+    _tabHoverGlass.wantsLayer = YES;
+    _tabHoverGlass.layer.masksToBounds = YES;
+    _tabHoverGlass.hidden = YES;
+    [_tabHoverGlass setAccessibilityElement:NO];
+    [_buttons addSubview:_tabHoverGlass];
     NSClipView *clip = _strip.contentView;
     clip.postsBoundsChangedNotifications = YES;
     [self addSubview:_strip];
@@ -353,7 +369,6 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
         b.bordered = NO;
         b.current = (tab == _current);
         b.ink = XColor(_config.colors[@"foreground"]);
-        b.ground = XColor(_config.colors[@"background"]);
         b.accent = XColor(_config.colors[@"accent"]);
         b.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
         b.titleView.font = b.font;
@@ -395,6 +410,12 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
         }
     }
     _add.hover = overAdd;
+    _tabHoverGlass.hidden = !hovered;
+    if (hovered) {
+        NSRect frame = [hovered convertRect:hovered.hoverBounds toView:_buttons];
+        _tabHoverGlass.frame = frame;
+        _tabHoverGlass.layer.cornerRadius = NSHeight(frame) / 2;
+    }
     for (SessionTab *tab in _tabs) {
         TabButton *button = tab.button;
         button.hover = (button == hovered);

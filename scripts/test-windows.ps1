@@ -13,6 +13,23 @@ public static class XstTestWindow {
     [DllImport("user32",CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr w,int msg,IntPtr zero,string value);
     [DllImport("user32")] public static extern IntPtr GetDlgItem(IntPtr w,int id);
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] private struct GuiThreadInfo {
+        public int size,flags;
+        public IntPtr active,focus,capture,menuOwner,moveSize,caret;
+        public Rect rcCaret;
+    }
+    [DllImport("user32")] private static extern bool GetGUIThreadInfo(uint thread,ref GuiThreadInfo info);
+    [DllImport("user32")] private static extern IntPtr GetAncestor(IntPtr window,uint flags);
+    [DllImport("user32")] private static extern uint MapVirtualKey(uint key,uint mode);
+    public static void KeyInEditor(IntPtr editor,uint key) {
+        uint pid,thread=GetWindowThreadProcessId(editor,out pid);
+        var info=new GuiThreadInfo();info.size=Marshal.SizeOf(info);
+        if(!GetGUIThreadInfo(thread,ref info) || GetAncestor(info.focus,2)!=editor)
+            throw new InvalidOperationException("设置窗口没有键盘焦点。");
+        long flags=1L | ((long)MapVirtualKey(key,0)<<16);
+        PostMessage(info.focus,0x100,(IntPtr)(long)key,(IntPtr)flags);
+        PostMessage(info.focus,0x101,(IntPtr)(long)key,(IntPtr)(flags|0xC0000000L));
+    }
     [DllImport("user32")] public static extern bool GetClientRect(IntPtr w,out Rect bounds);
     public static void DragMiddle(IntPtr w) {
         Rect r; GetClientRect(w,out r);
@@ -40,6 +57,7 @@ $previousConfig = $env:XST_CONFIG_DIR
 $previousTerminfo = $env:TERMINFO
 $env:XST_CONFIG_DIR = $runDir
 $env:TERMINFO = $runDir
+[IO.File]::WriteAllText((Join-Path $runDir 'settings.ini'), "appearance=system`r`n")
 try {
     $app = Start-Process -FilePath "$OutputDirectory/xst.exe" -WorkingDirectory $runDir -WindowStyle Hidden -PassThru
 } finally {
@@ -82,10 +100,21 @@ try {
     [XstTestWindow]::SendMessage($handle,0x102,[IntPtr]3,[IntPtr]::Zero) | Out-Null
     Start-Sleep -Milliseconds 500
     if ((Record-Shell 'interrupted')[0] -ne $first[0]) { throw 'Ctrl+C 未返回当前 shell' }
+    # A legacy config has no appIcon. Both existing terminal windows must update in place.
+    Invoke-Action 0
+    $otherWindow=[XstTestWindow]::Find($app.Id,'xst-terminal',$handle.ToInt64())
+    if ($otherWindow -eq [IntPtr]::Zero) { throw '未找到第二个图标测试窗口' }
+    function Read-WindowIcon([IntPtr]$window,[int]$kind) {
+        $icon=[XstTestWindow]::SendMessage($window,0x7F,[IntPtr]$kind,[IntPtr]::Zero)
+        if ($icon -eq [IntPtr]::Zero) { throw '窗口没有设置图标' }
+        return $icon
+    }
+    $catIcons=@((Read-WindowIcon $handle 0),(Read-WindowIcon $handle 1))
+    $otherCatIcons=@((Read-WindowIcon $otherWindow 0),(Read-WindowIcon $otherWindow 1))
     Invoke-Action 8
     $editor=[XstTestWindow]::Find($app.Id,'xst-editor')
     if ($editor -eq [IntPtr]::Zero) { throw '设置窗口未打开' }
-    Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+    Add-Type -AssemblyName @('UIAutomationClient','UIAutomationTypes')
     $settings=[Windows.Automation.AutomationElement]::FromHandle($editor)
     function Find-Setting($root,[string]$name,$type){
         $condition=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$name)
@@ -97,6 +126,46 @@ try {
         }
         throw "找不到设置控件 $name"
     }
+    $radio=[Windows.Automation.ControlType]::RadioButton
+    $selection=[Windows.Automation.SelectionItemPattern]::Pattern
+    $cat=Find-Setting $settings '幻彩光标猫' $radio
+    if (!$cat.GetCurrentPattern($selection).Current.IsSelected) { throw '旧配置未默认选中幻彩光标猫' }
+    $classic=Find-Setting $settings '经典' $radio
+    $classic.GetCurrentPattern($selection).Select()
+    foreach ($kind in 0,1) {
+        if ((Read-WindowIcon $handle $kind) -eq $catIcons[$kind] -or
+            (Read-WindowIcon $otherWindow $kind) -eq $otherCatIcons[$kind]) { throw '切换经典图标未更新所有窗口' }
+    }
+    if ((Get-Content -Raw (Join-Path $runDir 'settings.ini')) -notmatch '(?m)^appIcon=classic\r?$') {
+        throw '图标选择未即时写入设置'
+    }
+    $cat.GetCurrentPattern($selection).Select()
+    foreach ($kind in 0,1) {
+        if ((Read-WindowIcon $handle $kind) -ne $catIcons[$kind]) { throw '切回光标猫未恢复对应尺寸的图标' }
+    }
+    $classic.GetCurrentPattern($selection).Select()
+    [XstTestWindow]::SendMessage($otherWindow,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
+
+    $searchId=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'SettingsSearch')
+    $search=$settings.FindFirst([Windows.Automation.TreeScope]::Descendants,$searchId)
+    if (!$search) { throw '未找到设置搜索框' }
+    $editType=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit)
+    $searchInput=$search.FindFirst([Windows.Automation.TreeScope]::Descendants,$editType)
+    if (!$searchInput) { $searchInput=$search }
+    $searchInput.SetFocus()
+    $value=$searchInput.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+    $value.SetValue('xst-no-such-setting')
+    $null=Find-Setting $settings '未找到设置项' ([Windows.Automation.ControlType]::Text)
+    [XstTestWindow]::KeyInEditor($editor,0x1B)
+    for ($i=0;$i -lt 40 -and $value.Current.Value;$i++) { Start-Sleep -Milliseconds 50 }
+    if ($value.Current.Value) { throw 'Esc 未清除设置搜索' }
+    $value.SetValue('启动命令')
+    [XstTestWindow]::KeyInEditor($editor,0x0D)
+    $shellBox=Find-Setting $settings '启动命令' ([Windows.Automation.ControlType]::Edit)
+    if (!$shellBox.Current.HasKeyboardFocus) { throw '搜索未定位到启动命令控件' }
+    $searchInput.SetFocus()
+    $value.SetValue('主题')
+    [XstTestWindow]::KeyInEditor($editor,0x0D)
     $theme=Find-Setting $settings '主题' ([Windows.Automation.ControlType]::ComboBox)
     $theme.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
     $option=Find-Setting $settings '深色' ([Windows.Automation.ControlType]::ListItem)
@@ -169,6 +238,11 @@ try {
     $firstWindow=$handle
     $handle=[XstTestWindow]::Find($app.Id,'xst-terminal',$firstWindow.ToInt64())
     if ($handle -eq [IntPtr]::Zero) { throw '未创建第二个窗口' }
+    $windowIcons=@((Read-WindowIcon $handle 0),(Read-WindowIcon $handle 1))
+    # Older and newly created windows share the resource handles at the same DPI.
+    foreach ($kind in 0,1) {
+        if ($windowIcons[$kind] -eq $otherCatIcons[$kind]) { throw '新窗口使用了默认猫图标' }
+    }
     $windowShell=Record-Shell 'window'
     Send-Command 'exit'
     Start-Sleep -Milliseconds 600
@@ -185,7 +259,27 @@ try {
     foreach ($childProcessId in $first[0],$right[0],$bottom[0],$tab[0],$third[0],$windowShell[0]) {
         if (Get-Process -Id $childProcessId -ErrorAction SilentlyContinue) { throw "Shell 未回收 $childProcessId" }
     }
-    'Windows ConPTY、标签、分屏尺寸、关闭与进程回收测试通过'
+    $env:XST_CONFIG_DIR = $runDir
+    try {
+        $app=Start-Process -FilePath "$OutputDirectory/xst.exe" -WorkingDirectory $runDir -PassThru
+    } finally {
+        $env:XST_CONFIG_DIR = $previousConfig
+    }
+    for ($i=0;$i -lt 100;$i++) {
+        $handle=[XstTestWindow]::Find($app.Id)
+        if ($handle -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if ($handle -eq [IntPtr]::Zero) { throw '图标持久化验证未找到重启窗口' }
+    Invoke-Action 8
+    $editor=[XstTestWindow]::Find($app.Id,'xst-editor')
+    $settings=[Windows.Automation.AutomationElement]::FromHandle($editor)
+    $classic=Find-Setting $settings '经典' $radio
+    if (!$classic.GetCurrentPattern($selection).Current.IsSelected) { throw '重启后未保留经典图标选择' }
+    [XstTestWindow]::SendMessage($editor,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
+    [XstTestWindow]::PostMessage($handle,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
+    if (!$app.WaitForExit(10000)) { throw '图标持久化验证窗口未退出' }
+    'Windows 图标与搜索设置、ConPTY、标签、分屏尺寸、关闭与进程回收测试通过'
 } finally {
     if (!$app.HasExited) { $app.Kill(); $app.WaitForExit(); Start-Sleep -Milliseconds 250 }
     $target=[IO.Path]::GetFullPath($runDir)

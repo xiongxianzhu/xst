@@ -456,6 +456,7 @@ static void tabHoverTest(Config *cfg) {
     [ws layoutSubtreeIfNeeded];
     NSScrollView *scroll = [ws valueForKey:@"strip"];
     NSClipView *clip = scroll.contentView;
+    NSVisualEffectView *glass = [ws valueForKey:@"tabHoverGlass"];
     NSArray *tabs = [[ws valueForKey:@"tabs"] valueForKey:@"button"];
     NSButton *close = [tabs[0] valueForKey:@"closeButton"];
     NSButton *add = [ws valueForKey:@"add"];
@@ -475,6 +476,9 @@ static void tabHoverTest(Config *cfg) {
             NSButton *target = tabs[index.unsignedIntegerValue];
             NSButton *first = tabs[0];
             [clip scrollToPoint:NSMakePoint(NSMinX(target.frame) - NSMinX(first.frame), 0)];
+            check(!glass.hidden && glass.blendingMode == NSVisualEffectBlendingModeWithinWindow &&
+                  NSMidX(glass.frame) == NSMidX(target.frame) &&
+                  glass.layer.cornerRadius == NSHeight(glass.frame) / 2, @"滚动时毛玻璃胶囊跟随悬停标签");
             for (NSButton *button in tabs) {
                 BOOL expected = button == target;
                 check([[button valueForKey:@"hover"] boolValue] == expected &&
@@ -492,7 +496,7 @@ static void tabHoverTest(Config *cfg) {
         pointAtTab(win, ws, tabs[0]);
         check([closeRest isEqual:tabIconSnapshot(close)], @"鼠标离开关闭按钮时立即清除圆形底色");
         pointAtTab(win, ws, add);
-        check(close.hidden && ![addRest isEqual:tabIconSnapshot(add)], @"移到加号时只高亮新标签按钮");
+        check(glass.hidden && close.hidden && ![addRest isEqual:tabIconSnapshot(add)], @"移到加号时只高亮新标签按钮");
         [other makeKeyAndOrderFront:nil];
         check(waitFor(3, ^BOOL { return other.keyWindow; }) &&
               ![[add valueForKey:@"hover"] boolValue], @"其他窗口获得焦点时清除加号的悬停状态");
@@ -618,8 +622,8 @@ static void workspaceTest(Config *cfg) {
     shortcut(menu, win, @"t", NSEventModifierFlagCommand, 17);
     Terminal *other = (id)win.firstResponder;
     check(other != third && !third.window, @"后台标签脱离显示");
-    NSView *strip = [ws valueForKey:@"buttons"];
-    NSButton *left = strip.subviews.firstObject, *right = strip.subviews.lastObject;
+    NSArray *tabButtons = [[ws valueForKey:@"tabs"] valueForKey:@"button"];
+    NSButton *left = tabButtons.firstObject, *right = tabButtons.lastObject;
     NSPoint start = tabCenter(right), end = tabCenter(left);
     end.x -= 3;
     tabMouse(win, NSEventTypeLeftMouseDown, start, 1);
@@ -667,7 +671,7 @@ static void workspaceTest(Config *cfg) {
     [ws newTab:nil];
     Terminal *fresh = (id)win.firstResponder;
     NSButton *background =
-        [[strip subviews]
+        [[[ws valueForKey:@"tabs"] valueForKey:@"button"]
             filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"title == %@", @"开发"]]
             .firstObject;
     pointAtTab(win, ws, background);
@@ -693,6 +697,47 @@ static void workspaceTest(Config *cfg) {
 - (void)recordKey:(NSEvent *)event;
 - (void)resetShortcuts:(id)sender;
 @end
+static void settingsSearchTest(Settings *panel) {
+    NSWindow *window = panel.window;
+    NSRect previousFrame = window.frame;
+    NSUInteger previousPage = panel.selectedPage;
+    [window setContentSize:window.contentMinSize];
+    [NSApp activateIgnoringOtherApps:YES];
+    [window makeKeyAndOrderFront:nil];
+    NSSearchField *field = [panel valueForKey:@"settingsSearch"];
+    NSTableView *results = [panel valueForKey:@"resultsTable"];
+    NSScrollView *content = [panel valueForKey:@"scroll"];
+    NSEvent *find = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:window.windowNumber context:nil
+        characters:@"f" charactersIgnoringModifiers:@"f" isARepeat:NO keyCode:3];
+    check([window performKeyEquivalent:find] && field.currentEditor, @"⌘F 聚焦设置搜索");
+    void (^query)(NSString *) = ^(NSString *term) {
+        [field selectText:nil];
+        [(NSTextView *)field.currentEditor insertText:term replacementRange:NSMakeRange(NSNotFound, 0)];
+        pump(.1);
+    };
+    query(@"shortcuts.newTab:");
+    check(content.hidden && results.numberOfRows == 1, @"首次搜索可按完整配置键查找未加载的快捷键页");
+    [(NSTextView *)field.currentEditor doCommandBySelector:@selector(insertNewline:)];
+    NSView *shortcut = [panel valueForKey:@"keyButtons"][@"newTab:"];
+    check(panel.selectedPage == SettingsPageShortcuts && !content.hidden && !NSIsEmptyRect(shortcut.visibleRect) &&
+          window.firstResponder == shortcut, @"回车定位快捷键，滚动并聚焦可编辑操作");
+    query(@"appIcon");
+    check(results.numberOfRows == 2 && results.selectedRow == 0, @"按应用图标键找到两个图标选项");
+    [(NSTextView *)field.currentEditor doCommandBySelector:@selector(moveDown:)];
+    check(results.selectedRow == 1 && field.currentEditor, @"搜索框内的下方向键选择下一条结果");
+    check([results sendAction:results.action to:results.target] && panel.selectedPage == SettingsPageAppearance &&
+          [[(NSView *)window.firstResponder identifier] isEqual:@"classic"], @"点击结果定位经典图标且不更改配置");
+    query(@"font.family");
+    check(results.numberOfRows == 1, @"查找字体配置键");
+    query(@"__unmatched__");
+    check(results.numberOfRows == 0 && ![[panel valueForKey:@"noResults"] isHidden], @"无结果提示");
+    [(NSTextView *)field.currentEditor doCommandBySelector:@selector(cancelOperation:)];
+    check(!content.hidden && !field.stringValue.length && panel.selectedPage == SettingsPageAppearance,
+          @"Esc 清空查询并恢复原页");
+    [window setFrame:previousFrame display:YES];
+    panel.selectedPage = previousPage;
+}
 static void verifyRecording(Settings *guide, Config *cfg) {
     NSButton *button = [guide valueForKey:@"keyButtons"][@"newTab:"];
     check(button != nil, @"录入控件");
@@ -831,16 +876,16 @@ static NSButton *buttonNamed(NSView *view, NSString *title) {
     }
     return nil;
 }
-static BOOL showsDockIcon(NSView *view) {
+static BOOL showsDockIcon(NSView *view, NSString *style) {
     if (view.hiddenOrHasHiddenAncestor || NSIsEmptyRect(view.visibleRect))
         return NO;
     if ([view isKindOfClass:NSImageView.class]) {
         NSImage *image = ((NSImageView *)view).image;
-        if (image && [image.TIFFRepresentation isEqualToData:XAppIcon(image.size.width).TIFFRepresentation])
+        if (image && [image.TIFFRepresentation isEqualToData:XAppIcon(style, image.size.width).TIFFRepresentation])
             return YES;
     }
     for (NSView *child in view.subviews)
-        if (showsDockIcon(child)) return YES;
+        if (showsDockIcon(child, style)) return YES;
     return NO;
 }
 @interface Updates (RestartChecks)
@@ -986,7 +1031,27 @@ static void closeRootSplitTest(NSWindow *win, Config *cfg) {
     [win setContentSize:originalSize];
     [cfg setValueAt:@[@"appearance"] value:appearance];
 }
+// AppKit returns the Dock image in the display's color space and pixel format.
+static BOOL dockShowsIcon(NSString *style) {
+    uint8_t pixels[2][32 * 32 * 4] = {};
+    NSImage *images[] = { NSApp.applicationIconImage, XAppIcon(style, 512) };
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    for (int i = 0; i < 2; i++) {
+        CGImageRef image = [images[i] CGImageForProposedRect:NULL context:nil hints:nil];
+        check(image != NULL, @"程序坞图标资源可读取");
+        CGContextRef context = CGBitmapContextCreate(pixels[i], 32, 32, 8, 32 * 4, space,
+                                                      (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        CGContextDrawImage(context, CGRectMake(0, 0, 32, 32), image);
+        CGContextRelease(context);
+    }
+    CGColorSpaceRelease(space);
+    unsigned total = 0;
+    for (NSUInteger i = 0; i < sizeof pixels[0]; i++)
+        total += abs((int)pixels[0][i] - pixels[1][i]);
+    return total < 3 * sizeof pixels[0];
+}
 static void dockTest(Config *cfg) {
+    [cfg setValueAt:@[@"appIcon"] value:@"classic"];
     App *app = [[FixtureApp alloc] initWithConfig:cfg];
     [app applicationDidFinishLaunching:[NSNotification
                                            notificationWithName:NSApplicationDidFinishLaunchingNotification
@@ -996,6 +1061,19 @@ static void dockTest(Config *cfg) {
           @"中文菜单顺序");
     check(waitFor(3, ^BOOL { return [NSApp.keyWindow.contentView respondsToSelector:@selector(updateBackground)]; }), @"终端窗口已完成显示");
     NSWindow *first = NSApp.keyWindow;
+    check(dockShowsIcon(@"classic"), @"启动时使用已保存的经典图标");
+    Config *preferences = [[Config alloc] initWithDirectory:cfg.fileURL.URLByDeletingLastPathComponent];
+    [preferences setValueAt:@[@"menuBarExtra"] value:@YES];
+    for (NSString *style in @[@"cursor-cat", @"classic", @"cursor-cat"]) {
+        [preferences setValueAt:@[@"appIcon"] value:style];
+        NSData *menuIcon = XMenuIcon(style).TIFFRepresentation;
+        check(waitFor(3, ^BOOL {
+            NSStatusItem *extra = [app valueForKey:@"extra"];
+            return [cfg.values[@"appIcon"] isEqual:style] && dockShowsIcon(style) &&
+                   extra.button.image.isTemplate && [extra.button.image.TIFFRepresentation isEqual:menuIcon];
+        }), @"外部设置切换后立即更新程序坞和菜单栏图标");
+    }
+    [cfg setValueAt:@[@"menuBarExtra"] value:@NO];
     NSMenu *appMenu = NSApp.mainMenu.itemArray.firstObject.submenu;
     check([[appMenu itemWithTitle:@"设置"].keyEquivalent isEqual:@","] &&
           [appMenu itemWithTitle:@"检查更新"].action == @selector(updates:), @"应用菜单完整显示设置和检查更新");
@@ -1014,7 +1092,7 @@ static void dockTest(Config *cfg) {
         }
         menuAction(appMenu, @"关于 xst");
         waitForSheetButton(first, @"GitHub");
-        check(showsDockIcon(first.attachedSheet.contentView), @"关于弹窗显示程序坞图标");
+        check(showsDockIcon(first.attachedSheet.contentView, cfg.values[@"appIcon"]), @"关于弹窗显示程序坞图标");
         [waitForSheetButton(first, @"好") performClick:nil];
         check(waitFor(3, ^BOOL { return !first.attachedSheet; }), @"关于弹窗正常关闭");
         [first makeKeyAndOrderFront:nil];
@@ -1077,7 +1155,7 @@ static void dockTest(Config *cfg) {
     [guide.window setContentSize:guide.window.contentMinSize];
     [guide.window.contentView layoutSubtreeIfNeeded];
     NSView *aboutPage = [guide valueForKey:@"pages"][SettingsPageAbout];
-    check(showsDockIcon(aboutPage), @"最小窗口下的关于设置页显示程序坞图标");
+    check(showsDockIcon(aboutPage, cfg.values[@"appIcon"]), @"最小窗口下的关于设置页显示程序坞图标");
     check(github.target == guide && github.action == @selector(openRepository:) &&
           NSContainsRect(guide.window.contentView.bounds, [github convertRect:github.bounds toView:guide.window.contentView]) &&
           [guide.window makeFirstResponder:github], @"最小窗口下 GitHub 按钮可见且可获得焦点");
@@ -1317,6 +1395,7 @@ int main(void) {
         Config *cfg = [[Config alloc] initWithDirectory:dir];
         NSURL *file = [dir URLByAppendingPathComponent:@"config.json"];
         NSDictionary *defaults = cfg.values;
+        check([defaults[@"appIcon"] isEqual:@"cursor-cat"], @"新配置默认使用幻彩光标猫");
         NSArray *cases = @[
             @[ @"v0.2.0", @(NSOrderedDescending) ], @[ @"0.0.9", @(NSOrderedAscending) ],
             @[ @"0.1.0", @(NSOrderedSame) ], @[ @"v0.10.0", @(NSOrderedDescending) ]
@@ -1341,10 +1420,14 @@ int main(void) {
         check([readFile(file.path) isEqual:@"{"] && [cfg.values[@"opacity"] isEqual:@.75], @"无效文件保留");
         NSMutableDictionary *legacy = [defaults mutableCopy];
         [legacy removeObjectForKey:@"commandCompletionAlert"];
+        [legacy removeObjectForKey:@"appIcon"];
         legacy[@"language"] = @"en";
         [[NSJSONSerialization dataWithJSONObject:legacy options:0 error:nil] writeToURL:file atomically:YES];
         check(waitFor(2, ^BOOL { return !cfg.errorMessage && [cfg.values[@"language"] isEqual:@"en"]; }) &&
               [cfg.values[@"commandCompletionAlert"] isEqual:@"visual"], @"旧配置自动采用视觉提醒并保留所选语言");
+        check([cfg.values[@"appIcon"] isEqual:@"cursor-cat"], @"旧配置缺少图标项时使用幻彩光标猫");
+        [cfg setValueAt:@[@"appIcon"] value:@"unknown"];
+        check([cfg.values[@"appIcon"] isEqual:@"cursor-cat"], @"拒绝未提供的图标");
         [[NSJSONSerialization dataWithJSONObject:defaults options:0
                                            error:nil] writeToURL:file atomically:YES];
         check(waitFor(2,
@@ -1359,6 +1442,18 @@ int main(void) {
         Settings *settings = [[Settings alloc] initWithConfig:cfg];
         [settings showWindow:nil];
         NSWindow *preferences = settings.window;
+        settingsSearchTest(settings);
+        NSArray<NSButton *> *iconChoices = [settings valueForKey:@"iconChoices"];
+        check([iconChoices.firstObject.identifier isEqual:@"cursor-cat"] &&
+              iconChoices.firstObject.image && iconChoices.lastObject.image &&
+              iconChoices.firstObject.state == NSControlStateValueOn, @"两张预览卡默认选中幻彩光标猫");
+        for (NSButton *choice in iconChoices.reverseObjectEnumerator) {
+            [choice performClick:nil];
+            [settings refresh];
+            Config *reopened = [[Config alloc] initWithDirectory:dir];
+            check([reopened.values[@"appIcon"] isEqual:choice.identifier] && choice.state == NSControlStateValueOn,
+                  @"图标预览卡保存选择，重新读取一致");
+        }
         for (NSString *mode in @[@"light", @"dark"]) {
             [cfg setValueAt:@[@"appearance"] value:mode];
             [settings refresh];

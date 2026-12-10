@@ -104,7 +104,7 @@ Cargo workspace 在仓库根目录；共享终端状态机及 C ABI 在 `crates/
 
 ## 外观与交互
 
-Logo 由折角提示符与等粗水平光标组成。程序坞与 Windows 应用图标共用透明底墨黑（#25282D）标志，菜单栏和设置侧栏使用透明底模板图形，由 AppKit 随外观着色。菜单栏入口可在终端设置中开启，点击后显示操作菜单。[程序坞源文件](../assets/xst.svg) · [菜单栏模板](../assets/MenuPromptTemplate.svg) · [Apple 菜单栏指南](https://developer.apple.com/design/human-interface-guidelines/the-menu-bar#Menu-bar-extras)
+应用图标由配置项 `appIcon` 控制。`cursor-cat` 为默认的幻彩光标猫，`classic` 为经典终端提示符。缺少该项的旧配置采用默认图标。macOS 主程序与设置助手均打包两套图像，程序坞使用彩色图标，菜单栏与设置侧栏由 AppKit 为单色模板着色。Windows 在可执行文件中嵌入两套图标资源，按选择更新窗口图标。[光标猫素材](../assets/icons/cursor-cat) · [经典图标](../assets/xst.svg)
 
 macOS 标题栏与正文共用透明窗口，主题底色和背景图在同一图层组内合成。背景不透明度默认 94%，可调范围为 0% 到 100%。文字、光标与搜索栏独立绘制。设置通过应用菜单或 ⌘, 打开。
 

@@ -45,6 +45,7 @@ struct Option {
 };
 inline std::vector<Option> options() {
     std::vector<Option> items = {{L"appearance", L"外观（system / light / dark）", L"system"},
+                                 {L"appIcon", L"应用图标（classic / cursor-cat）", L"cursor-cat"},
                                  {L"font", L"等宽字体", L"Consolas"},
                                  {L"size", L"字号", L"14"},
                                  {L"shell", L"Shell 命令行", L"powershell.exe -NoLogo"},
@@ -94,6 +95,8 @@ inline Values loadSettings() {
             if (name.rfind(L"key.", 0) == 0) configured.insert(name);
         }
     }
+    if (v[L"appIcon"] != L"classic")
+        v[L"appIcon"] = L"cursor-cat";
     // Keep bindings chosen before these actions existed.
     for (int i = FindOutput; i < ActionCount; ++i) {
         auto key = std::wstring(L"key.") + actions[i].id;

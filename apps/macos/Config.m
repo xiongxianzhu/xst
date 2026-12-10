@@ -34,6 +34,7 @@ static NSDictionary *Defaults(void) {
         @"backgroundImagePath" : @"",
         @"backgroundImageOpacity" : @0.22,
         @"appearance" : @"system",
+        @"appIcon" : @"cursor-cat",
         @"cursor" : @{@"shape" : @"bar", @"blink" : @YES, @"color" : @"accent"},
         @"dark" : @{
             @"preset" : @"Codex",
@@ -123,6 +124,8 @@ static NSString *Validate(id v) {
         return @"font.size（9–36）";
     if (![@[ @"system", @"light", @"dark" ] containsObject:v[@"appearance"]])
         return @"appearance";
+    if (![@[ @"cursor-cat", @"classic" ] containsObject:v[@"appIcon"]])
+        return @"appIcon (cursor-cat / classic)";
     NSDictionary *c = v[@"cursor"];
     if (![@[ @"block", @"bar", @"underline" ] containsObject:c[@"shape"]])
         return @"cursor.shape";
@@ -223,10 +226,11 @@ static NSString *Validate(id v) {
     if (data && [data isEqual:_last] && !_errorMessage)
         return;
     id v = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:&e] : nil;
-    if ([v isKindOfClass:NSDictionary.class] && (!v[@"language"] || !v[@"commandCompletionAlert"])) {
+    if ([v isKindOfClass:NSDictionary.class] && (!v[@"language"] || !v[@"commandCompletionAlert"] || !v[@"appIcon"])) {
         NSMutableDictionary *legacy = [v mutableCopy];
         legacy[@"language"] = v[@"language"] ?: @"zh-Hans";
         legacy[@"commandCompletionAlert"] = v[@"commandCompletionAlert"] ?: @"visual";
+        legacy[@"appIcon"] = v[@"appIcon"] ?: @"cursor-cat";
         v = legacy;
     }
     NSString *bad = e.localizedDescription ?: Validate(v);

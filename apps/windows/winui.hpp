@@ -22,6 +22,7 @@ std::unique_ptr<WindowBar> makeWindowBar(HWND window, std::function<void(size_t)
 struct SettingsView {
     virtual ~SettingsView() = default;
     virtual bool flush() = 0;
+    virtual void setAppIcon(const std::wstring &value) = 0;
     virtual void resize(int width, int height) = 0;
 };
 std::unique_ptr<SettingsView> makeSettingsView(

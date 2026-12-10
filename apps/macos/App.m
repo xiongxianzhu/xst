@@ -68,6 +68,7 @@
     SettingsProcess *_settings;
     Updates *_updates;
     NSStatusItem *_extra;
+    NSString *_appliedIcon;
     __weak NSMenu *_windowMenu, *_installedMenu;
     __weak Workspace *_menuWorkspace;
     NSString *_menuLanguage;
@@ -248,16 +249,11 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
         return;
     }
     if (!_extra) {
-        NSImage *image = [NSBundle.mainBundle imageForResource:@"MenuPromptTemplate"];
-        if (!image)
-            return;
-        image.size = NSMakeSize(18, 18);
-        image.template = YES;
         _extra = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-        _extra.button.image = image;
         _extra.button.toolTip = @"xst";
         [_extra.button setAccessibilityLabel:@"xst"];
     }
+    _extra.button.image = XMenuIcon(_config.values[@"appIcon"]);
     NSMenu *menu = [self applicationDockMenu:NSApp];
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:XText(@"设置", @"Settings") action:@selector(settings:) keyEquivalent:@""]
@@ -272,6 +268,14 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     _extra.menu = menu;
 }
 - (void)apply {
+    NSString *style = _config.values[@"appIcon"];
+    if (![_appliedIcon isEqual:style]) {
+        NSImage *icon = XAppIcon(style, 512);
+        if (icon) {
+            NSApp.applicationIconImage = icon;
+            _appliedIcon = [style copy];
+        }
+    }
     NSString *name = _config.values[@"appearance"];
     NSApp.appearance = [name isEqual:@"system"]
                            ? nil
@@ -298,10 +302,6 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
 - (void)displaySettings:(NSNotification *)n {
     [self apply];
 }
-- (void)loadDockIcon {
-    NSImage *icon = XAppIcon(512);
-    if (icon) NSApp.applicationIconImage = icon;
-}
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     _wallpaper = [Wallpaper new];
     if (!_config)
@@ -319,7 +319,6 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
              object:nil];
     [self apply];
     [self newWindow:nil];
-    [self loadDockIcon];
     _updates = [Updates new];
     _updates.availabilityChanged = ^{ [weak refreshReleaseButtons]; };
     [_updates startMonitoring];
@@ -452,7 +451,7 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     NSWindow *host = [self activateTerminalWindow];
     if (!host) return;
     NSAlert *alert = [NSAlert new];
-    alert.icon = XAppIcon(64);
+    alert.icon = XAppIcon(_config.values[@"appIcon"], 64);
     alert.messageText = XText(@"关于 xst", @"About xst");
     NSString *build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"];
     NSString *version = build.length ? [NSString stringWithFormat:@"%@ (%@)", XAppVersion(), build] : XAppVersion();
