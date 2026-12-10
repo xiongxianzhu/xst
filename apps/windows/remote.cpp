@@ -2,7 +2,9 @@
 #include "remote.hpp"
 #include "remote_ids.h"
 #include "settings.hpp"
+#include "remote_theme.hpp"
 #include <shobjidl.h>
+#include <wincred.h>
 #include <wrl/client.h>
 #include <commctrl.h>
 #include <condition_variable>
@@ -54,6 +56,16 @@ std::optional<fs::path> choose(HWND owner, bool folder, const wchar_t *title) {
 fs::path hostPath() { return settingsPath().parent_path() / L"ssh-hosts.txt"; }
 } // namespace
 
+static bool credentialId(const std::wstring &id) {
+    GUID guid{};
+    return id.size() == 38 && SUCCEEDED(CLSIDFromString(id.c_str(),&guid));
+}
+std::wstring credentialTarget(std::wstring_view destination,unsigned port,std::wstring_view id) {
+    return L"xst/ssh/" + std::wstring(id) + L"/" + std::to_wstring(port) + L"/" + std::wstring(destination);
+}
+static std::wstring hostCredential(const RemoteHost &host) {
+    return credentialTarget(host.user.empty() ? host.host : host.user + L"@" + host.host,host.port,host.passwordRef);
+}
 std::wstring updateRemoteHost(const RemoteHost *before, const RemoteHost *after) {
     if ((!before && !after) || (after && !validRemoteHost(*after)))
         return L"远程主机配置无效。";
@@ -90,10 +102,37 @@ std::wstring updateRemoteHost(const RemoteHost *before, const RemoteHost *after)
         hosts.push_back(*after);
     }
     std::ostringstream out;
-    for (const auto &h : hosts)
+    for (const auto &h : hosts) {
         out << std::quoted(utf8(h.name)) << ' ' << std::quoted(utf8(h.host)) << ' '
-            << std::quoted(utf8(h.user)) << ' ' << h.port << ' ' << std::quoted(utf8(h.identity)) << '\n';
-    return writeAtomic(path, out.str()) ? L"" : L"无法保存远程主机。";
+            << std::quoted(utf8(h.user)) << ' ' << h.port << ' ' << std::quoted(utf8(h.identity));
+        if (!h.passwordRef.empty()) out << ' ' << std::quoted(utf8(h.passwordRef));
+        out << '\n';
+    }
+    if (!writeAtomic(path,out.str())) return L"无法保存远程主机。";
+    if (before && credentialId(before->passwordRef) && (!after || hostCredential(*before) != hostCredential(*after)))
+        CredDeleteW(hostCredential(*before).c_str(),CRED_TYPE_GENERIC,0);
+    return {};
+}
+std::wstring saveHostForm(const RemoteHost *original, RemoteHost updated, std::wstring_view password) {
+    if (updated.passwordRef.empty() || password.empty()) return updateRemoteHost(original,&updated);
+    if (password.size() > 1022 || password.find_first_of(L"\r\n") != password.npos ||
+        WideCharToMultiByte(CP_UTF8,0,password.data(),int(password.size()),nullptr,0,nullptr,nullptr)>1022)
+        return L"密码过长或含有换行符。";
+    GUID guid{};
+    wchar_t id[40]{};
+    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid,id,40)) return L"无法创建凭据。";
+    updated.passwordRef=id;
+    auto target=hostCredential(updated);
+    CREDENTIALW record{};
+    record.Type=CRED_TYPE_GENERIC;
+    record.TargetName=target.data();
+    record.CredentialBlobSize=DWORD(password.size()*sizeof(wchar_t));
+    record.CredentialBlob=reinterpret_cast<LPBYTE>(const_cast<wchar_t*>(password.data()));
+    record.Persist=CRED_PERSIST_LOCAL_MACHINE;
+    if (!CredWriteW(&record,0)) return L"无法将密码保存到当前用户的 Windows 凭据管理器。";
+    auto problem=updateRemoteHost(original,&updated);
+    if (!problem.empty()) CredDeleteW(target.c_str(),CRED_TYPE_GENERIC,0);
+    return problem;
 }
 namespace {
 std::wstring quotedArgument(const std::wstring &arg) {
@@ -111,62 +150,14 @@ std::wstring quotedArgument(const std::wstring &arg) {
     result.append(2 * slashes, L'\\');
     return result + L'"';
 }
-INT_PTR CALLBACK hostProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
-    auto old = reinterpret_cast<const RemoteHost *>(GetWindowLongPtrW(w, DWLP_USER));
-    if (m == WM_INITDIALOG) {
-        old = reinterpret_cast<const RemoteHost *>(lp);
-        SetWindowLongPtrW(w, DWLP_USER, lp);
-        if (old) {
-            SetDlgItemTextW(w, IDC_HOST_NAME, old->name.c_str());
-            SetDlgItemTextW(w, IDC_HOST_ADDRESS, old->host.c_str());
-            SetDlgItemTextW(w, IDC_HOST_USER, old->user.c_str());
-            if (old->port)
-                SetDlgItemInt(w, IDC_HOST_PORT, old->port, FALSE);
-            SetDlgItemTextW(w, IDC_HOST_IDENTITY, old->identity.c_str());
-        }
-        return TRUE;
-    }
-    if (m != WM_COMMAND)
-        return FALSE;
-    switch (LOWORD(wp)) {
-    case IDC_HOST_BROWSE:
-        if (auto key = choose(w, false, L"选择私钥文件"))
-            SetDlgItemTextW(w, IDC_HOST_IDENTITY, key->c_str());
-        return TRUE;
-    case IDOK: {
-        auto port = field(w, IDC_HOST_PORT);
-        BOOL validPort = FALSE;
-        UINT n = GetDlgItemInt(w, IDC_HOST_PORT, &validPort, FALSE);
-        if (!port.empty() &&
-            (!validPort || n == 0 || n > 65535 || port.find_first_not_of(L"0123456789") != port.npos)) {
-            MessageBoxW(w, L"端口应留空或填写 1 到 65535 的整数。", L"远程主机", MB_ICONWARNING);
-            return TRUE;
-        }
-        RemoteHost host{field(w, IDC_HOST_NAME), field(w, IDC_HOST_ADDRESS), field(w, IDC_HOST_USER),
-                        field(w, IDC_HOST_IDENTITY), static_cast<uint16_t>(n)};
-        if (host.host.size() > 2 && host.host.front() == L'[' && host.host.back() == L']')
-            host.host = host.host.substr(1, host.host.size() - 2);
-        auto error = validRemoteHost(host) ? updateRemoteHost(old, &host)
-                                           : L"请填写名称、有效的主机名或 IP 地址，用户名单独填写。";
-        if (!error.empty())
-            MessageBoxW(w, error.c_str(), L"远程主机", MB_ICONWARNING);
-        else
-            EndDialog(w, IDOK);
-        return TRUE;
-    }
-    case IDCANCEL:
-        EndDialog(w, IDCANCEL);
-        return TRUE;
-    }
-    return FALSE;
-}
 } // namespace
 
 bool validRemoteHost(const RemoteHost &h) {
     return !h.name.empty() && h.name.size() <= 128 && singleLine(h.name) && !h.host.empty() &&
            h.host.size() <= 253 && h.host.front() != L'-' && token(h.host, L"-._:%") &&
            h.user.size() <= 128 && token(h.user, L"-._+") && (h.user.empty() || h.user.front() != L'-') &&
-           singleLine(h.identity);
+           singleLine(h.identity) && (h.passwordRef.empty() ||
+               (h.identity.empty() && (h.passwordRef == L"prompt" || credentialId(h.passwordRef))));
 }
 std::vector<RemoteHost> remoteHosts(std::wstring &error) {
     error.clear();
@@ -181,13 +172,13 @@ std::vector<RemoteHost> remoteHosts(std::wstring &error) {
     }
     for (std::string line; std::getline(in, line);) {
         std::istringstream row(line);
-        std::string n, h, u, k;
+        std::string n, h, u, k, ref;
         unsigned p;
         if (row >> std::quoted(n) >> std::quoted(h) >> std::quoted(u) >> p >> std::quoted(k) &&
-            (row >> std::ws).eof() && p <= 65535) {
+            ((row >> std::ws).eof() || (row >> std::quoted(ref) && (row >> std::ws).eof())) && p <= 65535) {
             RemoteHost item{wide(n.data(), int(n.size())), wide(h.data(), int(h.size())),
                             wide(u.data(), int(u.size())), wide(k.data(), int(k.size())),
-                            static_cast<uint16_t>(p)};
+                            static_cast<uint16_t>(p),wide(ref.data(),int(ref.size()))};
             if (validRemoteHost(item)) {
                 result.push_back(std::move(item));
                 continue;
@@ -200,9 +191,9 @@ std::vector<RemoteHost> remoteHosts(std::wstring &error) {
         error = L"读取远程主机时出现错误。";
     return result;
 }
-bool editRemoteHost(HWND w, const RemoteHost *old) {
-    return DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_REMOTE_HOST), w, hostProc,
-                           reinterpret_cast<LPARAM>(old)) == IDOK;
+std::optional<std::wstring> choosePrivateKey(HWND owner) {
+    if (auto file = choose(owner, false, L"选择私钥文件")) return file->wstring();
+    return std::nullopt;
 }
 bool deleteRemoteHost(HWND w, const RemoteHost &h) {
     if (MessageBoxW(w, (L"从主机列表移除“" + h.name + L"”？").c_str(), L"删除主机配置",
@@ -226,6 +217,10 @@ std::wstring sshCommand(const RemoteHost &h, bool sftp) {
         args.push_back(sftp ? L"-P" : L"-p");
         args.push_back(std::to_wstring(h.port));
     }
+    if (!h.passwordRef.empty()) {
+        args.push_back(L"-oPreferredAuthentications=password");
+        if (h.passwordRef!=L"prompt") args.push_back(L"-oNumberOfPasswordPrompts=1");
+    }
     if (!h.identity.empty()) {
         args.push_back(L"-i");
         args.push_back(h.identity);
@@ -245,12 +240,8 @@ std::wstring sshCommand(const RemoteHost &h, bool sftp) {
 namespace {
 constexpr UINT FileResultReady = WM_APP + 74;
 constexpr wchar_t FileWindowProperty[] = L"xst.remote.files";
-struct Entry {
-    std::string name;
-    uint8_t kind;
-    uint64_t size;
-};
-enum class Operation { List, Upload, Download, Rename, Remove };
+using Entry = FileListEntry;
+enum class Operation { List, Upload, Download, Rename, Remove, MakeDirectory };
 struct Request {
     Operation op = Operation::List;
     std::string directory = ".", source, destination;
@@ -295,8 +286,8 @@ class FileWorker : public std::enable_shared_from_this<FileWorker> {
             auto dest = utf8(host.user.empty() ? host.host : host.user + L"@" + host.host);
             auto identity = utf8(host.identity);
             char *error = nullptr;
-            client = xst_sftp_open_cancellable(dest.c_str(), host.port,
-                                               identity.empty() ? nullptr : identity.c_str(), nullptr,
+            client = xst_sftp_open_auth(dest.c_str(), host.port,
+                                               identity.empty() ? nullptr : identity.c_str(), nullptr,utf8(host.passwordRef).c_str(),
                                                cancel.get(), &error);
             auto details = takeString(error);
             if (!client) {
@@ -310,6 +301,9 @@ class FileWorker : public std::enable_shared_from_this<FileWorker> {
         auto src = request.source.c_str(), dst = request.destination.c_str();
         switch (request.op) {
         case Operation::List:
+            break;
+        case Operation::MakeDirectory:
+            error=xst_sftp_mkdir(client,dst);
             break;
         case Operation::Upload:
             error = xst_sftp_upload(client, src, dst);
@@ -326,7 +320,7 @@ class FileWorker : public std::enable_shared_from_this<FileWorker> {
         }
         if (error) {
             result.status = L"操作失败：" + display(takeString(error));
-            result.refreshNeeded = true;
+            result.refreshNeeded = request.op!=Operation::MakeDirectory;
             return result;
         }
         char *resolved = nullptr;
@@ -405,9 +399,12 @@ class FileWorker : public std::enable_shared_from_this<FileWorker> {
 };
 
 INT_PTR CALLBACK renameProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    if(auto result=remoteSurfaceMessage(w,m,wp,lp)) return result;
     if (m == WM_INITDIALOG) {
         SetWindowLongPtrW(w, DWLP_USER, lp);
-        SetDlgItemTextW(w, IDC_NEW_NAME, reinterpret_cast<std::wstring *>(lp)->c_str());
+        auto &initial=*reinterpret_cast<std::wstring*>(lp);
+        if(initial.empty()){SetWindowTextW(w,L"新建目录");SetDlgItemTextW(w,IDOK,L"创建");}
+        SetDlgItemTextW(w,IDC_NEW_NAME,initial.c_str());
         return TRUE;
     }
     if (m != WM_COMMAND)
@@ -442,7 +439,8 @@ bool localName(const std::wstring &n) {
              wcschr(L"0123456789¹²³", stem.back()));
 }
 struct FilesView {
-    HWND window{}, list{};
+    HWND window{};
+    std::unique_ptr<RemoteFileSurface> surface;
     RemoteHost host;
     std::function<void()> interactive;
     std::shared_ptr<FileWorker> worker;
@@ -451,27 +449,20 @@ struct FilesView {
     bool busy = false;
 
     const Entry *selection() const {
-        int i = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        int i = surface->selection();
         return i >= 0 && size_t(i) < entries.size() ? &entries[i] : nullptr;
     }
     void controls() {
         auto item = selection();
         bool ready = !busy && !directory.empty();
-        EnableWindow(GetDlgItem(window, IDC_FILES_UP), ready && directory != "/");
-        EnableWindow(GetDlgItem(window, IDC_FILES_REFRESH), !busy);
-        EnableWindow(GetDlgItem(window, IDC_FILES_UPLOAD), ready);
-        EnableWindow(GetDlgItem(window, IDC_FILES_FOLDER), ready);
-        EnableWindow(GetDlgItem(window, IDC_FILES_DOWNLOAD),
-                     ready && item && (item->kind == 1 || item->kind == 2));
-        EnableWindow(GetDlgItem(window, IDC_FILES_RENAME), ready && item);
-        EnableWindow(GetDlgItem(window, IDC_FILES_DELETE), ready && item);
+        surface->setActions(busy,ready,directory=="/",item?item->kind:0);
     }
     void submit(Request request, const wchar_t *status) {
         if (busy)
             return;
         busy = true;
         controls();
-        SetDlgItemTextW(window, IDC_FILES_STATUS, status);
+        surface->setStatus(status);
         worker->submit(std::move(request));
     }
     void displayResult() {
@@ -480,33 +471,13 @@ struct FilesView {
             return;
         if (!result->directory.empty() || result->refreshNeeded) {
             entries = std::move(result->entries);
-            ListView_DeleteAllItems(list);
-            if (!result->directory.empty()) {
-                directory = std::move(result->directory);
-                SetDlgItemTextW(window, IDC_FILES_PATH, display(directory).c_str());
-                for (size_t i = 0; i < entries.size(); ++i) {
-                    auto &e = entries[i];
-                    auto name = display(e.name);
-                    LVITEMW row{};
-                    row.mask = LVIF_TEXT;
-                    row.iItem = static_cast<int>(i);
-                    row.pszText = name.data();
-                    int index = ListView_InsertItem(list, &row);
-                    auto kind = e.kind == 2   ? L"目录"
-                                : e.kind == 1 ? L"文件"
-                                : e.kind == 3 ? L"符号链接"
-                                              : L"其他";
-                    ListView_SetItemText(list, index, 1, const_cast<wchar_t *>(kind));
-                    if (e.kind == 1) {
-                        auto size = std::to_wstring(e.size);
-                        ListView_SetItemText(list, index, 2, size.data());
-                    }
-                }
-            }
+            if (!result->directory.empty()) directory=std::move(result->directory);
+            surface->setEntries(entries,display(directory));
         }
+        if (result->directory.empty()) surface->restorePath();
         busy = false;
         controls();
-        SetDlgItemTextW(window, IDC_FILES_STATUS, result->status.c_str());
+        surface->setStatus(result->status.c_str());
     }
     void openSelection() {
         if (auto item = selection(); item && !busy && (item->kind == 2 || item->kind == 3))
@@ -527,6 +498,14 @@ struct FilesView {
             openSelection();
             return;
         }
+        if (id==IDC_FILES_PATH) {
+            auto typed=surface->typedPath();
+            if (typed.empty() || !singleLine(typed)) {surface->restorePath();return;}
+            auto target=utf8(typed);
+            if (target.front()!='/' && !directory.empty()) target=join(directory,target);
+            submit({Operation::List,target,{},{}},L"正在读取目录…");
+            return;
+        }
         if (id == IDC_FILES_REFRESH || id == IDC_FILES_UP) {
             auto path = directory.empty() ? "." : directory;
             if (id == IDC_FILES_UP)
@@ -536,12 +515,19 @@ struct FilesView {
         }
         if (directory.empty())
             return;
+        if (id==IDC_FILES_MKDIR) {
+            std::wstring name;
+            if(DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_REMOTE_RENAME),window,
+                               renameProc,reinterpret_cast<LPARAM>(&name))==IDOK)
+                submit({Operation::MakeDirectory,directory,{},join(directory,utf8(name))},L"正在创建目录…");
+            return;
+        }
         if (id == IDC_FILES_UPLOAD || id == IDC_FILES_FOLDER) {
             bool folder = id == IDC_FILES_FOLDER;
             if (auto file = choose(window, folder, folder ? L"上传本机目录" : L"上传本机文件")) {
                 auto name = utf8(file->filename().wstring());
                 if (name.empty()) {
-                    SetDlgItemTextW(window, IDC_FILES_STATUS, L"请选择具体的文件或子目录。");
+                    surface->setStatus(L"请选择具体的文件或子目录。");
                     return;
                 }
                 submit({Operation::Upload, directory, utf8(file->wstring()), join(directory, name)},
@@ -558,7 +544,7 @@ struct FilesView {
             if (item->kind != 1 && item->kind != 2)
                 return;
             if (!localName(name)) {
-                SetDlgItemTextW(window, IDC_FILES_STATUS, L"此名称不能用作 Windows 文件名，请先重命名。");
+                surface->setStatus(L"此名称不能用作 Windows 文件名，请先重命名。");
                 return;
             }
             if (auto folder = choose(window, true, L"下载到本机目录"))
@@ -579,123 +565,48 @@ struct FilesView {
                 submit({Operation::Remove, directory, remote, {}}, L"正在删除…");
         }
     }
-    void resize() {
-        RECT scale{0, 0, 4, 8}, client{};
-        MapDialogRect(window, &scale);
-        GetClientRect(window, &client);
-        auto x = [&](int d) { return MulDiv(d, scale.right, 4); };
-        auto y = [&](int d) { return MulDiv(d, scale.bottom, 8); };
-        int bottom = client.bottom - y(78), width = client.right;
-        auto move = [&](int id, int left, int top, int w, int h) {
-            MoveWindow(GetDlgItem(window, id), left, top, w, h, TRUE);
-        };
-        move(IDC_FILES_PATH, x(95), y(10), width - x(103), y(14));
-        move(IDC_FILES_LIST, x(8), y(29), width - x(16), bottom - y(35));
-        const int ids[] = {IDC_FILES_UPLOAD, IDC_FILES_FOLDER, IDC_FILES_DOWNLOAD, IDC_FILES_RENAME,
-                           IDC_FILES_DELETE};
-        const int left[] = {8, 67, 126, 173, 222}, sizes[] = {55, 55, 43, 45, 40};
-        for (int i = 0; i < 5; ++i)
-            move(ids[i], x(left[i]), bottom, x(sizes[i]), y(17));
-        move(IDC_FILES_TERMINAL, width - x(86), bottom, x(78), y(17));
-        move(IDC_FILES_STATUS, x(8), bottom + y(24), width - x(16), y(46));
-        ListView_SetColumnWidth(list, 0, std::max<int>(x(110), width - x(156)));
-        ListView_SetColumnWidth(list, 1, x(62));
-        ListView_SetColumnWidth(list, 2, x(62));
-    }
 };
-INT_PTR CALLBACK filesProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
-    auto view = reinterpret_cast<FilesView *>(GetWindowLongPtrW(w, DWLP_USER));
-    if (m == WM_INITDIALOG) {
-        auto &initial = *reinterpret_cast<std::unique_ptr<FilesView> *>(lp);
-        view = initial.release();
-        SetWindowLongPtrW(w, DWLP_USER, reinterpret_cast<LONG_PTR>(view));
-        SetPropW(w, FileWindowProperty, reinterpret_cast<HANDLE>(1));
-        view->window = w;
-        view->list = GetDlgItem(w, IDC_FILES_LIST);
-        SetWindowTextW(w, (L"远程文件 · " + view->host.name).c_str());
-        ListView_SetExtendedListViewStyle(view->list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-        const wchar_t *cols[] = {L"名称", L"类型", L"字节"};
-        for (int i = 0; i < 3; ++i) {
-            LVCOLUMNW col{};
-            col.mask = LVCF_TEXT;
-            col.pszText = const_cast<wchar_t *>(cols[i]);
-            ListView_InsertColumn(view->list, i, &col);
-        }
-        view->resize();
-        view->worker = std::make_shared<FileWorker>(w, view->host);
-        view->worker->start();
-        view->submit({}, L"正在连接 SFTP…");
-        return TRUE;
-    }
-    if (!view)
-        return FALSE;
-    switch (m) {
-    case FileResultReady:
-        view->displayResult();
-        return TRUE;
-    case WM_SIZE:
-        if (wp != SIZE_MINIMIZED)
-            view->resize();
-        return TRUE;
-    case WM_GETMINMAXINFO: {
-        RECT minSize{0, 0, 370, 200}, outer{}, client{};
-        MapDialogRect(w, &minSize);
-        GetWindowRect(w, &outer);
-        GetClientRect(w, &client);
-        auto p = reinterpret_cast<MINMAXINFO *>(lp);
-        p->ptMinTrackSize = {minSize.right + outer.right - outer.left - client.right,
-                             minSize.bottom + outer.bottom - outer.top - client.bottom};
-        return TRUE;
-    }
+LRESULT CALLBACK filesProc(HWND w,UINT m,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR data) {
+    auto view=reinterpret_cast<FilesView*>(data);
+    switch(m) {
+    case FileResultReady: view->displayResult(); return 0;
+    case RemoteThemeChanged: view->surface->applyTheme(); return 0;
     case WM_COMMAND:
-        view->command(LOWORD(wp));
-        return TRUE;
-    case WM_NOTIFY: {
-        auto note = reinterpret_cast<NMHDR *>(lp);
-        if (note->idFrom != IDC_FILES_LIST)
-            return FALSE;
-        if (note->code == LVN_ITEMCHANGED)
-            view->controls();
-        else if (note->code == NM_DBLCLK)
-            view->openSelection();
-        else if (note->code == LVN_KEYDOWN) {
-            auto key = reinterpret_cast<NMLVKEYDOWN *>(lp)->wVKey;
-            if (key == VK_RETURN)
-                view->openSelection();
-            else if (key == VK_BACK && !view->directory.empty())
-                view->command(IDC_FILES_UP);
-            else if (key == VK_F2)
-                view->command(IDC_FILES_RENAME);
-            else if (key == VK_DELETE)
-                view->command(IDC_FILES_DELETE);
+        if (!lp) {
+            if (LOWORD(wp)==IDC_FILES_LIST) view->controls();
+            else view->command(LOWORD(wp));
+            return 0;
         }
-        return FALSE;
-    }
-    case WM_CLOSE:
-        DestroyWindow(w);
-        return TRUE;
+        break;
     case WM_NCDESTROY:
-        RemovePropW(w, FileWindowProperty);
-        SetWindowLongPtrW(w, DWLP_USER, 0);
+        RemoveWindowSubclass(w,filesProc,1);
+        RemovePropW(w,FileWindowProperty);
         view->worker->detach();
-        delete view;
-        return FALSE;
+        {
+            auto result=DefSubclassProc(w,m,wp,lp);
+            delete view;
+            return result;
+        }
     }
-    return FALSE;
+    return DefSubclassProc(w,m,wp,lp);
 }
 } // namespace
-void showRemoteFiles(HWND owner, const RemoteHost &host, std::function<void()> interactive) {
-    auto view = std::make_unique<FilesView>();
-    view->host = host;
-    view->interactive = std::move(interactive);
-    HWND dialog = CreateDialogParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_REMOTE_FILES), owner,
-                                     filesProc, reinterpret_cast<LPARAM>(&view));
-    if (dialog)
-        ShowWindow(dialog, SW_SHOW);
-    else
-        MessageBoxW(owner, L"无法创建远程文件窗口。", L"远程文件", MB_ICONERROR);
-}
-bool remoteFileMessage(MSG &message) {
-    auto root = GetAncestor(message.hwnd, GA_ROOT);
-    return root && GetPropW(root, FileWindowProperty) && IsDialogMessageW(root, &message);
+void showRemoteFiles(HWND owner,const RemoteHost &host,std::function<void()> interactive,RemoteFileFactory factory) {
+    try {
+        auto view=std::make_unique<FilesView>();
+        view->host=host;
+        view->interactive=std::move(interactive);
+        view->surface=factory(owner,host);
+        auto w=view->window=view->surface->handle();
+        view->worker=std::make_shared<FileWorker>(w,host);
+        view->worker->start();
+        if (!SetWindowSubclass(w,filesProc,1,reinterpret_cast<DWORD_PTR>(view.get()))) {
+            view->worker->detach();
+            throw std::runtime_error("SFTP window registration");
+        }
+        SetPropW(w,FileWindowProperty,reinterpret_cast<HANDLE>(1));
+        auto live=view.release();
+        live->submit({},L"正在连接 SFTP…");
+        live->surface->show();
+    } catch (...) { MessageBoxW(owner,L"无法创建远程文件窗口。",L"远程文件",MB_ICONERROR); }
 }

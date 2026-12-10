@@ -1,19 +1,45 @@
 #pragma once
 #include <windows.h>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
 #include "remote.hpp"
 
+#include <string_view>
+
 void startWinUI();
+bool runSshPrompt(const wchar_t *host,const wchar_t *prompt,bool confirm,bool loginPassword,HANDLE parent,
+                  std::function<bool(std::wstring_view)> answer);
 void stopWinUI();
+void prepareInitialFrame(HWND window);
+void previewTerminalOpacity(int percent);
+void previewImageStrength(int percent);
+enum MenuCommand { MenuCloseWindow = 300, MenuCloseTab, MenuMinimize, MenuMaximize, MenuShortcuts, MenuAbout, MenuLargerFont, MenuSmallerFont, MenuCheckUpdate };
+enum FindCommand { FindPrev=203, FindNext, FindCloseBar, FindReturn };
+struct OutputSearchBar {
+    virtual ~OutputSearchBar() = default;
+    virtual void place(int x,int y,int width,int height)=0;
+    virtual void setCount(const std::wstring &text,bool hasMatches)=0;
+    virtual void focus()=0;
+    virtual bool focused() const=0;
+    virtual void theme(const std::map<std::wstring,std::wstring> &values)=0;
+};
+std::unique_ptr<OutputSearchBar> makeOutputSearchBar(HWND,const std::wstring &,std::function<void(std::wstring)>);
 struct WindowBar {
     std::function<void(size_t)> closeTab;
+    std::function<void(size_t, std::wstring)> renameTab;
     virtual ~WindowBar() = default;
     virtual void resize(int width, int height) = 0;
     virtual void update(const std::vector<std::wstring> &titles, size_t selected, bool dark,
                         bool compact, bool remoteFiles) = 0;
+    virtual void setImageStrength(double strength) = 0;
+    virtual void setBindings(const std::map<std::wstring, std::wstring> &values) = 0;
+    virtual void showPaneMenu(POINT client,bool remoteFiles,const std::vector<RemoteHost> &hosts,
+                              const std::wstring &error,std::function<void(int)> choose) = 0;
+    virtual bool editingTitle() const = 0;
+    virtual bool beginRename() = 0;
     virtual void focus() = 0;
 };
 std::unique_ptr<WindowBar> makeWindowBar(HWND window, std::function<void(size_t)> select,
@@ -22,12 +48,19 @@ std::unique_ptr<WindowBar> makeWindowBar(HWND window, std::function<void(size_t)
 #include <map>
 struct SettingsView {
     virtual ~SettingsView() = default;
+    virtual void syncPalette(const std::map<std::wstring,std::wstring> &values) = 0;
+    virtual void setTheme(bool night) = 0;
+    virtual void reveal() = 0;
+    virtual bool captureShortcut(WPARAM key) = 0;
     virtual bool flush() = 0;
+    virtual std::wstring saveError() const = 0;
     virtual void setAppIcon(const std::wstring &value) = 0;
     virtual void resize(int width, int height) = 0;
 };
 std::unique_ptr<SettingsView> makeSettingsView(
-    HWND window, bool dark, bool rename, bool remotePage, const std::wstring &name,
+    HWND window, bool dark, bool rename, int initialSection, const std::wstring &name,
     std::map<std::wstring, std::wstring> values, std::function<bool(const RemoteHost &)> connect,
     std::function<std::wstring(const std::map<std::wstring, std::wstring> &, const std::wstring &)> save);
+void closeHelpWindow(HWND owner);
+void showHelpWindow(HWND owner,bool updates,const std::map<std::wstring,std::wstring> &config);
 bool winuiMessage(MSG &message);

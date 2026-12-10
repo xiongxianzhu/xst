@@ -1,6 +1,8 @@
 #define NOMINMAX
 #include "remote.hpp"
 #include "remote_ids.h"
+#include "winui.hpp"
+#include <wincred.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
 #include <memory>
@@ -37,6 +39,7 @@ ProcessHandle openSshParent() {
         return {};
     DWORD ssh = parentOf(snapshot, GetCurrentProcessId());
     DWORD owner = parentOf(snapshot, ssh);
+    DWORD grandOwner=parentOf(snapshot,owner);
     CloseHandle(snapshot);
     // The SFTP backend starts system ssh directly. That ssh spawns this copy of xst as askpass.
     wchar_t self[32768];
@@ -44,6 +47,12 @@ ProcessHandle openSshParent() {
     FILETIME ownerStart{}, sshStart{}, childStart{}, ended{}, kernel{}, user{};
     constexpr DWORD access = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
     ProcessHandle parent(OpenProcess(access, FALSE, ssh)), application(OpenProcess(access, FALSE, owner));
+    FILETIME sftpStart{};
+    if (liveImage(application.get(),sshProgram(true),sftpStart)) {
+        application.reset(OpenProcess(access,FALSE,grandOwner));
+        if (!liveImage(application.get(),self,ownerStart) || CompareFileTime(&ownerStart,&sftpStart)>0)
+            return {};
+    }
     if (!length || length >= std::size(self) || !liveImage(parent.get(), sshProgram(false), sshStart) ||
         !liveImage(application.get(), self, ownerStart) ||
         !GetProcessTimes(GetCurrentProcess(), &childStart, &ended, &kernel, &user) ||
@@ -55,69 +64,42 @@ struct AuthRequest {
     const wchar_t *host, *prompt;
     HANDLE output, parent;
     bool confirm;
+
 };
 bool sendAnswer(HANDLE output, const char *data, DWORD size) {
     DWORD written{};
     return WriteFile(output, data, size, &written, nullptr) && written == size;
 }
-INT_PTR CALLBACK authProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
-    if (message == WM_INITDIALOG) {
-        auto request = reinterpret_cast<AuthRequest *>(lp);
-        SetWindowLongPtrW(window, DWLP_USER, lp);
-        SetDlgItemTextW(window, IDC_AUTH_HOST, request->host);
-        SetDlgItemTextW(window, IDC_AUTH_PROMPT, request->prompt);
-        SetTimer(window, 1, 250, nullptr);
-        if (request->confirm) {
-            SetWindowTextW(window, L"xst · SFTP 确认");
-            ShowWindow(GetDlgItem(window, IDC_AUTH_LABEL), SW_HIDE);
-            ShowWindow(GetDlgItem(window, IDC_AUTH_SECRET), SW_HIDE);
-            SetDlgItemTextW(window, IDOK, L"同意");
-            SendMessageW(window, DM_SETDEFID, IDCANCEL, 0);
-            SetFocus(GetDlgItem(window, IDCANCEL));
-        } else {
-            SendDlgItemMessageW(window, IDC_AUTH_SECRET, EM_LIMITTEXT, 1022, 0);
-            SetFocus(GetDlgItem(window, IDC_AUTH_SECRET));
-        }
-        return FALSE;
+bool loginPasswordPrompt(const wchar_t *destination,const wchar_t *text) {
+    std::wstring prompt(text),host(destination);
+    while (!prompt.empty() && prompt.back()==L' ') prompt.pop_back();
+    if (prompt==host+L"'s password:") return true;
+    auto at=prompt.find(L'@');
+    return host.find(L'@')==host.npos && at!=prompt.npos && at>0 &&
+        prompt.find_first_of(L" \t\r\n")>at && prompt.substr(at+1)==host+L"'s password:";
+}
+std::optional<int> answerSavedPassword(const AuthRequest &request) {
+    auto ref=_wgetenv(L"XST_SSH_CREDENTIAL"),port=_wgetenv(L"XST_SSH_PORT");
+    GUID guid{};
+    if(request.confirm || !ref || wcslen(ref)!=38 || FAILED(CLSIDFromString(ref,&guid)) ||
+       !port || !loginPasswordPrompt(request.host,request.prompt)) return std::nullopt;
+    auto target=credentialTarget(request.host,_wtoi(port),ref);
+    PCREDENTIALW record{};
+    if (!CredReadW(target.c_str(),CRED_TYPE_GENERIC,0,&record)) return std::nullopt;
+    char bytes[1024]{};
+    int len=0;
+    if(record->CredentialBlobSize && record->CredentialBlobSize<=2044 && !(record->CredentialBlobSize%2))
+        len=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,reinterpret_cast<wchar_t*>(record->CredentialBlob),
+            record->CredentialBlobSize/2,bytes,1022,nullptr,nullptr);
+    if(record->CredentialBlobSize) SecureZeroMemory(record->CredentialBlob,record->CredentialBlobSize);
+    CredFree(record);
+    if(!len || memchr(bytes,'\n',len) || memchr(bytes,'\r',len) || memchr(bytes,0,len)) {
+        SecureZeroMemory(bytes,sizeof bytes); return std::nullopt;
     }
-    auto request = reinterpret_cast<AuthRequest *>(GetWindowLongPtrW(window, DWLP_USER));
-    if (message == WM_TIMER && request && WaitForSingleObject(request->parent, 0) != WAIT_TIMEOUT)
-        message = WM_CLOSE;
-    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wp) == IDCANCEL)) {
-        SetDlgItemTextW(window, IDC_AUTH_SECRET, L"");
-        SendDlgItemMessageW(window, IDC_AUTH_SECRET, EM_EMPTYUNDOBUFFER, 0, 0);
-        EndDialog(window, IDCANCEL);
-        return TRUE;
-    }
-    if (message != WM_COMMAND || LOWORD(wp) != IDOK)
-        return FALSE;
-    if (request->confirm) {
-        EndDialog(window, sendAnswer(request->output, "yes\n", 4) ? IDOK : IDCANCEL);
-        return TRUE;
-    }
-    struct Answer {
-        wchar_t utf16[1024]{};
-        char utf8[1024]{};
-        ~Answer() {
-            SecureZeroMemory(utf16, sizeof utf16);
-            SecureZeroMemory(utf8, sizeof utf8);
-        }
-    } answer;
-    int length =
-        GetDlgItemTextW(window, IDC_AUTH_SECRET, answer.utf16, static_cast<int>(std::size(answer.utf16)));
-    int bytes = length ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, answer.utf16, length, answer.utf8,
-                                             1022, nullptr, nullptr)
-                       : 0;
-    if (length && !bytes) {
-        MessageBoxW(window, L"应答超出了 OpenSSH 可接受的 UTF-8 长度。", L"SFTP 身份验证", MB_ICONWARNING);
-        return TRUE;
-    }
-    answer.utf8[bytes] = '\n';
-    bool sent = sendAnswer(request->output, answer.utf8, static_cast<DWORD>(bytes + 1));
-    SetDlgItemTextW(window, IDC_AUTH_SECRET, L"");
-    SendDlgItemMessageW(window, IDC_AUTH_SECRET, EM_EMPTYUNDOBUFFER, 0, 0);
-    EndDialog(window, sent ? IDOK : IDCANCEL);
-    return TRUE;
+    bytes[len++]='\n';
+    bool sent=sendAnswer(request.output,bytes,len);
+    SecureZeroMemory(bytes,sizeof bytes);
+    return sent?0:1;
 }
 } // namespace
 
@@ -146,8 +128,28 @@ std::optional<int> sftpAskpassMode() {
     if (hint && !wcscmp(hint, L"none"))
         return 0;
     AuthRequest request{host, args[1], output, parent.get(), hint && !wcscmp(hint, L"confirm")};
-    return DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_SFTP_AUTH), nullptr, authProc,
-                           reinterpret_cast<LPARAM>(&request)) == IDOK
-               ? 0
-               : 1;
+    if (auto result=answerSavedPassword(request)) return *result;
+    const HRESULT com=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+    if (FAILED(com)) return 1;
+    bool sent=false;
+    try {
+        startWinUI();
+        try {
+            sent=runSshPrompt(host,args[1],request.confirm,loginPasswordPrompt(host,args[1]),parent.get(),
+                [&](std::wstring_view secret) {
+                    if(WaitForSingleObject(parent.get(),0)!=WAIT_TIMEOUT) return false;
+                    if(request.confirm) return sendAnswer(output,"yes\n",4);
+                    char bytes[1024]{};
+                    int len=secret.empty()?0:WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,secret.data(),int(secret.size()),bytes,1022,nullptr,nullptr);
+                    bool valid=(len || secret.empty()) && !memchr(bytes,'\n',len) && !memchr(bytes,'\r',len);
+                    bytes[len++]='\n';
+                    bool ok=valid && sendAnswer(output,bytes,len);
+                    SecureZeroMemory(bytes,sizeof bytes);
+                    return ok;
+                });
+        } catch (...) { sent=false; }
+        stopWinUI();
+    } catch (...) { sent=false; }
+    CoUninitialize();
+    return sent?0:1;
 }

@@ -19,6 +19,8 @@ typedef struct XSftpCancel XSftpCancel;
 XSftpCancel *xst_sftp_cancel_new(void);
 void xst_sftp_cancel(const XSftpCancel *);
 void xst_sftp_cancel_free(XSftpCancel *);
+XSftp *xst_sftp_open_auth(const char *host, uint16_t port, const char *identity, const char *control,
+                          const char *password_ref, const XSftpCancel *token, char **error);
 XSftp *xst_sftp_open_cancellable(const char *host, uint16_t port, const char *identity_file,
                                 const char *control_path, const XSftpCancel *, char **error);
 void xst_sftp_close(XSftp *);
@@ -28,6 +30,7 @@ char *xst_sftp_realpath(XSftp *, const char *path, char **resolved);
 char *xst_sftp_list(XSftp *, const char *path, void *context, XSftpEntry entry);
 char *xst_sftp_upload(XSftp *, const char *local, const char *remote);
 char *xst_sftp_download(XSftp *, const char *remote, const char *local);
+char *xst_sftp_mkdir(XSftp *, const char *path);
 char *xst_sftp_rename(XSftp *, const char *from, const char *to);
 char *xst_sftp_remove(XSftp *, const char *path);
 typedef struct {
@@ -45,7 +48,7 @@ bool xst_find(Grid *, const uint8_t *, size_t, uint32_t from, bool backward, uin
 bool xst_scroll(Grid *, int32_t lines);
 /* step -1/0/+1: previous/refresh/next. Empty query clears highlights. */
 uint32_t xst_search(Grid *, const uint8_t *, size_t, int32_t step, uint32_t *current);
-enum { XST_SEARCH_MATCH = 8, XST_SEARCH_CURRENT = 16 };
+enum { XST_SEARCH_MATCH = 8, XST_SEARCH_CURRENT = 16, XST_PROMPT = 32 };
 void xst_paint_extent(const Grid *, uint32_t *cols, uint32_t *rows);
 /* Before visiting dirty rows, move count raster rows from source to destination.
    Pass reuse=false for a new backing, resize, selection, or font/palette change. */

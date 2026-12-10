@@ -1,4 +1,4 @@
-﻿param([string]$OutputDirectory = (Join-Path $PSScriptRoot '../build/windows'))
+param([string]$OutputDirectory = (Join-Path $PSScriptRoot '../build/windows'))
 $ErrorActionPreference = 'Stop'
 & "$PSScriptRoot/windows.ps1" build -OutputDirectory $OutputDirectory
 Add-Type -TypeDefinition @'
@@ -6,6 +6,15 @@ using System;
 using System.Runtime.InteropServices;
 public static class XstTestWindow {
     [DllImport("user32",CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr w,int m,IntPtr a,IntPtr b);
+    [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32")] public static extern bool GetLayeredWindowAttributes(IntPtr w,out uint color,out byte alpha,out uint flags);
+    [StructLayout(LayoutKind.Sequential)] struct IconId { public uint size; public IntPtr window; public uint id; public Guid guid; }
+    [DllImport("shell32")] static extern int Shell_NotifyIconGetRect(ref IconId id,out Rect bounds);
+    public static bool HasTrayIcon(IntPtr window) {
+        var id=new IconId{size=(uint)Marshal.SizeOf(typeof(IconId)),window=window,id=1};
+        Rect bounds;return Shell_NotifyIconGetRect(ref id,out bounds)>=0;
+    }
+    [DllImport("user32",CharSet=CharSet.Unicode)] static extern IntPtr GetProp(IntPtr w,string name);
     public delegate bool Visit(IntPtr w, IntPtr param);
     [DllImport("user32")] public static extern bool EnumWindows(Visit v,IntPtr arg);
     [DllImport("user32")] public static extern uint GetWindowThreadProcessId(IntPtr w,out uint pid);
@@ -33,25 +42,63 @@ public static class XstTestWindow {
     [DllImport("user32")] public static extern bool GetClientRect(IntPtr w,out Rect bounds);
     [StructLayout(LayoutKind.Sequential)] private struct Point {public int X,Y;}
     [DllImport("user32")] private static extern bool ClientToScreen(IntPtr w,ref Point point);
+    [DllImport("user32")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32")] public static extern bool ShowWindow(IntPtr w,int command);
+    [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr w);
     public static void OpenContext(IntPtr w,double fx,double fy) {
+        ShowWindow(w,5);
+        SetForegroundWindow(w);
+        var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
         Rect bounds;GetClientRect(w,out bounds);
         var point=new Point{X=(int)(bounds.Right*fx),Y=(int)(bounds.Bottom*fy)};
         ClientToScreen(w,ref point);
+        SetThreadDpiAwarenessContext(previous);
         PostMessage(w,0x7b,w,(IntPtr)((point.X&0xffff)|(point.Y<<16)));
     }
-    public static void DragMiddle(IntPtr w) {
+    [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetMenuString(IntPtr h,uint pos,System.Text.StringBuilder s,int n,uint flags);
+    [DllImport("user32")] static extern int GetMenuItemCount(IntPtr h);
+    [DllImport("oleacc")] static extern int AccessibleObjectFromWindow(IntPtr w,uint id,ref Guid iid,[MarshalAs(UnmanagedType.Interface)] out object result);
+    public static bool ChooseMenu(int pid,string caption) {
+        bool clicked=false;
+        EnumWindows(delegate(IntPtr w,IntPtr unused) {
+            uint process; GetWindowThreadProcessId(w,out process);
+            if(process!=pid) return true;
+            var text=new System.Text.StringBuilder(512);
+            GetClassName(w,text,text.Capacity);
+            if(text.ToString()!="#32768") return true;
+            var menu=SendMessage(w,0x01e1,IntPtr.Zero,IntPtr.Zero); // MN_GETHMENU
+            for(uint i=0;(int)i<GetMenuItemCount(menu);i++) {
+                GetMenuString(menu,i,text,text.Capacity,0x400);
+                if(text.ToString().Split((char)9)[0]!=caption) continue;
+                object obj;
+                var iid=new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+                if(AccessibleObjectFromWindow(w,0xfffffffc,ref iid,out obj)!=0) continue;
+                obj.GetType().InvokeMember("accDoDefaultAction",System.Reflection.BindingFlags.InvokeMethod,null,obj,new object[]{(int)i+1});
+                clicked=true; return false;
+            }
+            return true;
+        },IntPtr.Zero);
+        return clicked;
+    }
+    [DllImport("user32")] static extern uint GetDpiForWindow(IntPtr w);
+    public static void DragMiddle(IntPtr w,bool stacked,int barHeight) {
+        var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
         Rect r; GetClientRect(w,out r);
-        int x=r.Right/2+1, y=r.Bottom/2;
+        SetThreadDpiAwarenessContext(previous);
+        int bar=(int)Math.Round(barHeight*GetDpiForWindow(w)/96.0);
+        int x=stacked ? 3*r.Right/4 : r.Right/2+1;
+        int y=stacked ? (bar+r.Bottom)/2+1 : r.Bottom/2;
+        int end=stacked ? x+(((bar+r.Bottom)/2-r.Bottom/8)<<16) : r.Right/3+(y<<16);
         SendMessage(w,0x201,(IntPtr)1,(IntPtr)(x+(y<<16)));
-        SendMessage(w,0x200,(IntPtr)1,(IntPtr)(r.Right/3+(y<<16)));
-        SendMessage(w,0x202,IntPtr.Zero,(IntPtr)(r.Right/3+(y<<16)));
+        SendMessage(w,0x200,(IntPtr)1,(IntPtr)end);
+        SendMessage(w,0x202,IntPtr.Zero,(IntPtr)end);
     }
     public static IntPtr Find(int id,string name="xst-terminal",long exclude=0) {
         IntPtr result=IntPtr.Zero;
         EnumWindows(delegate(IntPtr w, IntPtr arg) {
             uint pid; GetWindowThreadProcessId(w,out pid);
             if(pid==id && w.ToInt64()!=exclude) { var s=new System.Text.StringBuilder(80);GetClassName(w,s,80);
-                if(s.ToString()==name) { result=w;return false; } }
+                if(s.ToString()==name || (name=="xst.remote.files" && GetProp(w,name)!=IntPtr.Zero)) { result=w;return false; } }
             return true;
         },IntPtr.Zero);
         return result;
@@ -64,7 +111,7 @@ New-Item -ItemType Directory -Path $runDir | Out-Null
 $testRoot=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $testOut=(Resolve-Path $OutputDirectory).Path
 try {
-    cl.exe /nologo /utf-8 /std:c++20 /EHsc /MD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 "/I$testRoot/crates/xst-core/include" "$testRoot/apps/windows/tests/remote_hosts_test.cpp" "$testRoot/apps/windows/remote.cpp" "/Fo$testOut\" "/Fe$testOut/remote-tests.exe" /link "$testRoot/target/release/xst_core.lib" comctl32.lib ole32.lib shell32.lib user32.lib advapi32.lib userenv.lib ws2_32.lib bcrypt.lib ntdll.lib uuid.lib
+    cl.exe /nologo /utf-8 /std:c++20 /EHsc /MD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 "/I$testRoot/crates/xst-core/include" "$testRoot/apps/windows/tests/remote_hosts_test.cpp" "$testRoot/apps/windows/remote.cpp" "/Fo$testOut\" "/Fe$testOut/remote-tests.exe" /link "$testRoot/target/release/xst_core.lib" comctl32.lib uxtheme.lib dwmapi.lib gdi32.lib ole32.lib shell32.lib user32.lib advapi32.lib userenv.lib ws2_32.lib bcrypt.lib ntdll.lib uuid.lib
     if ($LASTEXITCODE) { throw 'Windows 远程主机测试构建失败' }
     & "$testOut/remote-tests.exe" (Join-Path $runDir 'remote-test')
     if ($LASTEXITCODE) { throw 'Windows 远程主机保存或 SSH 参数检测失败' }
@@ -82,11 +129,13 @@ try {
     Remove-Item -LiteralPath $runDir -Recurse -Force
     throw
 }
+$previousTrayScope = $env:XST_TEST_TRAY_SCOPE
+$env:XST_TEST_TRAY_SCOPE = [guid]::NewGuid().ToString("B")
 $previousConfig = $env:XST_CONFIG_DIR
 $previousTerminfo = $env:TERMINFO
 $env:XST_CONFIG_DIR = $runDir
 $env:TERMINFO = $runDir
-[IO.File]::WriteAllText((Join-Path $runDir 'settings.ini'), "appearance=system`r`n")
+[IO.File]::WriteAllText((Join-Path $runDir 'settings.ini'), "appearance=system`r`nlight-ansi=legacy-palette`r`nshell=powershell.exe -NoLogo -NoProfile`r`nkey.tab=Ctrl+Shift+Y`r`n")
 try {
     $app = Start-Process -FilePath "$OutputDirectory/xst.exe" -WorkingDirectory $runDir -WindowStyle Hidden -PassThru
 } finally {
@@ -122,7 +171,21 @@ try {
     }
     Start-Sleep -Milliseconds 600
     if (!$handle) { throw '未找到终端窗口' }
+    [uint32]$defaultColor=0; [byte]$defaultAlpha=0; [uint32]$defaultFlags=0
+    if (![XstTestWindow]::GetLayeredWindowAttributes($handle,[ref]$defaultColor,[ref]$defaultAlpha,[ref]$defaultFlags) -or
+        $defaultAlpha -ne 242) { throw '未配置窗口透明度时应为 95%' }
+    Add-Type -AssemblyName @('UIAutomationClient','UIAutomationTypes')
+    [XstTestWindow]::ShowWindow($handle,5) | Out-Null
+    $terminalUi=[Windows.Automation.AutomationElement]::FromHandle($handle)
+    foreach ($title in '文件','编辑','视图','窗口','帮助') {
+        $condition=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$title)
+        if (!$terminalUi.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)) { throw "未找到菜单 $title" }
+    }
+    # The test launches xst from a temporary directory, distinct from the user's home.
+    $cwdReport=Join-Path $runDir 'initial-cwd'
+    Send-Command ("[IO.File]::WriteAllText('" + $cwdReport.Replace("'","''") + "',(Get-Location).Path)")
     $first=Record-Shell 'first'
+    if ([IO.File]::ReadAllText($cwdReport) -ne [Environment]::GetFolderPath('UserProfile')) { throw '首个终端未从用户主目录启动' }
     if ($first[3] -ne 'xterm-256color') { throw 'Shell 未收到 xterm-256color' }
     Send-Command 'Start-Sleep -Seconds 30'
     Start-Sleep -Milliseconds 200
@@ -188,10 +251,13 @@ try {
     [XstTestWindow]::KeyInEditor($editor,0x1B)
     for ($i=0;$i -lt 40 -and $value.Current.Value;$i++) { Start-Sleep -Milliseconds 50 }
     if ($value.Current.Value) { throw 'Esc 未清除设置搜索' }
-    $value.SetValue('启动命令')
+    $value.SetValue('  终端   shell  ')
+    $null=Find-Setting $settings '搜索结果' ([Windows.Automation.ControlType]::List)
     [XstTestWindow]::KeyInEditor($editor,0x0D)
-    $shellBox=Find-Setting $settings '启动命令' ([Windows.Automation.ControlType]::Edit)
-    if (!$shellBox.Current.HasKeyboardFocus) { throw '搜索未定位到启动命令控件' }
+    $shellBox=Find-Setting $settings '启动命令' ([Windows.Automation.ControlType]::ComboBox)
+    $focus=[Windows.Automation.AutomationElement]::FocusedElement
+    while ($focus -and !$focus.Equals($shellBox)) { $focus=[Windows.Automation.TreeWalker]::RawViewWalker.GetParent($focus) }
+    if (!$focus) { throw '搜索未定位到启动命令控件' }
     $searchInput.SetFocus()
     $value.SetValue('主题')
     [XstTestWindow]::KeyInEditor($editor,0x0D)
@@ -199,30 +265,71 @@ try {
     $theme.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
     $option=Find-Setting $settings '深色' ([Windows.Automation.ControlType]::ListItem)
     $option.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    $opacity=Find-Setting $settings '窗口不透明度' ([Windows.Automation.ControlType]::Slider)
+    $range=$opacity.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
+    $range.SetValue(65)
+    [uint32]$color=0; [byte]$alpha=0; [uint32]$flags=0
+    if (![XstTestWindow]::GetLayeredWindowAttributes($handle,[ref]$color,[ref]$alpha,[ref]$flags) -or $alpha -ne 165) {
+        throw '设置窗口仍打开时终端未实时显示 65% 不透明度'
+    }
+    $range.SetValue(100)
+    [XstTestWindow]::SendMessage($editor,0x112,[IntPtr]0xF030,[IntPtr]::Zero) | Out-Null
+    $transform=$settings.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern)
+    if ($transform.Current.WindowVisualState -ne [Windows.Automation.WindowVisualState]::Maximized) { throw '设置无法最大化' }
+    $transform.SetWindowVisualState([Windows.Automation.WindowVisualState]::Normal)
+    $shortcutNav=Find-Setting $settings '快捷键' ([Windows.Automation.ControlType]::Text)
+    while ($shortcutNav.Current.ControlType -ne [Windows.Automation.ControlType]::ListItem) {
+        $shortcutNav=[Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($shortcutNav)
+    }
+    $shortcutNav.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    $reset=Find-Setting $settings '恢复默认快捷键' ([Windows.Automation.ControlType]::Button)
+    $reset.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    for ($i=0;$i -lt 50;$i++) {
+        if ((Get-Content -Raw (Join-Path $runDir 'settings.ini')) -match '(?m)^key.tab=Ctrl\+Shift\+T\r?$') { break }
+        Start-Sleep -Milliseconds 50
+    }
+    if ($i -eq 50) { throw '快捷键默认值未恢复' }
     [XstTestWindow]::SendMessage($editor,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
     Start-Sleep -Milliseconds 300
     if ((Get-Content -Raw (Join-Path $runDir 'settings.ini')) -notmatch 'appearance=dark') { throw '设置未保存' }
-    function Find-MenuItem([string]$name) {
-        $ae=[Windows.Automation.AutomationElement]
-        $pidFilter=[Windows.Automation.PropertyCondition]::new($ae::ProcessIdProperty,$app.Id)
-        $match=[Windows.Automation.AndCondition]::new(
-            [Windows.Automation.PropertyCondition]::new($ae::NameProperty,$name),
-            [Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,[Windows.Automation.ControlType]::MenuItem))
-        for ($attempt=0;$attempt -lt 60;$attempt++) {
-            foreach ($window in $ae::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$pidFilter)) {
-                $item=$window.FindFirst([Windows.Automation.TreeScope]::Descendants,$match)
-                if ($item -and !$item.Current.IsOffscreen) { return $item }
-            }
-            Start-Sleep -Milliseconds 50
-        }
-        throw "找不到终端菜单项 $name"
-    }
+    if ((Get-Content -Raw (Join-Path $runDir 'settings.ini')) -notmatch '(?m)^light-ansi=legacy-palette\r?$') { throw '保存外观时覆盖了未编辑的旧配色' }
+    Invoke-Action 8
+    $reopenedEditor=[XstTestWindow]::Find($app.Id,'xst-editor')
+    if (!$reopenedEditor.ToInt64()) { throw '关闭后无法再次打开设置' }
+    [XstTestWindow]::SendMessage($reopenedEditor,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
     function Use-PaneMenu([double]$x,[double]$y,[string]$name,[string]$parent='') {
         [XstTestWindow]::OpenContext($handle,$x,$y)
-        if ($parent) {
-            (Find-MenuItem $parent).GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+        foreach ($caption in @($parent,$name)) {
+            if (!$caption) { continue }
+            $ae=[Windows.Automation.AutomationElement]
+            $pidCondition=[Windows.Automation.PropertyCondition]::new($ae::ProcessIdProperty,$app.Id)
+            $condition=[Windows.Automation.AndCondition]::new(
+                [Windows.Automation.PropertyCondition]::new($ae::NameProperty,$caption),
+                [Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,[Windows.Automation.ControlType]::MenuItem))
+            $item=$null
+            for ($i=0;$i -lt 60 -and !$item;$i++) {
+                foreach($window in $ae::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$pidCondition)) {
+                    $item=$window.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)
+                    if($item) {
+                        if($item.Current.IsOffscreen){
+                            $scrollItem=$null
+                            if($item.TryGetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern,[ref]$scrollItem)){
+                                $scrollItem.ScrollIntoView()
+                            }
+                        }
+                        if(!$item.Current.IsOffscreen){break}
+                    }
+                    $item=$null
+                }
+                if(!$item){Start-Sleep -Milliseconds 50}
+            }
+            if(!$item){throw "未找到 WinUI 右键菜单项 $caption"}
+            if($parent -and $caption -eq $parent){
+                $item.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+            } else {
+                $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+            }
         }
-        (Find-MenuItem $name).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
         Start-Sleep -Milliseconds 250
     }
     Use-PaneMenu .5 .6 '向右分屏'
@@ -256,7 +363,7 @@ try {
             $peer=$listener.AcceptTcpClient()
             try {
                 Invoke-Action 14
-                $panel=[XstTestWindow]::Find($app.Id,'#32770')
+                $panel=[XstTestWindow]::Find($app.Id,'xst.remote.files')
                 if ($panel -eq [IntPtr]::Zero) { throw '远程文件面板未打开' }
                 for ($i=0;$i -lt 80 -and !$listener.Pending();$i++) { Start-Sleep -Milliseconds 100 }
                 if (!$listener.Pending()) { throw 'SFTP 后台未开始连接' }
@@ -290,13 +397,23 @@ try {
     }
     Invoke-Action 2
     $right=Record-Shell 'right'
-    [XstTestWindow]::DragMiddle($handle)
+    Invoke-Action 27
+    if ((Record-Shell 'previous-pane')[0] -ne $first[0]) { throw '上一个分屏未恢复原 shell 焦点' }
+    Invoke-Action 28
+    if ((Record-Shell 'next-pane')[0] -ne $right[0]) { throw '下一个分屏未恢复右侧 shell 焦点' }
+    [XstTestWindow]::DragMiddle($handle,$false,36)
     $resized=Record-Shell 'resized'
     if ($resized[0] -ne $right[0] -or [int]$resized[1] -le [int]$right[1]) { throw '拖动分隔条后 PTY 尺寸错误' }
     $savedDirectory = Join-Path $runDir '分屏 工作目录'
     New-Item -ItemType Directory -Path $savedDirectory | Out-Null
     Send-Command ("Set-Location -LiteralPath '" + $savedDirectory.Replace("'","''") + "'")
     $null = Record-Shell 'parent-changed-dir'
+    # The shell can write its probe before ConPTY delivers the next prompt's directory.
+    for ($i=0;$i -lt 20;$i++) {
+        Invoke-Action 11
+        if ((Get-Content -Raw -Encoding utf8 (Join-Path $runDir 'layout.txt')).Contains($savedDirectory.Replace('\','\\'))) { break }
+    }
+    if ($i -eq 20) { throw '终端未收到当前目录更新' }
     Invoke-Action 3
     $bottom=Record-Shell 'bottom'
     Send-Command "[IO.File]::WriteAllText((Join-Path (Get-Location) 'before-save'), 'ok')"
@@ -308,6 +425,9 @@ try {
     $reopened = Record-Shell 'layout-restored'
     if ($reopened[0] -eq $bottom[0] -or $reopened[1] -ne $bottom[1] -or
         [Math]::Abs([int]$reopened[2] - [int]$bottom[2]) -gt 1) { throw '未恢复独立的嵌套分屏' }
+    [XstTestWindow]::DragMiddle($handle,$true,78)
+    $resizedBottom=Record-Shell 'bottom-after-drag'
+    if ($resizedBottom[0] -ne $reopened[0] -or [int]$resizedBottom[2] -le [int]$reopened[2]) { throw '嵌套分屏拖动后 PTY 高度未增加' }
     $report = Join-Path $runDir 'restored-dir'
     Send-Command ("[IO.File]::WriteAllText('" + $report.Replace("'","''") + "',(Get-Location).Path)")
     for ($attempt=0; $attempt -lt 50 -and !(Test-Path $report); $attempt++) { Start-Sleep -Milliseconds 100 }
@@ -317,19 +437,25 @@ try {
         throw "活动分屏目录未恢复。期望 $savedDirectory，实际 $actualDirectory，布局 $snapshot"
     }
     Invoke-Action 10
-    $findBox = [XstTestWindow]::GetDlgItem($handle,201)
-    $counter = [XstTestWindow]::GetDlgItem($handle,202)
-    if (!$findBox.ToInt64() -or !$counter.ToInt64()) { throw '未创建内嵌搜索栏' }
+    $terminalUi=[Windows.Automation.AutomationElement]::FromHandle($handle)
+    $findBox=Find-Setting $terminalUi '搜索输出' ([Windows.Automation.ControlType]::Edit)
     Send-Command "Write-Output ('find-probe' * 2)"
-    Start-Sleep -Milliseconds 350
-    [XstTestWindow]::SendMessageW($findBox,0xC,[IntPtr]::Zero,'find-probe') | Out-Null
-    $before=[Windows.Automation.AutomationElement]::FromHandle($counter).Current.Name
+    $findBox.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('find-probe')
+    $counterElement=$terminalUi.FindFirst([Windows.Automation.TreeScope]::Descendants,
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'TerminalMatchCount'))
+    for ($i=0;$i -lt 80;$i++) {
+        $before=$counterElement.Current.Name
+        if ($before -match '^([1-9][0-9]*)/([1-9][0-9]*)$' -and [int]$Matches[2] -ge 2) { break }
+        Start-Sleep -Milliseconds 100
+    }
     if ($before -notmatch '^([1-9][0-9]*)/([1-9][0-9]*)$' -or [int]$Matches[2] -lt 2) {
         throw "匹配计数错误 $before"
     }
-    [XstTestWindow]::SendMessage([XstTestWindow]::GetDlgItem($handle,203),0xF5,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
-    if ([Windows.Automation.AutomationElement]::FromHandle($counter).Current.Name -eq $before) { throw '切换匹配后序号未更新' }
-    [XstTestWindow]::SendMessage([XstTestWindow]::GetDlgItem($handle,205),0xF5,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
+    $prev=Find-Setting $terminalUi '上一项' ([Windows.Automation.ControlType]::Button)
+    $prev.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    for($i=0;$i -lt 40 -and $counterElement.Current.Name -eq $before;$i++){Start-Sleep -Milliseconds 50}
+    if ($counterElement.Current.Name -eq $before) { throw '切换匹配后序号未更新' }
+    (Find-Setting $terminalUi '关闭搜索' ([Windows.Automation.ControlType]::Button)).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     Invoke-Action 4
     Invoke-Action 4
     Invoke-Action 4
@@ -341,7 +467,7 @@ try {
     Invoke-Action 5
     Invoke-Action 1
     $tab=Record-Shell 'tab'
-    Invoke-Action 5
+    Invoke-Action 26 # Alt+9 selects the last tab
     if ((Record-Shell 'right-neighbor')[0] -ne $third[0]) { throw '新建标签未插入当前标签右侧' }
     Invoke-Action 5
     if ((Record-Shell 'switched')[0] -ne $bottom[0]) { throw '标签切换后的输入目标错误' }
@@ -374,6 +500,7 @@ try {
     foreach ($childProcessId in $first[0],$right[0],$bottom[0],$tab[0],$third[0],$windowShell[0]) {
         if (Get-Process -Id $childProcessId -ErrorAction SilentlyContinue) { throw "Shell 未回收 $childProcessId" }
     }
+    (Get-Content -Raw (Join-Path $runDir 'settings.ini')).Replace('close-behavior=close','close-behavior=tray') | Set-Content (Join-Path $runDir 'settings.ini') -Encoding utf8
     $env:XST_CONFIG_DIR = $runDir
     try {
         $app=Start-Process -FilePath "$OutputDirectory/xst.exe" -WorkingDirectory $runDir -PassThru
@@ -392,10 +519,41 @@ try {
     $classic=Find-Setting $settings '经典' $radio
     if (!$classic.GetCurrentPattern($selection).Current.IsSelected) { throw '重启后未保留经典图标选择' }
     [XstTestWindow]::SendMessage($editor,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
-    [XstTestWindow]::PostMessage($handle,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
-    if (!$app.WaitForExit(10000)) { throw '图标持久化验证窗口未退出' }
+    $beforeTray=Record-Shell 'tray-before'
+    [XstTestWindow]::SendMessage($handle,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
+    $tray=[XstTestWindow]::Find($app.Id,'xst-tray')
+    if (!$tray.ToInt64() -or [XstTestWindow]::IsWindowVisible($handle)) { throw '关闭后未进入托盘' }
+    $env:XST_CONFIG_DIR=$runDir
+    try { $peer=Start-Process "$OutputDirectory/xst.exe" -WorkingDirectory $runDir -PassThru -WindowStyle Hidden }
+    finally { $env:XST_CONFIG_DIR=$previousConfig }
+    try {
+        for($i=0;$i -lt 100;$i++) {
+            $peerWindow=[XstTestWindow]::Find($peer.Id)
+            if($peerWindow.ToInt64()){break}
+            Start-Sleep -Milliseconds 100
+        }
+        if(!$peerWindow.ToInt64()){throw '未找到另一次独立启动的终端'}
+        [XstTestWindow]::SendMessage($peerWindow,0x10,[IntPtr]::Zero,[IntPtr]::Zero)|Out-Null
+        $peerTray=[XstTestWindow]::Find($peer.Id,'xst-tray')
+        if(!$peerTray.ToInt64() -or ![XstTestWindow]::HasTrayIcon($tray) -or [XstTestWindow]::HasTrayIcon($peerTray)){
+            throw '两个独立进程未共用一个托盘图标'
+        }
+        [XstTestWindow]::SendMessage($tray,0x8009,[IntPtr]::Zero,[IntPtr]0x400) | Out-Null
+        for($i=0;$i -lt 50 -and ![XstTestWindow]::IsWindowVisible($peerWindow);$i++){Start-Sleep -Milliseconds 50}
+        if(![XstTestWindow]::IsWindowVisible($peerWindow) -or ![XstTestWindow]::IsWindowVisible($handle) -or (Record-Shell 'tray-after')[0] -ne $beforeTray[0]){
+            throw '点击公共托盘图标未恢复两个终端及原会话'
+        }
+        if(![XstTestWindow]::HasTrayIcon($tray) -or [XstTestWindow]::HasTrayIcon($peerTray)){throw '恢复后公共托盘图标状态错误'}
+        [XstTestWindow]::PostMessage($handle,0x10,[IntPtr]1,[IntPtr]::Zero)|Out-Null
+        if(!$app.WaitForExit(10000)){throw '托盘所有者未退出'}
+        for($i=0;$i -lt 60 -and ![XstTestWindow]::HasTrayIcon($peerTray);$i++){Start-Sleep -Milliseconds 50}
+        if(![XstTestWindow]::HasTrayIcon($peerTray)){throw '所有者退出后剩余终端未接管图标'}
+        [XstTestWindow]::PostMessage($peerWindow,0x10,[IntPtr]1,[IntPtr]::Zero)|Out-Null
+        if(!$peer.WaitForExit(10000)){throw '剩余终端未退出'}
+    } finally { if(!$peer.HasExited){$peer.Kill();$peer.WaitForExit()} }
     'Windows 图标与搜索设置、ConPTY、标签、分屏尺寸、关闭与进程回收测试通过'
 } finally {
+    $env:XST_TEST_TRAY_SCOPE=$previousTrayScope
     if (!$app.HasExited) { $app.Kill(); $app.WaitForExit(); Start-Sleep -Milliseconds 250 }
     $target=[IO.Path]::GetFullPath($runDir)
     if ([IO.Path]::GetDirectoryName($target) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and [IO.Path]::GetFileName($target) -match '^xst-test-[0-9a-f-]{36}$') {

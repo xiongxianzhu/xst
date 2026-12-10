@@ -57,6 +57,18 @@ extern "C" fn xst_sftp_open_cancellable(
     token: *const XSftpCancel,
     error: *mut *mut c_char,
 ) -> *mut XSftp {
+    xst_sftp_open_auth(host, port, identity, control, ptr::null(), token, error)
+}
+#[unsafe(no_mangle)]
+extern "C" fn xst_sftp_open_auth(
+    host: *const c_char,
+    port: u16,
+    identity: *const c_char,
+    control: *const c_char,
+    password_ref: *const c_char,
+    token: *const XSftpCancel,
+    error: *mut *mut c_char,
+) -> *mut XSftp {
     let mut client = ptr::null_mut();
     let failure = result(|| {
         let s = XSftp::open(
@@ -71,6 +83,11 @@ extern "C" fn xst_sftp_open_cancellable(
                 ""
             } else {
                 argument(control)?
+            },
+            if password_ref.is_null() {
+                ""
+            } else {
+                argument(password_ref)?
             },
             unsafe { token.as_ref() }.cloned().unwrap_or_default(),
         )?;
@@ -143,6 +160,10 @@ extern "C" fn xst_sftp_download(
     local: *const c_char,
 ) -> *mut c_char {
     result(|| session(s)?.download(argument(remote)?, Path::new(argument(local)?)))
+}
+#[unsafe(no_mangle)]
+extern "C" fn xst_sftp_mkdir(s: *mut XSftp, path: *const c_char) -> *mut c_char {
+    result(|| session(s)?.mkdir(argument(path)?))
 }
 #[unsafe(no_mangle)]
 extern "C" fn xst_sftp_rename(

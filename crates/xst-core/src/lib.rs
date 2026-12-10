@@ -172,6 +172,7 @@ pub struct Grid {
     style: Style,
     state: State,
     control_bytes: Vec<u8>,
+    in_prompt: bool,
     command_started: Option<Instant>,
     completed_command: Duration,
     utf8: Vec<u8>,
@@ -234,6 +235,7 @@ impl Grid {
             style: Style::default(),
             state: State::Ground,
             control_bytes: Vec::new(),
+            in_prompt: false,
             command_started: None,
             completed_command: Duration::ZERO,
             utf8: Vec::new(),
@@ -342,12 +344,81 @@ impl Grid {
         }
         self.wrapped[i]
     }
+    // Preserve logical lines when the normal screen changes width. Full-screen
+    // applications own their alternate-screen layout and redraw it themselves.
+    fn reflow_live_rows(&mut self, width: usize) {
+        let blank = Cell::blank(Style::default());
+        let mut rows = Vec::new();
+        let mut wraps = Vec::new();
+        let mut extents = Vec::new();
+        let mut row = Vec::with_capacity(width);
+        let mut cursor = (0, 0, false);
+        let mut saved = (0, 0);
+        for (y, source) in mem::take(&mut self.rows).into_iter().enumerate() {
+            let cursor_col = self.x + usize::from(self.pending_wrap);
+            let mut used = self.paint_cols[y];
+            if y == self.y {
+                used = used.max(cursor_col);
+            }
+            if y == self.saved.1 {
+                used = used.max(self.saved.0);
+            }
+            for (x, mut cell) in source.into_iter().take(used).enumerate() {
+                if cell.width == 0 {
+                    continue;
+                }
+                let span = usize::from(cell.width).min(width);
+                if row.len() + span > width {
+                    extents.push(row.len());
+                    row.resize(width, blank.clone());
+                    rows.push(mem::replace(&mut row, Vec::with_capacity(width)));
+                    wraps.push(true);
+                }
+                if y == self.y && (x..x + span).contains(&cursor_col) {
+                    cursor = (row.len() + cursor_col - x, rows.len(), false);
+                }
+                if y == self.saved.1 && (x..x + span).contains(&self.saved.0) {
+                    saved = (row.len() + self.saved.0 - x, rows.len());
+                }
+                cell.width = span as u8;
+                let style = cell.style;
+                row.push(cell);
+                if span == 2 {
+                    row.push(Cell {
+                        width: 0,
+                        ..Cell::blank(style)
+                    });
+                }
+            }
+            if y == self.y && cursor_col >= used {
+                cursor = (row.len().min(width - 1), rows.len(), row.len() == width);
+            }
+            if y == self.saved.1 && self.saved.0 >= used {
+                saved = (row.len().min(width - 1), rows.len());
+            }
+            if !self.wrapped[y] || y + 1 == self.wrapped.len() {
+                extents.push(row.len());
+                row.resize(width, blank.clone());
+                rows.push(mem::replace(&mut row, Vec::with_capacity(width)));
+                wraps.push(false);
+            }
+        }
+        self.rows = rows;
+        self.wrapped = wraps;
+        self.paint_cols = extents;
+        (self.x, self.y, self.pending_wrap) = cursor;
+        self.saved = saved;
+    }
     fn resize(&mut self, cols: u32, rows: u32) {
         let (w, h) = (dimension(cols), dimension(rows));
         if w == self.cols && h == self.rows.len() {
             return;
         }
         self.search.stale = true;
+        let reflow = cfg!(windows) && w != self.cols && !self.alternate;
+        if reflow {
+            self.reflow_live_rows(w);
+        }
         let skip = (self.y + 1).saturating_sub(h);
         for i in 0..skip {
             let mut row = mem::take(&mut self.rows[i]);
@@ -361,7 +432,7 @@ impl Grid {
         }
         self.wrapped.drain(..skip);
         self.wrapped.resize(h, false);
-        if w != self.cols {
+        if w != self.cols && !reflow {
             self.wrapped.fill(false);
         }
         self.margins = (0, h - 1);
@@ -374,7 +445,13 @@ impl Grid {
             .resize_with(h, || vec![Cell::blank(Style::default()); w]);
         self.cols = w;
         self.x = self.x.min(w - 1);
-        self.pending_wrap = false;
+        if !reflow {
+            self.pending_wrap = false;
+        }
+        if reflow {
+            self.saved.1 = self.saved.1.saturating_sub(skip).min(h - 1);
+            self.saved.0 = self.saved.0.min(w - 1);
+        }
         self.first_edited = 0;
         self.dirty = vec![true; h];
     }
@@ -499,7 +576,10 @@ impl Grid {
                 *cell = Cell {
                     text: Glyph::Inline([byte, 0, 0, 0], 1),
                     width: 1,
-                    style: self.style,
+                    style: Style {
+                        flags: self.style.flags | if self.in_prompt { 32 } else { 0 },
+                        ..self.style
+                    },
                 };
             }
             let painted_end =
@@ -548,7 +628,10 @@ impl Grid {
         self.rows[self.y][self.x] = Cell {
             text: Glyph::scalar(c),
             width: w as u8,
-            style: self.style,
+            style: Style {
+                flags: self.style.flags | if self.in_prompt { 32 } else { 0 },
+                ..self.style
+            },
         };
         if w == 2 {
             self.rows[self.y][self.x + 1].width = 0
@@ -943,13 +1026,21 @@ impl Grid {
         // The first six bytes distinguish an OSC 133 marker and its optional parameters.
         // Parameters can include the entire command line and are never needed for timing.
         match self.control_bytes.as_slice() {
-            b"133;C" | b"133;C;" => self.command_started = Some(Instant::now()),
+            b"133;C" | b"133;C;" => {
+                self.in_prompt = false;
+                self.command_started = Some(Instant::now());
+            }
             b"133;D" | b"133;D;" => {
+                self.in_prompt = false;
                 if let Some(start) = self.command_started.take() {
                     self.completed_command = self.completed_command.max(start.elapsed());
                 }
             }
-            b"133;A" | b"133;A;" => self.command_started = None,
+            b"133;A" | b"133;A;" => {
+                self.command_started = None;
+                self.in_prompt = cfg!(windows);
+            }
+            b"133;B" | b"133;B;" => self.in_prompt = false,
             _ => {}
         }
     }
@@ -1196,9 +1287,21 @@ mod abi {
             return false;
         }
         let start = (g.top_line - g.offset as u64 + y as u64) * (g.cols + 1) as u64;
+        // Some ConPTY streams omit OSC 133 but retain Powerline delimiters.
+        let mut powerline_end = 0;
+        if cfg!(windows) && !g.alternate {
+            g.visit_row(y, |x, b, span, _| {
+                if matches!(b, [0xee, 0x82, 0xb0..=0xbf] | [0xee, 0x83, 0x80..=0x94]) {
+                    powerline_end = x + usize::from(span);
+                }
+            });
+        }
         let hits = &g.search.hits;
         let mut index = hits.partition_point(|hit| hit.1 <= start);
         g.visit_row(y, |x, bytes, width, mut style| {
+            if x < powerline_end || (powerline_end != 0 && style.bg != DEFAULT) {
+                style.flags |= 32;
+            }
             let pos = start + x as u64;
             while index < hits.len() && hits[index].1 <= pos {
                 index += 1;
@@ -1342,6 +1445,30 @@ mod tests {
 
         g.feed(b"\x1b]133;C\x07\x1b]133;A\x07\x1b]133;D;0\x07");
         assert_eq!(abi::xst_take_command_duration(&mut g), 0.0);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn prompt_font_marker_stops_before_command_input() {
+        let mut g = Grid::new(20, 2);
+        g.feed("\x1b]133;A\x07A\x1b[31m中\x1b[0mB\x1b]133;B\x07cmd".as_bytes());
+        assert_ne!(g.rows[0][0].style.flags & 32, 0);
+        assert_ne!(g.rows[0][1].style.flags & 32, 0);
+        assert_ne!(g.rows[0][3].style.flags & 32, 0);
+        assert_eq!(g.rows[0][4].style.flags & 32, 0);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn resizing_rewraps_visible_output_and_keeps_hard_breaks() {
+        let mut g = Grid::new(12, 6);
+        g.feed("abc中def\r\nnext".as_bytes());
+        g.resize(5, 6);
+        assert_eq!(line(&g, 0), "abc中");
+        assert_eq!(line(&g, 1), "def");
+        assert_eq!(line(&g, 2), "next");
+        g.resize(12, 6);
+        g.feed(b"!");
+        assert_eq!(line(&g, 0), "abc中def");
+        assert_eq!(line(&g, 1), "next!");
     }
     #[test]
     fn combined_glyph_survives_resize() {

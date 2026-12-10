@@ -1,5 +1,6 @@
 #include "../remote.hpp"
 #include <shellapi.h>
+#include <wincred.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -51,6 +52,24 @@ int wmain(int argc, wchar_t **argv) {
         check(!updateRemoteHost(&host, nullptr).empty(), "stale delete");
         check(updateRemoteHost(&alias, nullptr).empty(), "delete");
         check(remoteHosts(error).empty() && error.empty(), "delete persisted");
+        RemoteHost protectedHost{L"credential-fixture",L"127.0.0.1",L"xst-fixture",L"",22222,L"prompt"};
+        check(saveHostForm(nullptr,protectedHost,L"synthetic-test-only").empty(),"store password");
+        auto saved = remoteHosts(error);
+        check(saved.size()==1 && saved[0].passwordRef.size()==38,"password profile round trip");
+        auto protectedArgs=arguments(saved[0],false);
+        check(std::find(protectedArgs.begin(),protectedArgs.end(),L"-oPreferredAuthentications=password")!=protectedArgs.end(),"password authentication selection");
+        auto key=credentialTarget(L"xst-fixture@127.0.0.1",22222,saved[0].passwordRef);
+        PCREDENTIALW record{};
+        check(CredReadW(key.c_str(),CRED_TYPE_GENERIC,0,&record)!=FALSE,"credential available");
+        SecureZeroMemory(record->CredentialBlob,record->CredentialBlobSize);
+        CredFree(record);
+        std::ifstream profileFile(std::filesystem::path(argv[1]) / L"ssh-hosts.txt");
+        std::string profileLine;
+        std::getline(profileFile,profileLine);
+        profileFile.close();
+        check(profileLine.find("synthetic-test-only")==profileLine.npos,"plaintext in profile");
+        check(updateRemoteHost(&saved[0],nullptr).empty(),"remove password profile");
+        check(!CredReadW(key.c_str(),CRED_TYPE_GENERIC,0,&record) && GetLastError()==ERROR_NOT_FOUND,"credential removed");
         auto path = std::filesystem::path(argv[1]) / L"ssh-hosts.txt";
         {
             std::ofstream corrupt(path);

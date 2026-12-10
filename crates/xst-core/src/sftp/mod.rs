@@ -357,6 +357,7 @@ impl XSftp {
         port: u16,
         identity: &str,
         control: &str,
+        _password_ref: &str,
         token: XSftpCancel,
     ) -> io::Result<Self> {
         let (user, addr) = host.split_once('@').unwrap_or(("", host));
@@ -379,6 +380,14 @@ impl XSftp {
                 std::env::var_os("SystemRoot").ok_or_else(|| Error::other("Missing SystemRoot"))?;
             let mut c = Command::new(Path::new(&root).join("System32/OpenSSH/ssh.exe"));
             c.creation_flags(0x08000000);
+            if !_password_ref.is_empty() {
+                c.arg("-oPreferredAuthentications=password");
+                if _password_ref != "prompt" {
+                    c.arg("-oNumberOfPasswordPrompts=1");
+                }
+            }
+            c.env("XST_SSH_CREDENTIAL", _password_ref)
+                .env("XST_SSH_PORT", port.to_string());
             c.env("SSH_ASKPASS", std::env::current_exe()?)
                 .env("SSH_ASKPASS_REQUIRE", "force")
                 .env("XST_SFTP_ASKPASS_HOST", host)
@@ -739,6 +748,11 @@ impl XSftp {
             Err(e) => Err(e),
         }
     }
+    fn mkdir(&mut self, path: &str) -> io::Result<()> {
+        entry_path(path)?;
+        self.request(MKDIR, &[path.as_bytes()], &mode_attrs(0o700))?
+            .ok()
+    }
     fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
         entry_path(from)?;
         entry_path(to)?;
@@ -848,12 +862,29 @@ mod tests {
             assert!(entry_path(path).is_err());
         }
         for host in ["-V", "user@-J", "@example.org", "x y", "a@b@c", "host;cmd"] {
-            assert!(XSftp::open(host, 0, "", "", XSftpCancel::default()).is_err());
+            assert!(XSftp::open(host, 0, "", "", "", XSftpCancel::default()).is_err());
         }
         assert!(attrs(&mut &[0, 0, 0, 1, 0][..]).is_err());
         assert!(text(&mut &[0, 0, 0, 1, 0][..]).is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn create_directory_with_local_openssh_server() {
+        let Some(server) = std::env::var_os("XST_TEST_SFTP_SERVER") else {
+            return;
+        };
+        let fixture = TestDir::new();
+        let mut cmd = Command::new(server);
+        cmd.current_dir(&fixture.0);
+        let mut client = XSftp::start_with_token(cmd, XSftpCancel::default()).unwrap();
+        let root = client.realpath(".").unwrap();
+        let target = join(&root, "子目录 with spaces");
+        client.mkdir(&target).unwrap();
+        assert!(fixture.0.join("子目录 with spaces").is_dir());
+        assert!(client.mkdir(&target).is_err());
+        assert_eq!(client.realpath(&join(&target, "..")).unwrap(), root);
+    }
     #[cfg(target_os = "macos")]
     #[test]
     fn openssh_directory_roundtrip_and_conflicts() {

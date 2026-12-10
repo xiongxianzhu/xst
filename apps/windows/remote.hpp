@@ -3,21 +3,44 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 struct RemoteHost {
     std::wstring name, host, user, identity;
     uint16_t port = 0;
+    std::wstring passwordRef; // Empty uses OpenSSH keys; "prompt" or a credential ID selects password auth.
     bool operator==(const RemoteHost &) const = default;
 };
 std::vector<RemoteHost> remoteHosts(std::wstring &error);
 std::wstring updateRemoteHost(const RemoteHost *before, const RemoteHost *after);
-bool editRemoteHost(HWND owner, const RemoteHost *original);
+std::optional<std::wstring> choosePrivateKey(HWND owner);
+std::wstring saveHostForm(const RemoteHost *original, RemoteHost updated, std::wstring_view password);
+std::wstring credentialTarget(std::wstring_view destination, unsigned port, std::wstring_view id);
 bool deleteRemoteHost(HWND owner, const RemoteHost &host);
 bool validRemoteHost(const RemoteHost &host);
 std::wstring sshProgram(bool sftp);
 std::wstring sshCommand(const RemoteHost &host, bool sftp);
-void showRemoteFiles(HWND owner, const RemoteHost &host, std::function<void()> interactive);
-bool remoteFileMessage(MSG &message);
+struct FileListEntry {
+    std::string name;
+    uint8_t kind;
+    uint64_t size;
+};
+struct RemoteFileSurface {
+    virtual ~RemoteFileSurface() = default;
+    virtual HWND handle() const = 0;
+    virtual int selection() const = 0;
+    virtual std::wstring typedPath() const = 0;
+    virtual void restorePath() = 0;
+    virtual void applyTheme() = 0;
+    virtual void setEntries(const std::vector<FileListEntry> &,const std::wstring &directory) = 0;
+    virtual void setActions(bool busy,bool ready,bool atRoot,uint8_t kind) = 0;
+    virtual void setStatus(const std::wstring &) = 0;
+    virtual void show() = 0;
+};
+using RemoteFileFactory = std::unique_ptr<RemoteFileSurface>(*)(HWND,const RemoteHost &);
+std::unique_ptr<RemoteFileSurface> makeRemoteFileSurface(HWND owner,const RemoteHost &host);
+void showRemoteFiles(HWND owner,const RemoteHost &host,std::function<void()> interactive,RemoteFileFactory factory);
 std::optional<int> sftpAskpassMode();
