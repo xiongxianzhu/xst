@@ -35,6 +35,7 @@ static NSDictionary *Defaults(void) {
         @"backgroundImageOpacity" : @0.22,
         @"appearance" : @"system",
         @"appIcon" : @"cursor-cat",
+        @"remoteHosts" : @[],
         @"cursor" : @{@"shape" : @"bar", @"blink" : @YES, @"color" : @"accent"},
         @"dark" : @{
             @"preset" : @"Codex",
@@ -93,6 +94,34 @@ static BOOL Number(id v, double lo, double hi) {
     return [v isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)v) != CFBooleanGetTypeID() &&
            [v doubleValue] >= lo && [v doubleValue] <= hi;
 }
+NSString *XSSHDestination(NSDictionary *profile) {
+    return [profile[@"user"] length] ? [NSString stringWithFormat:@"%@@%@", profile[@"user"], profile[@"host"]] : profile[@"host"];
+}
+NSString *XRemoteHostError(NSDictionary *p) {
+    if (![p isKindOfClass:NSDictionary.class] || ![p[@"id"] isKindOfClass:NSString.class] ||
+        ![[NSUUID alloc] initWithUUIDString:p[@"id"]]) return @"remoteHosts.id";
+    if (![p[@"name"] isKindOfClass:NSString.class] || ![p[@"name"] length] ||
+        [p[@"name"] rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound)
+        return XText(@"请输入主机名称。", @"Enter a host name for this entry.");
+    NSString *host = p[@"host"], *user = p[@"user"] ?: @"";
+    NSString *letters = @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
+    NSCharacterSet *hostChars = [NSCharacterSet characterSetWithCharactersInString:[letters stringByAppendingString:@":[]%"]];
+    NSCharacterSet *userChars = [NSCharacterSet characterSetWithCharactersInString:[letters stringByAppendingString:@"+"]];
+    if (![host isKindOfClass:NSString.class] || !host.length || [host hasPrefix:@"-"] ||
+        [host rangeOfCharacterFromSet:hostChars.invertedSet].location != NSNotFound)
+        return XText(@"请输入有效的主机地址或 SSH 别名。", @"Enter a valid host address or SSH alias.");
+    if (![user isKindOfClass:NSString.class] || [user hasPrefix:@"-"] ||
+        [user rangeOfCharacterFromSet:userChars.invertedSet].location != NSNotFound)
+        return XText(@"请输入有效的 SSH 用户名。", @"Enter a valid SSH username.");
+    id port = p[@"port"];
+    if (port && (!Number(port, 0, 65535) || [port doubleValue] != [port integerValue]))
+        return XText(@"端口可留空，或填写 1–65535 的整数。", @"Leave the port blank, or enter an integer from 1 to 65535.");
+    NSString *key = p[@"identityFile"];
+    if (key && (![key isKindOfClass:NSString.class] || (key.length && (!key.stringByExpandingTildeInPath.isAbsolutePath ||
+        [key rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound))))
+        return XText(@"私钥文件需要使用绝对路径或 ~/ 路径。", @"Use an absolute or ~/ path for the identity file.");
+    return nil;
+}
 static NSString *Validate(id v) {
     if (![v isKindOfClass:NSDictionary.class])
         return XText(@"配置根节点应为对象", @"The configuration root must be an object.");
@@ -126,6 +155,15 @@ static NSString *Validate(id v) {
         return @"appearance";
     if (![@[ @"cursor-cat", @"classic" ] containsObject:v[@"appIcon"]])
         return @"appIcon (cursor-cat / classic)";
+    NSArray *hosts = v[@"remoteHosts"];
+    if (hosts && ![hosts isKindOfClass:NSArray.class]) return @"remoteHosts";
+    NSMutableSet *ids = [NSMutableSet set];
+    for (NSDictionary *profile in hosts) {
+        NSString *issue = XRemoteHostError(profile);
+        if (issue) return issue;
+        if ([ids containsObject:profile[@"id"]]) return @"remoteHosts.id";
+        [ids addObject:profile[@"id"]];
+    }
     NSDictionary *c = v[@"cursor"];
     if (![@[ @"block", @"bar", @"underline" ] containsObject:c[@"shape"]])
         return @"cursor.shape";

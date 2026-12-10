@@ -6,6 +6,30 @@
 extern "C" {
 #endif
 typedef struct Grid Grid;
+/* One owner serializes all calls to a session on a worker thread. All paths
+   are UTF-8. Each operation returns NULL on success or an owned error string.
+   Port 0 and NULL identity/control paths use the user's OpenSSH configuration. */
+typedef struct XSftp XSftp;
+typedef void (*XSftpEntry)(void *, const char *name, uint8_t kind, uint64_t size);
+XSftp *xst_sftp_open(const char *host, uint16_t port, const char *identity_file,
+                     const char *control_path, char **error);
+/* One token per file window. Cancel may be called concurrently with a worker
+   operation, including the initial SSH handshake. Close the session on its worker. */
+typedef struct XSftpCancel XSftpCancel;
+XSftpCancel *xst_sftp_cancel_new(void);
+void xst_sftp_cancel(const XSftpCancel *);
+void xst_sftp_cancel_free(XSftpCancel *);
+XSftp *xst_sftp_open_cancellable(const char *host, uint16_t port, const char *identity_file,
+                                const char *control_path, const XSftpCancel *, char **error);
+void xst_sftp_close(XSftp *);
+void xst_sftp_free_string(char *);
+char *xst_sftp_realpath(XSftp *, const char *path, char **resolved);
+/* name is valid during the callback. Kinds: 1 file, 2 directory, 3 link, 0 other. */
+char *xst_sftp_list(XSftp *, const char *path, void *context, XSftpEntry entry);
+char *xst_sftp_upload(XSftp *, const char *local, const char *remote);
+char *xst_sftp_download(XSftp *, const char *remote, const char *local);
+char *xst_sftp_rename(XSftp *, const char *from, const char *to);
+char *xst_sftp_remove(XSftp *, const char *path);
 typedef struct {
     uint32_t fg, bg, flags;
 } XStyle;

@@ -104,6 +104,8 @@ Cargo workspace 在仓库根目录；共享终端状态机及 C ABI 在 `crates/
 
 ## 外观与交互
 
+远程标签通过系统 OpenSSH 建立交互式 SSH 会话；两端的文件窗口在后台串行使用共享 Rust SFTP v3 客户端。macOS 在每个 SSH 会话的私有目录中创建控制套接字，文件传输复用该会话；Windows 使用系统 OpenSSH 的独立子进程。文件名以协议字段传输，上传完成后才发布到所选目标路径。[SFTP 实现](../crates/xst-core/src/sftp/mod.rs) · [C 接口](../crates/xst-core/include/xst_core.h)
+
 应用图标由配置项 `appIcon` 控制。`cursor-cat` 为默认的幻彩光标猫，`classic` 为经典终端提示符。缺少该项的旧配置采用默认图标。macOS 主程序与设置助手均打包两套图像，程序坞使用彩色图标，菜单栏与设置侧栏由 AppKit 为单色模板着色。Windows 在可执行文件中嵌入两套图标资源，按选择更新窗口图标。[光标猫素材](../assets/icons/cursor-cat) · [经典图标](../assets/xst.svg)
 
 macOS 标题栏与正文共用透明窗口，主题底色和背景图在同一图层组内合成。背景不透明度默认 94%，可调范围为 0% 到 100%。文字、光标与搜索栏独立绘制。设置通过应用菜单或 ⌘, 打开。

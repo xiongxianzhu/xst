@@ -10,6 +10,9 @@
 @implementation SettingsPanelApp {
     Settings *_panel;
     dispatch_source_t _commands;
+    NSMutableData *_incoming;
+    NSString *_updateMessage;
+    BOOL _checkingUpdate, _canViewUpdate;
 }
 - (void)installMenus {
     NSMenu *bar = [NSMenu new];
@@ -42,7 +45,7 @@
         .target = self.config;
     NSArray *pages = @[
         XText(@"外观", @"Appearance"), XText(@"配色", @"Colors"), XText(@"终端", @"Terminal"),
-        XText(@"快捷键", @"Shortcuts"), XText(@"关于", @"About")
+        XText(@"快捷键", @"Shortcuts"), XText(@"远程主机", @"Remote Hosts"), XText(@"关于", @"About")
     ];
     for (NSUInteger i = 0; i < pages.count; i++) {
         NSMenuItem *item = [view addItemWithTitle:pages[i] action:@selector(selectPage:) keyEquivalent:@""];
@@ -57,7 +60,7 @@
     NSMenuItem *guide = [help addItemWithTitle:XText(@"快捷键说明…", @"Keyboard Shortcuts…")
                                         action:@selector(selectPage:)
                                  keyEquivalent:@""];
-    guide.tag = 3;
+    guide.tag = SettingsPageShortcuts;
     guide.target = self;
     NSApp.mainMenu = bar;
 }
@@ -79,7 +82,16 @@
     write(STDOUT_FILENO, &command, 1);
 }
 - (void)updates:(id)sender {
-    [self sendDialogCommand:'U'];
+    if (_panel.selectedPage != SettingsPageAbout) _panel.selectedPage = SettingsPageAbout;
+    if (_checkingUpdate) return;
+    _canViewUpdate = NO;
+    _checkingUpdate = write(STDOUT_FILENO, "U", 1) == 1;
+    _updateMessage = _checkingUpdate ? XText(@"正在检查更新…", @"Checking for updates…") :
+        XText(@"无法联系主程序。请重新打开设置。", @"Could not contact xst. Reopen Settings.");
+    [_panel showUpdateStatus:_updateMessage checking:_checkingUpdate canView:NO];
+}
+- (void)viewUpdate:(id)sender {
+    if (_canViewUpdate) [self sendDialogCommand:'V'];
 }
 - (void)about:(id)sender {
     [self sendDialogCommand:'A'];
@@ -99,7 +111,17 @@
     if (!_panel) {
         [self installMenus];
         _panel = [[Settings alloc] initWithConfig:self.config page:self.page];
+        _panel.connectRemoteHost = ^(NSString *identifier) {
+            NSData *frame = [[@"H" stringByAppendingString:identifier] dataUsingEncoding:NSASCIIStringEncoding];
+            if (frame.length != 37) return;
+            NSRunningApplication *parent = [NSRunningApplication runningApplicationWithProcessIdentifier:getppid()];
+            if (parent) [NSApp yieldActivationToApplication:parent];
+            ssize_t sent;
+            do { sent = write(STDOUT_FILENO, frame.bytes, frame.length); } while (sent < 0 && errno == EINTR);
+            if (sent != (ssize_t)frame.length) NSBeep();
+        };
         _panel.window.delegate = self;
+        if (_updateMessage) [_panel showUpdateStatus:_updateMessage checking:_checkingUpdate canView:_canViewUpdate];
         [_panel showWindow:nil];
         [NSApp activateIgnoringOtherApps:YES];
     } else {
@@ -107,15 +129,52 @@
     }
     XApplyShortcuts(NSApp.mainMenu, self.config.values[@"shortcuts"]);
 }
+- (void)receiveCommands:(const char *)bytes length:(NSUInteger)length {
+    [_incoming appendBytes:bytes length:length];
+    const uint8_t *data = _incoming.bytes;
+    NSUInteger i = 0;
+    BOOL reveal = NO;
+    while (i < _incoming.length) {
+        if (data[i] == 'R') {
+            // JSON escapes newlines inside strings. A frame can span several pipe reads.
+            const uint8_t *start = data + i + 1;
+            const uint8_t *end = memchr(start, '\n', _incoming.length - i - 1);
+            if (!end) break;
+            NSData *json = [NSData dataWithBytes:start length:end - start];
+            id result = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
+            if ([result isKindOfClass:NSArray.class] && [result count] == 2 &&
+                [result[0] isKindOfClass:NSString.class] && [result[1] isKindOfClass:NSString.class]) {
+                _updateMessage = result[0];
+                _canViewUpdate = [result[1] length] > 0;
+                _checkingUpdate = NO;
+                [_panel showUpdateStatus:_updateMessage checking:NO canView:_canViewUpdate];
+            }
+            i = (NSUInteger)(end - data) + 1;
+        } else {
+            uint8_t command = data[i++];
+            if (command >= '0' && command < '0' + SettingsPageCount) {
+                _panel.selectedPage = command - '0';
+                reveal = YES;
+            } else if (command == 'S') reveal = YES;
+        }
+    }
+    if (i) [_incoming replaceBytesInRange:NSMakeRange(0, i) withBytes:NULL length:0];
+    if (reveal) {
+        if (_panel.window.miniaturized) [_panel.window deminiaturize:nil];
+        [_panel showWindow:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+}
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     __weak SettingsPanelApp *weak = self;
     self.config.changed = ^{
         [weak apply];
     };
     [self apply];
+    _incoming = [NSMutableData data];
     _commands = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, dispatch_get_main_queue());
     dispatch_source_set_event_handler(_commands, ^{
-        char buf[64];
+        char buf[4096];
         ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
         if (n < 0 && errno == EINTR)
             return;
@@ -123,16 +182,7 @@
             [NSApp terminate:nil];
             return;
         }
-        SettingsPanelApp *s = weak;
-        if (!s)
-            return;
-        for (ssize_t i = 0; i < n; i++)
-            if (buf[i] >= '0' && buf[i] <= '0' + SettingsPageAbout)
-                s->_panel.selectedPage = buf[i] - '0';
-        if (s->_panel.window.miniaturized)
-            [s->_panel.window deminiaturize:nil];
-        [s->_panel showWindow:nil];
-        [NSApp activateIgnoringOtherApps:YES];
+        [weak receiveCommands:buf length:(NSUInteger)n];
     });
     dispatch_resume(_commands);
 }
@@ -159,7 +209,7 @@ int main(int argc, const char **argv) {
             fcntl(STDOUT_FILENO, F_SETNOSIGPIPE, 1);
             app = [SettingsPanelApp new];
             app.config = [[Config alloc] initWithDirectory:[NSURL fileURLWithPath:directory isDirectory:YES]];
-            app.page = MIN(initialPage, SettingsPageAbout);
+            app.page = MIN(initialPage, SettingsPageCount - 1);
             NSApp.delegate = app;
         }
         [NSApp run];

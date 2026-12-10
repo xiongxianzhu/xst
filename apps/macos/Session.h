@@ -3,6 +3,8 @@
 @property(nonatomic, copy) void (^output)(NSData *);
 @property(nonatomic, copy) void (^ended)(void);
 @property(nonatomic, copy) NSString *initialDirectory;
+@property(nonatomic, copy) NSDictionary *remoteHost;
+@property(nonatomic, readonly, copy) NSString *controlPath;
 @property(nonatomic, readonly, copy) NSString *shell;
 - (NSString *)start:(NSString *)shell cols:(int)cols rows:(int)rows;
 - (void)send:(NSData *)bytes;

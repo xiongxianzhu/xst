@@ -115,6 +115,8 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
         .target = self;
     [file addItemWithTitle:XText(@"新建标签页", @"New Tab") action:@selector(dockTab:) keyEquivalent:@"t"]
         .target = self;
+    [file addItemWithTitle:XText(@"远程主机…", @"Remote Hosts…") action:@selector(remoteHosts:) keyEquivalent:@""].target = self;
+    [file addItemWithTitle:XText(@"SFTP 文件…", @"SFTP Files…") action:@selector(openRemoteFiles:) keyEquivalent:@""].target = workspace;
     [file addItemWithTitle:XText(@"保存当前布局", @"Save Current Layout")
                     action:@selector(saveLayout:) keyEquivalent:@""].target = workspace;
     [file addItemWithTitle:XText(@"恢复已存布局", @"Restore Saved Layout")
@@ -432,6 +434,47 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     if (!_settings)
         _settings = [[SettingsProcess alloc] initWithConfig:_config executable:self.settingsExecutable];
     __weak App *weak = self;
+    _settings.connectRemoteHost = ^(NSString *identifier) {
+        App *app = weak;
+        if (!app) return;
+        // The settings helper may have just saved a profile, ahead of the file watcher.
+        [app->_config reload];
+        NSDictionary *selected = nil;
+        for (NSDictionary *host in app->_config.values[@"remoteHosts"]) {
+            if ([host[@"id"] isEqual:identifier]) { selected = host; break; }
+        }
+        TerminalWindow *window = [app activateTerminalWindow];
+        if (!window) { [app newWindow:nil]; window = app->_windows.lastObject; }
+        [window makeKeyAndOrderFront:nil];
+        if (selected) [window.workspace openRemoteHost:selected];
+        else {
+            NSAlert *alert = [NSAlert new];
+            alert.messageText = XText(@"此远程主机配置已不可用。", @"This remote host configuration is no longer available.");
+            [alert beginSheetModalForWindow:window completionHandler:nil];
+        }
+    };
+    _settings.checkUpdates = ^(XSettingsUpdateReply reply) {
+        App *app = weak;
+        if (app) [app->_updates checkWithReply:reply];
+    };
+    _settings.viewUpdate = ^(NSString *tag, XSettingsUpdateReply reply) {
+        App *app = weak;
+        TerminalWindow *window = app ? app->_windows.lastObject : nil;
+        if (!window || (!window.visible && !window.miniaturized && !NSApp.hidden)) {
+            reply(XText(@"请先打开终端窗口，再查看更新。", @"Open a terminal window to view the update."), tag);
+            return;
+        }
+        if (NSApp.modalWindow || window.attachedSheet) {
+            reply(XText(@"请先关闭终端窗口中的对话框，再查看更新。", @"Close the terminal dialog before viewing the update."), tag);
+            return;
+        }
+        if (![app->_updates showReleaseForTag:tag]) {
+            reply(XText(@"更新状态已改变，请重新检查。", @"The update status changed. Check again."), nil);
+            return;
+        }
+        [app activateTerminalWindow];
+        [window makeKeyAndOrderFront:nil];
+    };
     _settings.action = ^(SEL action) {
         if (action == @selector(terminate:))
             [NSApp sendAction:action to:NSApp from:nil];
@@ -446,6 +489,9 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
 }
 - (void)settings:(id)sender {
     [self openSettingsPage:SettingsPageCurrent];
+}
+- (void)remoteHosts:(id)sender {
+    [self openSettingsPage:SettingsPageRemoteHosts];
 }
 - (void)about:(id)sender {
     NSWindow *host = [self activateTerminalWindow];

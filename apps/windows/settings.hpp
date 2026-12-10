@@ -23,7 +23,7 @@ inline std::string utf8(const std::wstring &s) {
         WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), result.data(), size, nullptr, nullptr);
     return result;
 }
-enum Action { Window, Tab, Horizontal, Vertical, Close, Next, Copy, Paste, Settings, Rename, FindOutput, SaveLayout, RestoreLayout, ActionCount };
+enum Action { Window, Tab, Horizontal, Vertical, Close, Next, Copy, Paste, Settings, Rename, FindOutput, SaveLayout, RestoreLayout, RemoteHosts, RemoteFiles, SplitLeft, SplitUp, ActionCount };
 struct Binding {
     const wchar_t *id, *label, *key;
 };
@@ -39,7 +39,11 @@ static const Binding actions[] = {{L"window", L"新建窗口", L"Ctrl+Shift+N"},
                                   {L"rename", L"标签改名", L"F2"},
                                   {L"find", L"搜索历史输出", L"Ctrl+Shift+F"},
                                   {L"save-layout", L"保存当前布局", L"Ctrl+Shift+S"},
-                                  {L"restore-layout", L"恢复已存布局", L"Ctrl+Shift+O"}};
+                                  {L"restore-layout", L"恢复已存布局", L"Ctrl+Shift+O"},
+                                  {L"remote-hosts", L"远程主机", L""},
+                                  {L"remote-files", L"远程文件", L""},
+                                  {L"split-left", L"向左分屏", L""},
+                                  {L"split-up", L"向上分屏", L""}};
 struct Option {
     std::wstring key, label, value;
 };

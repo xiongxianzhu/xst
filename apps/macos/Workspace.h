@@ -5,6 +5,8 @@
 @property(nonatomic, copy) void (^empty)(void);
 - (NSMenu *)sessionMenu;
 - (void)newTab:(id)sender;
+- (void)openRemoteHost:(NSDictionary *)profile;
+- (void)openRemoteFiles:(id)sender;
 - (void)applyConfig;
 - (void)saveLayout:(id)sender;
 - (void)restoreLayout:(id)sender;

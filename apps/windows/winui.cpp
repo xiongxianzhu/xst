@@ -146,7 +146,7 @@ class GlassBar final : public WindowBar {
     C::TabView tabs;
 
     bool syncing = false;
-    C::Button settings;
+    C::Button settings, files;
     int lastTheme = -1;
     std::function<void(size_t)> select;
     std::function<void(size_t, size_t)> reorder;
@@ -173,7 +173,15 @@ class GlassBar final : public WindowBar {
         X::Automation::AutomationProperties::SetName(settings,L"设置");
         C::ToolTipService::SetToolTip(settings,box_value(L"打开设置（Ctrl+,）"));
         settings.Click([this](auto&&,auto&&){command(Settings);});
-        C::Grid::SetColumn(settings,1);root.Children().Append(settings);
+        C::StackPanel buttons;
+        buttons.Orientation(C::Orientation::Horizontal);
+        buttons.VerticalAlignment(X::VerticalAlignment::Center);
+        files.Content(box_value(L"远程文件"));
+        files.Visibility(X::Visibility::Collapsed);
+        files.Click([this](auto &&, auto &&) { command(RemoteFiles); });
+        buttons.Children().Append(files);
+        buttons.Children().Append(settings);
+        C::Grid::SetColumn(buttons,1);root.Children().Append(buttons);
         tabs.TabWidthMode(C::TabViewWidthMode::Equal);
         tabs.CanReorderTabs(true);
         tabs.CanDragTabs(true);
@@ -213,7 +221,8 @@ class GlassBar final : public WindowBar {
         island.SiteBridge().MoveAndResize({0,0,std::max(1,w),std::max(1,h)});
     }
     void focus() override { settings.Focus(X::FocusState::Keyboard); }
-    void update(const std::vector<std::wstring> &titles, size_t selected, bool dark, bool compact) override {
+    void update(const std::vector<std::wstring> &titles, size_t selected, bool dark, bool compact, bool remoteFiles) override {
+        files.Visibility(remoteFiles ? X::Visibility::Visible : X::Visibility::Collapsed);
         if (syncing)
             return;
         syncing = true;
@@ -318,10 +327,11 @@ class GlassSettings final : public SettingsView {
     X::Hosting::DesktopWindowXamlSource island;
     C::Grid root;
     C::StackPanel fields, groups;
+    std::function<bool(const RemoteHost &)> connect;
     C::StackPanel brand{nullptr};
     C::RadioButton catChoice{nullptr}, classicChoice{nullptr};
     C::TextBlock error, heading;
-    static constexpr const wchar_t *sections[] = {L"外观", L"配色", L"终端", L"快捷键", L"关于"};
+    static constexpr const wchar_t *sections[] = {L"外观", L"配色", L"终端", L"快捷键", L"远程主机", L"关于"};
     struct SettingLocation {
         int section;
         std::wstring title, group, display;
@@ -625,6 +635,46 @@ class GlassSettings final : public SettingsView {
             put(r, strip);
         }
     }
+    void hostList() {
+        C::StackPanel list;
+        list.Spacing(8);
+        C::Button add;
+        add.Content(box_value(L"添加主机"));
+        add.Click([this](auto &&, auto &&) { if (editRemoteHost(window, nullptr)) page(4); });
+        list.Children().Append(add);
+        std::wstring problem;
+        for (const auto &host : remoteHosts(problem)) {
+            C::Grid row;
+            row.ColumnSpacing(4);
+            for (int i = 0; i < 3; ++i) {
+                C::ColumnDefinition column;
+                if (i) column.Width({1, X::GridUnitType::Auto});
+                row.ColumnDefinitions().Append(column);
+            }
+            C::Button open, edit, remove;
+            open.Content(box_value(hstring(host.name)));
+            open.HorizontalAlignment(X::HorizontalAlignment::Stretch);
+            open.HorizontalContentAlignment(X::HorizontalAlignment::Left);
+            C::ToolTipService::SetToolTip(open, box_value(hstring(host.host)));
+            open.Click([this, host](auto &&, auto &&) {
+                if (flush() && connect(host)) PostMessageW(window, WM_CLOSE, 0, 0);
+            });
+            edit.Content(box_value(L"编辑"));
+            X::Automation::AutomationProperties::SetName(edit, L"编辑 " + host.name);
+            edit.Click([this, host](auto &&, auto &&) { if (editRemoteHost(window, &host)) page(4); });
+            remove.Content(box_value(L"删除"));
+            X::Automation::AutomationProperties::SetName(remove, L"删除 " + host.name);
+            remove.Click([this, host](auto &&, auto &&) { if (deleteRemoteHost(window, host)) page(4); });
+            C::Grid::SetColumn(edit, 1);
+            C::Grid::SetColumn(remove, 2);
+            row.Children().Append(open);
+            row.Children().Append(edit);
+            row.Children().Append(remove);
+            list.Children().Append(row);
+        }
+        if (!problem.empty()) list.Children().Append(text(problem.c_str(), 13));
+        fields.Children().Append(list);
+    }
     template<class F> void eachSetting(int section, F add) {
         if (section == 0) {
             add(L"应用图标", L"应用图标", [&](auto) { iconPicker(); });
@@ -650,6 +700,8 @@ class GlassSettings final : public SettingsView {
         } else if (section == 3) {
             for (auto &action : actions)
                 add(L"组合键", action.label, [&](auto label) { input(label, std::wstring(L"key.") + action.id); });
+        } else if (section == 4) {
+            add(L"远程主机", L"SSH 主机连接", [&](auto) { hostList(); });
         }
     }
     void page(int i) {
@@ -677,7 +729,7 @@ class GlassSettings final : public SettingsView {
             build(label);
             visibleSettings.emplace(label, fields.Children().GetAt(first));
         });
-        if (i == 4) {
+        if (i == 5) {
             group(L"xst");
             fields.Children().Append(text(L"Super Terminal · Windows 11", 16));
             fields.Children().Append(text(L"Rust / WinUI 3 / DirectWrite", 13));
@@ -685,7 +737,7 @@ class GlassSettings final : public SettingsView {
     }
     void addSearch(C::StackPanel sidebar, C::ListView navigation) {
         std::vector<SettingLocation> index;
-        for (int section = 0; section < 4; ++section)
+        for (int section = 0; section < 5; ++section)
             eachSetting(section, [&](const wchar_t *group, const wchar_t *title, auto) {
                 index.push_back({section, title, group, std::wstring(title) + L" · " + sections[section]});
             });
@@ -749,8 +801,9 @@ class GlassSettings final : public SettingsView {
     }
 
   public:
-    GlassSettings(HWND w, bool night, bool ren, const std::wstring &initial, Values v, decltype(save) submit)
-        : window(w), dark(night), rename(ren), draft(std::move(v)), save(std::move(submit)) {
+    GlassSettings(HWND w, bool night, bool ren, bool remotePage, const std::wstring &initial, Values v,
+                  decltype(connect) open, decltype(save) submit)
+        : window(w), dark(night), rename(ren), draft(std::move(v)), save(std::move(submit)), connect(std::move(open)) {
         persisted = draft;
         island.Initialize(Microsoft::UI::GetWindowIdFromWindow(w));
         root.RequestedTheme(dark ? X::ElementTheme::Dark : X::ElementTheme::Light);
@@ -770,8 +823,8 @@ class GlassSettings final : public SettingsView {
         if (!ren) {
             C::ListView list;
             C::Symbol icons[] = {C::Symbol::Font, C::Symbol::Pictures, C::Symbol::DockLeft,
-                                 C::Symbol::Keyboard, C::Symbol::Help};
-            for (int i = 0; i < 5; i++) {
+                                 C::Symbol::Keyboard, C::Symbol::Globe, C::Symbol::Help};
+            for (int i = 0; i < 6; i++) {
                 C::StackPanel line;
                 line.Spacing(8);
                 line.Orientation(C::Orientation::Horizontal);
@@ -780,7 +833,7 @@ class GlassSettings final : public SettingsView {
                 line.Children().Append(text(sections[i], 13));
                 list.Items().Append(line);
             }
-            list.SelectedIndex(0);
+            list.SelectedIndex(remotePage ? 4 : 0);
             list.SelectionChanged([this](auto const &l, auto &&) {
                 int i = l.template as<C::ListView>().SelectedIndex();
                 if (i >= 0)
@@ -814,7 +867,7 @@ class GlassSettings final : public SettingsView {
             name.Text(initial);
             groups.Children().Append(name);
         } else
-            page(0);
+            page(remotePage ? 4 : 0);
         C::StackPanel actionsRow;
         actionsRow.Spacing(8);
         actionsRow.HorizontalAlignment(X::HorizontalAlignment::Right);
@@ -860,9 +913,10 @@ class GlassSettings final : public SettingsView {
     ~GlassSettings() { island.Close(); }
 };
 std::unique_ptr<SettingsView>
-makeSettingsView(HWND w, bool dark, bool rename, const std::wstring &name, Values values,
+makeSettingsView(HWND w, bool dark, bool rename, bool remotePage, const std::wstring &name, Values values,
+                 std::function<bool(const RemoteHost &)> connect,
                  std::function<std::wstring(const Values &, const std::wstring &)> save) {
-    return std::make_unique<GlassSettings>(w, dark, rename, name, std::move(values), std::move(save));
+    return std::make_unique<GlassSettings>(w, dark, rename, remotePage, name, std::move(values), std::move(connect), std::move(save));
 }
 bool winuiMessage(MSG &msg) {
     using Filter = BOOL(WINAPI *)(MSG *);

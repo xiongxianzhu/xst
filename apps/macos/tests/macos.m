@@ -4,6 +4,7 @@
 #import "App.h"
 #import "AppInfo.h"
 #import "Settings.h"
+#import "RemoteHostsView.h"
 #import "Updates.h"
 #import <fcntl.h>
 
@@ -152,6 +153,72 @@ static void updateTests(void) {
     check(![defaults dictionaryForKey:key][@"sha256"], @"更新清单缺失对应安装包时清除旧校验值");
     [autoProbe stopMonitoring];
     if (previous) [defaults setObject:previous forKey:key]; else [defaults removeObjectForKey:key];
+    [network finishTasksAndInvalidate];
+}
+static void savedRemoteHostsTest(void) {
+    NSURL *dir = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
+    Config *config = [[Config alloc] initWithDirectory:dir];
+    NSString *identifier = NSUUID.UUID.UUIDString;
+    NSDictionary *profile = @{@"id": identifier, @"name": @"开发机", @"host": @"dev.example.test",
+                              @"user": @"developer", @"port": @2222, @"identityFile": @"~/test-key"};
+    [config setValueAt:@[@"remoteHosts"] value:@[profile]];
+    NSMutableDictionary *bad = [profile mutableCopy];
+    bad[@"host"] = @"invalid host";
+    [config setValueAt:@[@"remoteHosts"] value:@[bad]];
+    check(XRemoteHostError(bad) && [config.values[@"remoteHosts"] isEqual:@[profile]],
+          @"远程主机拒绝无效地址并保留已保存条目");
+    [config setValueAt:@[@"remoteHosts"] value:@[profile, profile]];
+    check([config.values[@"remoteHosts"] isEqual:@[profile]], @"拒绝重复远程主机 ID");
+    Config *reopened = [[Config alloc] initWithDirectory:dir];
+    check([reopened.values[@"remoteHosts"] isEqual:@[profile]] &&
+          [XSSHDestination(reopened.values[@"remoteHosts"][0]) isEqual:@"developer@dev.example.test"],
+          @"重开配置后保留 SSH 身份、端口和目标");
+    RemoteHostsView *hosts = [[RemoteHostsView alloc] initWithConfig:reopened];
+    [hosts refresh];
+    __block NSString *chosen = nil;
+    hosts.connect = ^(NSString *value) { chosen = value; };
+    NSButton *button = hosts.hostButtons.firstObject;
+    check([button.title isEqual:@"开发机"] && [button sendAction:button.action to:button.target] &&
+          [chosen isEqual:identifier], @"点击保存的主机通过持久 ID 请求正确目标");
+    [NSFileManager.defaultManager removeItemAtURL:dir error:nil];
+}
+static void settingsUpdateChecks(void) {
+    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    config.protocolClasses = @[ReleaseFixture.class];
+    NSURLSession *network = [NSURLSession sessionWithConfiguration:config];
+    for (NSArray *fixture in @[
+        @[@"v0.1.0", @"当前已是最新版本", @""],
+        @[NSNull.null, @"无法检查更新", @""],
+        @[@"v0.2.0", @"发现新版本 v0.2.0", @"v0.2.0"]
+    ]) {
+        releaseTag = fixture[0] == NSNull.null ? nil : fixture[0];
+        UpdateProbe *updates = [[UpdateProbe alloc] initWithRepository:@"example/xst" version:@"0.1.0" session:network];
+        __block NSUInteger replies = 0;
+        void (^reply)(NSString *, NSString *) = ^(NSString *message, NSString *tag) {
+            check([message containsString:fixture[1]] && [(tag ?: @"") isEqual:fixture[2]], @"设置更新返回对应状态与版本");
+            if (!releaseTag) check([message containsString:@"\n"] &&
+                [message componentsSeparatedByString:@"\n"].lastObject.length, @"失败状态包含实际错误详情");
+            replies++;
+        };
+        [updates checkWithReply:reply];
+        [updates checkWithReply:reply];
+        check(waitFor(2, ^BOOL { return replies == 2; }) && !updates.result, @"设置查询共享进行中的检查且主终端不弹窗");
+        if ([fixture[2] length]) {
+            NSMutableDictionary *state = [updates valueForKey:@"state"];
+            state[@"ignored"] = fixture[2];
+            check(!updates.availableTag, @"已忽略版本不显示在终端标题栏");
+            [updates checkWithReply:reply];
+            check(replies == 3 && ![updates showReleaseForTag:@"v9.9.9"], @"手动查看已知版本立即返回且拒绝已过期的版本选择");
+            check([updates showReleaseForTag:fixture[2]] && [updates.result isEqual:fixture[1]], @"显式查看复用已确认的发布信息");
+            updates.result = nil;
+            [updates setValue:fixture[2] forKey:@"transferTag"];
+            [updates checkWithReply:^(NSString *message, NSString *tag) {
+                check([message containsString:@"正在准备更新"] && [tag isEqual:fixture[2]], @"显示已有下载状态");
+                replies++;
+            }];
+            check(replies == 4 && !updates.result, @"查询传输状态不重复请求或弹窗");
+        }
+    }
     [network finishTasksAndInvalidate];
 }
 @interface Terminal (ClipboardChecks)
@@ -512,6 +579,113 @@ static void tabHoverTest(Config *cfg) {
     [ws stop];
     [win close];
 }
+@interface Workspace (ContextMenuFixture)
+- (NSString *)start:(Terminal *)pane shell:(NSString *)shell;
+@end
+// Exercise the SSH pane lifecycle with a real private PTY and no network dependency.
+@interface ContextMenuWorkspace : Workspace
+@end
+@implementation ContextMenuWorkspace
+- (NSString *)start:(Terminal *)pane shell:(NSString *)shell {
+    NSDictionary *profile = pane.session.remoteHost;
+    pane.session.remoteHost = nil;
+    NSString *error = [super start:pane shell:shell];
+    pane.session.remoteHost = profile;
+    return error;
+}
+@end
+static NSMenu *paneMenu(Terminal *pane) {
+    NSWindow *win = pane.window;
+    NSPoint point = [pane convertPoint:NSMakePoint(NSMidX(pane.bounds), NSMidY(pane.bounds)) toView:nil];
+    NSView *hit = [win.contentView hitTest:[win.contentView.superview convertPoint:point fromView:nil]];
+    check(hit == pane, @"右击终端内容命中对应分屏");
+    NSEvent *event = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:point modifierFlags:0
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:win.windowNumber context:nil
+        eventNumber:0 clickCount:1 pressure:1];
+    return [hit menuForEvent:event];
+}
+static NSMenu *remoteMenu(Terminal *pane) {
+    return [paneMenu(pane) itemWithTitle:@"连接 SSH 主机"].submenu;
+}
+static void paneContextMenuTest(void) {
+    NSURL *dir = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
+    Config *cfg = [[Config alloc] initWithDirectory:dir];
+    [cfg setValueAt:@[@"remoteHosts"] value:@[@{@"id":NSUUID.UUID.UUIDString, @"name":@"测试主机", @"host":@"test.invalid"}]];
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 800, 480)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    win.releasedWhenClosed = NO;
+    Workspace *ws = [[ContextMenuWorkspace alloc] initWithConfig:cfg shell:@"/bin/sh"];
+    win.contentView = ws;
+    [win center];
+    [win makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    [ws newTab:nil];
+    Terminal *original = (id)win.firstResponder;
+    NSMenu *menu = paneMenu(original);
+    check([menu itemWithTitle:@"拷贝"].target == original && [menu itemWithTitle:@"粘贴"].target == original,
+          @"上下文编辑操作指向命中的终端");
+    menuAction(menu, @"向右分屏");
+    Terminal *other = (id)win.firstResponder;
+    for (NSString *name in @[@"向左分屏", @"向右分屏", @"向上分屏", @"向下分屏"]) {
+        [win makeFirstResponder:other];
+        menuAction(paneMenu(original), name);
+        Terminal *added = (id)win.firstResponder;
+        NSRect a = [added convertRect:added.bounds toView:nil], b = [original convertRect:original.bounds toView:nil];
+        BOOL positioned = [name isEqual:@"向左分屏"] ? NSMaxX(a) <= NSMinX(b) :
+            [name isEqual:@"向右分屏"] ? NSMinX(a) >= NSMaxX(b) :
+            [name isEqual:@"向上分屏"] ? NSMinY(a) >= NSMaxY(b) : NSMaxY(a) <= NSMinY(b);
+        check(positioned && added.superview == original.superview && other.superview != original.superview,
+              [@"在命中面板的正确一侧创建并聚焦新终端：" stringByAppendingString:name]);
+        [win makeFirstResponder:other];
+        menuAction(paneMenu(added), @"关闭当前终端");
+        check(!added.window && win.firstResponder == other && original.window == win, @"关闭上下文目标保留活动的旁侧终端");
+    }
+    NSString *file = [dir.path stringByAppendingPathComponent:@"typed"];
+    [original.session send:[[NSString stringWithFormat:@"cat > '%@'\r",file] dataUsingEncoding:NSUTF8StringEncoding]];
+    check(waitFor(3, ^BOOL { return [NSFileManager.defaultManager fileExistsAtPath:file]; }), @"原终端正在运行交互程序");
+    menuAction(remoteMenu(original), @"测试主机");
+    Terminal *remote = (id)win.firstResponder;
+    check([[ws valueForKey:@"tabs"] count] == 1 && !original.window && remote.window == win && other.window == win &&
+          [remote.session.remoteHost[@"name"] isEqual:@"测试主机"] && [readFile(file) isEqual:@""],
+          @"SSH 只替换命中面板的显示，原程序未收到命令");
+    [ws newTab:nil];
+    Terminal *front = (id)win.firstResponder;
+    [remote.session send:[@"exit\r" dataUsingEncoding:NSUTF8StringEncoding]];
+    check(waitFor(4, ^BOOL { return !remote.session.ended; }) && win.firstResponder == front,
+          @"后台标签 SSH 退出保留当前焦点");
+    menuAction(ws.sessionMenu, @"上一个标签页");
+    check(win.firstResponder == original && original.window == win && other.window == win, @"回到后台恢复的原终端");
+    [original.session send:[@"kept\r\004" dataUsingEncoding:NSUTF8StringEncoding]];
+    check(waitFor(3, ^BOOL { return [readFile(file) isEqual:@"kept\n"]; }), @"恢复后继续使用同一个交互程序");
+    menuAction(remoteMenu(original), @"测试主机");
+    remote = (id)win.firstResponder;
+    menuAction(remoteMenu(remote), @"测试主机");
+    Terminal *nested = (id)win.firstResponder;
+    [remote.session send:[@"exit\r" dataUsingEncoding:NSUTF8StringEncoding]];
+    check(waitFor(3, ^BOOL { return !remote.session.ended; }) && win.firstResponder == nested,
+          @"被覆盖的 SSH 退出时不会抢占仍在使用的终端");
+    menuAction(paneMenu(nested), @"关闭当前终端");
+    check(!original.session.workingDirectory && !nested.session.workingDirectory && win.firstResponder == other,
+          @"关闭整块面板释放覆盖中的 SSH 及原始 PTY");
+    menuAction(paneMenu(other), @"向右分屏");
+    Terminal *endingShell = (id)win.firstResponder;
+    menuAction(remoteMenu(endingShell), @"测试主机");
+    remote = (id)win.firstResponder;
+    menuAction(remoteMenu(remote), @"测试主机");
+    nested = (id)win.firstResponder;
+    [win makeFirstResponder:other];
+    [endingShell.session send:[@"exit\r" dataUsingEncoding:NSUTF8StringEncoding]];
+    check(waitFor(3, ^BOOL { return !endingShell.session.ended; }), @"覆盖期间退出的底层 shell 已回收");
+    [nested.session send:[@"exit\r" dataUsingEncoding:NSUTF8StringEncoding]];
+    check(waitFor(3, ^BOOL { return remote.window == win; }) && win.firstResponder == other,
+          @"非活动分屏恢复上一层连接且不影响旁侧焦点");
+    [remote.session send:[@"exit\r" dataUsingEncoding:NSUTF8StringEncoding]];
+    check(waitFor(3, ^BOOL { return !remote.window; }) && !endingShell.window && win.firstResponder == other,
+          @"没有存活的前一会话时移除该分屏，不恢复已退出的 shell");
+    [ws stop];
+    [win close];
+    [NSFileManager.defaultManager removeItemAtURL:dir error:nil];
+}
 static void workspaceTest(Config *cfg) {
     TabHoverTestWindow *win = [[TabHoverTestWindow alloc] initWithContentRect:NSMakeRect(0, 0, 840, 500)
                                                 styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable
@@ -710,7 +884,9 @@ static void settingsSearchTest(Settings *panel) {
     NSEvent *find = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
         modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:window.windowNumber context:nil
         characters:@"f" charactersIgnoringModifiers:@"f" isARepeat:NO keyCode:3];
-    check([window performKeyEquivalent:find] && field.currentEditor, @"⌘F 聚焦设置搜索");
+    check([window performKeyEquivalent:find] && field.currentEditor &&
+          field.focusRingType == NSFocusRingTypeNone,
+          @"⌘F 聚焦设置搜索，保留编辑光标并隐藏系统粗焦点框");
     void (^query)(NSString *) = ^(NSString *term) {
         [field selectText:nil];
         [(NSTextView *)field.currentEditor insertText:term replacementRange:NSMakeRange(NSNotFound, 0)];
@@ -775,6 +951,40 @@ static void verifyRecording(Settings *guide, Config *cfg) {
                                      tab.keyEquivalent, cfg.errorMessage]);
 }
 #import "SettingsProcess.h"
+static void settingsUpdatePipeTest(Config *cfg) {
+    NSURL *dir = cfg.fileURL.URLByDeletingLastPathComponent;
+    NSURL *fixture = [dir URLByAppendingPathComponent:@"settings-child.sh"];
+    // Speak the settings helper's wire protocol without requiring accessibility automation.
+    NSString *script = @"#!/bin/sh\nprintf U\nIFS= read -r result || exit 0\n"
+        "printf '%s' \"$result\" > \"$2/result\"\nprintf V\n"
+        "IFS= read -r result || exit 0\nprintf '%s' \"$result\" > \"$2/viewed\"\n";
+    check([script writeToURL:fixture atomically:YES encoding:NSUTF8StringEncoding error:nil] &&
+          [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions:@0700}
+                                        ofItemAtPath:fixture.path error:nil], @"创建临时设置助手");
+    SettingsProcess *process = [[SettingsProcess alloc] initWithConfig:cfg executable:fixture];
+    __block XSettingsUpdateReply previous = nil;
+    NSString *message = @"包含页码 4 与换行\n的状态";
+    process.checkUpdates = ^(XSettingsUpdateReply reply) {
+        if (!previous) { previous = reply; return; }
+        previous(@"旧助手的回复", @"v9.0.0");
+        reply(message, @"v0.2.0");
+    };
+    process.viewUpdate = ^(NSString *tag, XSettingsUpdateReply reply) {
+        check([tag isEqual:@"v0.2.0"], @"显式查看绑定刚送达当前助手的版本");
+        reply(@"已处理", nil);
+    };
+    [process showPage:SettingsPageAbout];
+    check(waitFor(3, ^BOOL { return previous != nil; }), @"父进程收到检查请求");
+    [process stop];
+    [process showPage:SettingsPageAbout];
+    check(waitFor(3, ^BOOL { return [readFile([dir URLByAppendingPathComponent:@"viewed"].path) length] > 0; }),
+          @"设置收到检查结果后可单独请求查看");
+    NSString *frame = readFile([dir URLByAppendingPathComponent:@"result"].path);
+    check([frame hasPrefix:@"R"] && [[NSJSONSerialization JSONObjectWithData:
+          [[frame substringFromIndex:1] dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil]
+          isEqual:@[message, @"v0.2.0"]], @"回复分帧保留真实详情，关闭的助手不能向新实例投递");
+    [process stop];
+}
 @interface FixtureApplication : NSApplication
 @property(nonatomic) BOOL requestedExit;
 @property(nonatomic) NSUInteger attentionRequests;
@@ -1150,7 +1360,13 @@ static void dockTest(Config *cfg) {
     [guide showWindow:nil];
     check(guide.selectedPage == 3, @"快捷键页");
     verifyRecording(guide, cfg);
-    guide.selectedPage = SettingsPageAbout;
+    NSArray<NSButton *> *navigation = [guide valueForKey:@"navButtons"];
+    check(navigation.count == SettingsPageCount && [navigation[4].title isEqual:@"Remote Hosts"] &&
+          [navigation.lastObject.title isEqual:@"About"], @"设置导航以远程主机、关于收尾");
+    [navigation[4] performClick:nil];
+    check(guide.selectedPage == SettingsPageRemoteHosts && [guide valueForKey:@"remoteHosts"], @"倒数第二项打开远程主机");
+    [navigation.lastObject performClick:nil];
+    check(guide.selectedPage == SettingsPageAbout, @"最后一项打开关于");
     NSButton *github = buttonNamed(guide.window.contentView, @"GitHub");
     [guide.window setContentSize:guide.window.contentMinSize];
     [guide.window.contentView layoutSubtreeIfNeeded];
@@ -1405,6 +1621,9 @@ int main(void) {
             check(XCompareRelease(tc[0], @"0.1.0", &valid) == [tc[1] integerValue] && valid, @"版本比较");
         }
         updateTests();
+        settingsUpdateChecks();
+        settingsUpdatePipeTest(cfg);
+        savedRemoteHostsTest();
         BOOL valid;
         XCompareRelease(@"v1.2.beta", @"0.1.0", &valid);
         check(!valid, @"无效标签");
@@ -1551,6 +1770,7 @@ int main(void) {
         [settings close];
         check([cfg.fileURL.path isEqual:file.path], @"配置文件实际路径");
         tabHoverTest(cfg);
+        paneContextMenuTest();
         workspaceTest(cfg);
         searchPanelTest(cfg);
         dockTest(cfg);

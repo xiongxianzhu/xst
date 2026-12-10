@@ -10,6 +10,8 @@
 - (void)startMonitoring;
 - (void)stopMonitoring;
 - (void)showAvailableRelease;
+- (BOOL)showReleaseForTag:(NSString *)tag;
+- (void)checkWithReply:(void (^)(NSString *message, NSString *tag))reply;
 - (void)check;
 @end
 NSComparisonResult XCompareRelease(NSString *tag, NSString *current, BOOL *valid);

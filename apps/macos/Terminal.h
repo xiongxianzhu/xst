@@ -5,6 +5,7 @@
 - (instancetype)initWithConfig:(Config *)config session:(Session *)session;
 @property(nonatomic, readonly) Session *session;
 @property(nonatomic, copy) void (^focused)(void);
+@property(nonatomic, copy) void (^addContextItems)(NSMenu *);
 @property(nonatomic, copy) void (^commandFinished)(NSTimeInterval duration);
 @property(nonatomic, copy) void (^searchNeedsRefresh)(void);
 - (uint32_t)search:(NSString *)text step:(int)step current:(uint32_t *)current;

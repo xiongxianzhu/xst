@@ -6,6 +6,7 @@
 #import "Shortcuts.h"
 #import "Language.h"
 #import "Settings.h"
+#import "RemoteHostsView.h"
 #import "Session.h"
 
 static char SettingsAppearanceContext;
@@ -63,6 +64,28 @@ static NSString *const MesloDownload =
         [shape stroke];
     }
     [super drawRect:dirty];
+}
+@end
+
+@interface SettingsSearchField : NSSearchField
+@end
+@implementation SettingsSearchField
+- (BOOL)becomeFirstResponder {
+    BOOL accepted = [super becomeFirstResponder];
+    self.needsDisplay = YES;
+    return accepted;
+}
+- (void)textDidEndEditing:(NSNotification *)note {
+    [super textDidEndEditing:note];
+    self.needsDisplay = YES;
+}
+- (void)drawRect:(NSRect)dirty {
+    [super drawRect:dirty];
+    if (!self.window.keyWindow || !self.currentEditor || self.window.firstResponder != self.currentEditor) return;
+    [[NSColor.controlAccentColor colorWithAlphaComponent:.09] setFill];
+    NSRect frame = NSInsetRect(self.bounds, 1, 1);
+    CGFloat radius = NSHeight(frame) / 2;
+    [[NSBezierPath bezierPathWithRoundedRect:frame xRadius:radius yRadius:radius] fill];
 }
 @end
 
@@ -265,6 +288,9 @@ static NSString *const MesloDownload =
     NSButton *_removePhoto;
     NSArray<IconChoiceButton *> *_iconChoices;
     NSImageView *_sidebarLogo, *_aboutLogo;
+    RemoteHostsView *_remoteHosts;
+    NSTextField *_updateStatus;
+    NSButton *_checkUpdates, *_viewUpdate;
     NSString *_shownAppIcon;
     NSTextField *_photoName, *_photoPercent;
     NSTextField *_cursorHex;
@@ -425,7 +451,8 @@ static NSControl *FocusableSetting(NSView *view) {
 }
 - (void)installSearchInRail:(NSView *)rail {
     _searchIndex = [NSMutableArray array];
-    _settingsSearch = [[NSSearchField alloc] initWithFrame:NSMakeRect(12, NSHeight(rail.bounds) - 98, 150, 24)];
+    _settingsSearch = [[SettingsSearchField alloc] initWithFrame:NSMakeRect(12, NSHeight(rail.bounds) - 98, 150, 24)];
+    _settingsSearch.focusRingType = NSFocusRingTypeNone;
     _settingsSearch.autoresizingMask = NSViewMinYMargin;
     _settingsSearch.placeholderString = XText(@"搜索设置", @"Search settings");
     [_settingsSearch setAccessibilityLabel:_settingsSearch.placeholderString];
@@ -478,20 +505,23 @@ static NSControl *FocusableSetting(NSView *view) {
         _section = _sections[index];
         _content = _section;
         switch (index) {
-        case 0:
+        case SettingsPageAppearance:
             [self buildAppearance];
             break;
-        case 1:
+        case SettingsPageColors:
             [self buildColors];
             break;
-        case 2:
+        case SettingsPageTerminal:
             [self buildTerminal];
-            break;
-        case SettingsPageAbout:
-            [self buildAbout];
             break;
         case SettingsPageShortcuts:
             [self addShortcuts];
+            break;
+        case SettingsPageRemoteHosts:
+            [self buildRemoteHosts];
+            break;
+        case SettingsPageAbout:
+            [self buildAbout];
             break;
         }
     }
@@ -1106,6 +1136,7 @@ static NSControl *FocusableSetting(NSView *view) {
 }
 - (void)buildAbout {
     [self group:@"xst"];
+    NSStackView *about = _content;
     _aboutLogo = [NSImageView imageViewWithImage:XAppIcon(_config.values[@"appIcon"], 72)];
     [_aboutLogo setAccessibilityLabel:XText(@"xst 应用图标", @"xst app icon")];
     NSStackView *details = [NSStackView new];
@@ -1117,17 +1148,63 @@ static NSControl *FocusableSetting(NSView *view) {
     [_content addArrangedSubview:row];
     _content = details;
     NSString *version = XAppVersion();
-    NSButton *update = [NSButton buttonWithTitle:XText(@"检查更新", @"Check for Updates")
-                                          target:NSApp.delegate
-                                          action:@selector(updates:)];
+    _checkUpdates = [NSButton buttonWithTitle:XText(@"检查更新", @"Check for Updates")
+                                      target:NSApp.delegate action:@selector(updates:)];
     [self row:XText(@"版本", @"Version")
-         view:[NSStackView stackViewWithViews:@[ [NSTextField labelWithString:version], update ]]];
+         view:[NSStackView stackViewWithViews:@[ [NSTextField labelWithString:version], _checkUpdates ]]];
     NSButton *github = [NSButton buttonWithTitle:@"GitHub" target:self action:@selector(openRepository:)];
     [self row:XText(@"项目仓库", @"Repository") view:github];
     [github setAccessibilityLabel:XText(@"在 GitHub 上打开 xst 仓库", @"Open xst on GitHub")];
+    _updateStatus = [NSTextField wrappingLabelWithString:@""];
+    _updateStatus.selectable = YES;
+    _updateStatus.hidden = YES;
+    [about addArrangedSubview:_updateStatus];
+    [_updateStatus.widthAnchor constraintEqualToAnchor:about.widthAnchor].active = YES;
+    _viewUpdate = [NSButton buttonWithTitle:XText(@"查看更新…", @"View Update…")
+                                     target:NSApp.delegate action:NSSelectorFromString(@"viewUpdate:")];
+    _viewUpdate.hidden = YES;
+    [about addArrangedSubview:_viewUpdate];
+}
+- (void)showUpdateStatus:(NSString *)message checking:(BOOL)checking canView:(BOOL)canView {
+    [self loadPage:SettingsPageAbout];
+    _checkUpdates.enabled = !checking;
+    _updateStatus.stringValue = message ?: @"";
+    _updateStatus.hidden = !message.length;
+    _viewUpdate.hidden = !canView || checking;
+    if (self.selectedPage == SettingsPageAbout) [self resizeDocument:nil];
 }
 - (void)openRepository:(id)sender {
     XOpenProjectRepository();
+}
+- (void)buildRemoteHosts {
+    [self group:XText(@"已保存的主机", @"Saved hosts")];
+    _remoteHosts = [[RemoteHostsView alloc] initWithConfig:_config];
+    __weak Settings *weak = self;
+    _remoteHosts.connect = ^(NSString *identifier) {
+        void (^connect)(NSString *) = weak.connectRemoteHost;
+        if (connect) connect(identifier);
+    };
+    [_content addArrangedSubview:_remoteHosts];
+    [_remoteHosts.widthAnchor constraintEqualToAnchor:_content.widthAnchor].active = YES;
+    [self indexSetting:_remoteHosts.addButton.title view:_remoteHosts.addButton keys:@[@"remoteHosts", @"SSH", @"SFTP"]];
+}
+- (void)refreshRemoteHosts {
+    if (![_remoteHosts refresh]) return;
+    [_searchIndex filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(SettingsSearchItem *item, NSDictionary *bindings) {
+        return item.page != SettingsPageRemoteHosts || item.view == self->_remoteHosts.addButton;
+    }]];
+    NSString *location = _navButtons[SettingsPageRemoteHosts].title;
+    for (NSButton *button in _remoteHosts.hostButtons) {
+        SettingsSearchItem *item = [SettingsSearchItem new];
+        item.page = SettingsPageRemoteHosts;
+        item.title = button.title;
+        item.view = button;
+        item.location = location;
+        item.searchable = [NSString stringWithFormat:@"%@ %@ %@ SSH", button.title, button.toolTip, location];
+        [_searchIndex addObject:item];
+    }
+    if (self.selectedPage == SettingsPageRemoteHosts) [self resizeDocument:nil];
+    if (_settingsSearch.stringValue.length && _loadedPages.count == _pages.count) [self updateSearch:nil];
 }
 - (void)buildTerminal {
     [self group:XText(@"通用", @"General")];
@@ -1241,6 +1318,7 @@ static NSControl *FocusableSetting(NSView *view) {
     [self addPage:XText(@"配色", @"Colors") symbol:@"swatchpalette"];
     [self addPage:XText(@"终端", @"Terminal") symbol:@"terminal"];
     [self addPage:XText(@"快捷键", @"Shortcuts") symbol:@"keyboard"];
+    [self addPage:XText(@"远程主机", @"Remote Hosts") symbol:@"server.rack"];
     [self addPage:XText(@"关于", @"About") symbol:@"info.circle"];
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(windowLostFocus:)
@@ -1254,7 +1332,7 @@ static NSControl *FocusableSetting(NSView *view) {
     _status.textColor = NSColor.systemRedColor;
     [w.contentView addSubview:_status];
     [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:0 context:&SettingsAppearanceContext];
-    self.selectedPage = page >= SettingsPageAppearance && page <= SettingsPageAbout ? page : SettingsPageAppearance;
+    self.selectedPage = page >= SettingsPageAppearance && page < SettingsPageCount ? page : SettingsPageAppearance;
     return self;
 }
 - (NSArray *)path:(NSString *)key {
@@ -1331,6 +1409,7 @@ static NSControl *FocusableSetting(NSView *view) {
     [_config setValueAt:@[ _config.themeName, @"preset" ] value:sender.selectedItem.representedObject];
 }
 - (void)refresh {
+    [self refreshRemoteHosts];
     NSString *style = _config.values[@"appIcon"];
     if (![_shownAppIcon isEqual:style]) {
         _shownAppIcon = [style copy];

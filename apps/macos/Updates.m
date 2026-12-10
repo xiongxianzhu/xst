@@ -55,6 +55,7 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
     NSFileHandle *_consent;
     NSAlert *_pendingAlert, *_shownAlert;
     UpdateAlertResponse _pendingResponse;
+    NSMutableArray<void (^)(NSString *, NSString *)> *_checkReplies;
 }
 - (instancetype)init {
     return [self
@@ -68,6 +69,8 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
     if ((self = [super init])) {
         _repo = [repo copy];
         _version = [version copy];
+        _state = [NSMutableDictionary dictionary];
+        _checkReplies = [NSMutableArray array];
         _network = session;
         NSNotificationCenter *notifications = NSNotificationCenter.defaultCenter;
         [notifications addObserver:self selector:@selector(retryAlert:) name:NSApplicationDidBecomeActiveNotification object:nil];
@@ -139,6 +142,7 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
 - (void)stopMonitoring {
     _monitoring = NO;
     _manual = NO;
+    [_checkReplies removeAllObjects];
     [_download cancel];
     _download = nil;
     _transferTag = nil;
@@ -161,12 +165,15 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
     [self scheduleAfter:delay];
     if (_availabilityChanged) _availabilityChanged();
 }
-- (NSString *)availableTag {
+- (NSString *)knownTag {
     if (_transferTag) return _transferTag;
     NSString *tag = _state[@"tag"];
     BOOL valid;
-    return XCompareRelease(tag, _version, &valid) == NSOrderedDescending && valid &&
-           ![tag isEqual:_state[@"ignored"]] ? tag : nil;
+    return XCompareRelease(tag, _version, &valid) == NSOrderedDescending && valid ? tag : nil;
+}
+- (NSString *)availableTag {
+    NSString *tag = self.knownTag;
+    return !_transferTag && [tag isEqual:_state[@"ignored"]] ? nil : tag;
 }
 - (NSString *)availabilitySymbol {
     return _consent ? @"arrow.clockwise.circle.fill" : (_transferTag ? @"arrow.down.circle.fill" : @"arrow.down.circle");
@@ -182,8 +189,20 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
     if (_transferTag) { [self message:self.availabilityText detail:XText(@"下载和校验在后台进行。", @"Downloading and verifying in the background.") url:nil]; return; }
     if (self.availableTag) [self presentTag:self.availableTag notes:_state[@"notes"] ?: @""];
 }
+- (BOOL)showReleaseForTag:(NSString *)tag {
+    if (![tag isEqual:self.knownTag]) return NO;
+    if (_transferTag) [self showAvailableRelease];
+    else [self presentTag:tag notes:_state[@"notes"] ?: @""];
+    return YES;
+}
+- (void)replyToChecks:(NSString *)message tag:(NSString *)tag {
+    NSArray *callbacks = [_checkReplies copy];
+    [_checkReplies removeAllObjects];
+    for (void (^reply)(NSString *, NSString *) in callbacks) reply(message, tag);
+}
 - (void)failure:(NSString *)message detail:(NSString *)detail {
     [self recordResult:NO];
+    [self replyToChecks:detail.length ? [NSString stringWithFormat:@"%@\n%@", message, detail] : message tag:nil];
     if (_manual && !_transferTag && !_shownAlert && !_pendingAlert)
         [self message:message detail:detail url:nil];
 }
@@ -220,6 +239,7 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
         [_state removeObjectForKey:@"tag"];
         [_state removeObjectForKey:@"notes"];
         [self recordResult:YES];
+        [self replyToChecks:XText(@"当前已是最新版本", @"You're up to date") tag:nil];
         if (_manual && !_transferTag && !_shownAlert && !_pendingAlert)
             [self message:XText(@"当前已是最新版本", @"You're up to date") detail:current url:nil];
         return;
@@ -229,6 +249,7 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
     _state[@"tag"] = tag;
     _state[@"notes"] = notes;
     [self recordResult:YES];
+    [self replyToChecks:[NSString stringWithFormat:XText(@"发现新版本 %@", @"New version %@"), tag] tag:tag];
     if (_manual && !_transferTag && !_shownAlert && !_pendingAlert)
         [self presentTag:tag notes:notes];
 }
@@ -373,15 +394,28 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
     _manual = YES;
     if (!_busy) [self beginCheck];
 }
+- (void)checkWithReply:(void (^)(NSString *message, NSString *tag))reply {
+    NSString *tag = self.knownTag;
+    if (tag) {
+        NSString *status = _transferTag ? self.availabilityText :
+            [NSString stringWithFormat:XText(@"发现新版本 %@", @"New version %@"), tag];
+        reply(status, tag);
+        return;
+    }
+    [_checkReplies addObject:[reply copy]];
+    if (!_busy) {
+        _manual = NO;
+        [self beginCheck];
+    }
+}
 - (void)beginCheck {
     if (_busy)
         return;
     NSString *repo = _repo;
     NSString *current = _version;
     if (!repo.length) {
-        [self message:XText(@"尚未配置更新源", @"Update source not configured")
-               detail:[XText(@"当前版本 ", @"Current version ") stringByAppendingString:current]
-                  url:nil];
+        [self failure:XText(@"尚未配置更新源", @"Update source not configured")
+               detail:current.length ? [XText(@"当前版本 ", @"Current version ") stringByAppendingString:current] : nil];
         return;
     }
     NSURL *url = [NSURL
@@ -405,11 +439,14 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
                   }
                   self->_busy = NO;
                   if (error || status != 200 || ![result isKindOfClass:NSDictionary.class]) {
+                      NSString *detail = error.localizedDescription;
+                      if ([error.domain isEqual:NSURLErrorDomain] && error.code == NSURLErrorNotConnectedToInternet)
+                          detail = XText(@"当前设备未连接到互联网。", @"The device is offline.");
+                      if (!detail.length)
+                          detail = status == 200 ? XText(@"更新清单格式无效。", @"The update manifest is invalid.") :
+                              [NSString stringWithFormat:XText(@"服务器返回 %ld", @"Server returned %ld"), (long)status];
                       [self failure:XText(@"无法检查更新", @"Could not check for updates")
-                             detail:error.localizedDescription
-                                        ?: [NSString stringWithFormat:XText(@"服务器返回 %ld",
-                                                                            @"Server returned %ld"),
-                                                                      (long)status]];
+                             detail:detail];
                       return;
                   }
                   id entry = result[[@"macos_" stringByAppendingString:UpdateArchitecture]];

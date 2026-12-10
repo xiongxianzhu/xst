@@ -36,7 +36,7 @@ static Values config;
 static HINSTANCE instance;
 constexpr UINT Refresh = WM_APP + 1;
 static HWND newWindow();
-static void showEditor(HWND owner, bool rename);
+static void showEditor(HWND owner, bool rename, bool remotePage = false);
 
 static void applyWindowIcons(HWND window) {
     struct DestroyLoadedIcon {
@@ -60,8 +60,12 @@ static void applyWindowIcons(HWND window) {
 }
 
 struct Pane {
+    static inline uint64_t nextId = 0;
+    const uint64_t id = ++nextId;
     Session session;
     std::wstring shell, directory;
+    std::optional<RemoteHost> remote;
+    bool interactiveSftp = false;
     bool searching = false;
     Grid *grid = xst_new(80, 24);
     int cols = 80, rows = 24;
@@ -71,6 +75,7 @@ struct Pane {
     std::string osc;
     bool truncated = false;
     void receiveTitle(const std::string &bytes) {
+        if (remote) return;
         for (unsigned char c : bytes) {
             if (stream == Text) {
                 if (c == 27)
@@ -144,6 +149,7 @@ struct Pane {
 struct Node {
     RECT bounds{};
     std::unique_ptr<Pane> pane;
+    std::vector<std::unique_ptr<Pane>> underneath;
     std::unique_ptr<Node> a, b;
     bool side = true;
     double ratio = .5;
@@ -212,19 +218,29 @@ struct Workspace {
         std::error_code ec;
         if (directory.empty() || !std::filesystem::is_directory(directory, ec))
             directory = std::filesystem::current_path(ec).wstring();
-        std::wstring command = shell;
+        std::wstring program, command = shell;
+        if (pane.remote) {
+            if (!validRemoteHost(*pane.remote)) return false;
+            program = sshProgram(pane.interactiveSftp);
+            if (program.empty() || GetFileAttributesW(program.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                MessageBoxW(hwnd, L"请在 Windows 设置的可选功能中安装 OpenSSH 客户端。", L"远程主机", MB_ICONERROR);
+                return false;
+            }
+            command = sshCommand(*pane.remote, pane.interactiveSftp);
+        }
         if (!_wcsicmp(command.c_str(), L"powershell.exe -NoLogo")) {
             command +=
                 LR"( -NoExit -Command "$global:__xstPrompt=$function:prompt; function global:prompt { $rendered=& $global:__xstPrompt; $loc=Get-Location; if ($loc.Provider.Name -eq 'FileSystem') { $Host.UI.RawUI.WindowTitle='xst-cwd:'+$loc.ProviderPath }; $rendered }")";
         }
-        HRESULT hr = pane.session.start(command, {80, 24}, directory.empty() ? nullptr : directory.c_str());
+        HRESULT hr = pane.session.start(command, {80, 24}, directory.empty() ? nullptr : directory.c_str(),
+                                        program.empty() ? nullptr : program.c_str());
         if (FAILED(hr)) {
             wchar_t msg[128];
             swprintf_s(msg, L"Shell 启动失败 (0x%08lx)", hr);
             MessageBoxW(hwnd, msg, L"xst", MB_ICONERROR);
             return false;
         }
-        pane.title =
+        pane.title = pane.remote ? (pane.interactiveSftp ? L"SFTP · " : L"SSH · ") + pane.remote->name :
             std::filesystem::path(shell.substr(0, shell.find(L' '))).stem().wstring();
         if (textManager && SUCCEEDED(textManager->CreateDocumentMgr(&pane.document))) {
             pane.store.Attach(new TextStore(hwnd));
@@ -239,10 +255,12 @@ struct Workspace {
         }
         return true;
     }
-    std::unique_ptr<Node> makePane() {
+    std::unique_ptr<Node> makePane(const RemoteHost *host = nullptr, bool sftp = false) {
         auto node = std::make_unique<Node>();
         node->pane = std::make_unique<Pane>();
-        node->pane->shell = config[L"shell"];
+        node->pane->shell = host ? (sftp ? L"sftp" : L"ssh") : config[L"shell"];
+        if (host) node->pane->remote = *host;
+        node->pane->interactiveSftp = sftp;
         if (!pages.empty()) node->pane->directory = page().active->directory;
         if (!startPane(*node->pane)) return {};
         return node;
@@ -343,28 +361,72 @@ struct Workspace {
         } else return false;
         return true;
     }
-    void writeNode(std::ostream &out, const Node &node) {
-        if (node.pane) {
-            auto &p = *node.pane;
+    void writePane(std::ostream &out, const Pane &p) {
+        if (p.remote) {
+            const auto &h = *p.remote;
+            out << "remote " << (&p == page().active) << ' ' << p.interactiveSftp << ' ' << h.port
+                << ' ' << std::quoted(utf8(h.name)) << ' ' << std::quoted(utf8(h.host))
+                << ' ' << std::quoted(utf8(h.user)) << ' ' << std::quoted(utf8(h.identity)) << '\n';
+        } else {
             out << "pane " << (&p == page().active) << ' ' << std::quoted(utf8(p.shell))
                 << ' ' << std::quoted(utf8(p.directory)) << '\n';
+        }
+    }
+    void writeNode(std::ostream &out, const Node &node) {
+        if (node.pane) {
+            if (!node.underneath.empty()) {
+                out << "layers " << node.underneath.size() << '\n';
+                for (const auto &under : node.underneath) writePane(out, *under);
+            }
+            writePane(out, *node.pane);
         } else {
             out << (node.side ? "right " : "down ") << node.ratio << '\n';
             writeNode(out, *node.a);
             writeNode(out, *node.b);
         }
     }
+    std::unique_ptr<Pane> readPane(std::istream &in, const std::string &kind, bool &active) {
+        auto pane = std::make_unique<Pane>();
+        if (kind == "remote") {
+            bool sftp;
+            unsigned port;
+            std::string name, host, user, key;
+            if (!(in >> active >> sftp >> port >> std::quoted(name) >> std::quoted(host) >> std::quoted(user)
+                    >> std::quoted(key)) || port > 65535) return {};
+            RemoteHost h{wide(name.data(), int(name.size())), wide(host.data(), int(host.size())),
+                         wide(user.data(), int(user.size())), wide(key.data(), int(key.size())), uint16_t(port)};
+            if (!validRemoteHost(h)) return {};
+            pane->remote = std::move(h);
+            pane->interactiveSftp = sftp;
+            pane->shell = sftp ? L"sftp" : L"ssh";
+        } else if (kind == "pane") {
+            std::string shell, cwd;
+            if (!(in >> active >> std::quoted(shell) >> std::quoted(cwd)) || shell.empty()) return {};
+            pane->shell = wide(shell.data(), int(shell.size()));
+            pane->directory = wide(cwd.data(), int(cwd.size()));
+        } else return {};
+        return pane;
+    }
     std::unique_ptr<Node> readNode(std::istream &in, Page &tab, int depth, size_t &count) {
         std::string kind;
         if (depth > 64 || ++count > 511 || !(in >> kind)) return {};
-        if (kind == "pane") {
-            bool active;
-            std::string shell, cwd;
-            if (!(in >> active >> std::quoted(shell) >> std::quoted(cwd)) || shell.empty()) return {};
+        if (kind == "pane" || kind == "remote" || kind == "layers") {
             auto node = std::make_unique<Node>();
-            node->pane = std::make_unique<Pane>();
-            node->pane->shell = wide(shell.data(), int(shell.size()));
-            node->pane->directory = wide(cwd.data(), int(cwd.size()));
+            bool active = false;
+            if (kind == "layers") {
+                size_t covered;
+                if (!(in >> covered) || covered > 511 - count) return {};
+                count += covered;
+                for (size_t i = 0; i < covered; ++i) {
+                    if (!(in >> kind)) return {};
+                    auto under = readPane(in, kind, active);
+                    if (!under || active) return {};
+                    node->underneath.push_back(std::move(under));
+                }
+                if (!(in >> kind)) return {};
+            }
+            node->pane = readPane(in, kind, active);
+            if (!node->pane) return {};
             if (active || !tab.active) tab.active = node->pane.get();
             return node;
         }
@@ -401,6 +463,8 @@ struct Workspace {
         }
         bool started = true;
         visit(tab.root.get(), [&](Node *node) {
+            for (auto &under : node->underneath)
+                if (started) started = startPane(*under);
             if (started) started = startPane(*node->pane);
         });
         if (!started) return;
@@ -422,13 +486,16 @@ struct Workspace {
             Pane &p = *n->pane;
             int cols = std::clamp<int>((r.right - r.left - 2 * pad) / cw, 1, 1000);
             int rows = std::clamp<int>((r.bottom - r.top - 2 * pad) / ch, 1, 500);
-            if (cols != p.cols || rows != p.rows) {
-                p.cols = cols;
-                p.rows = rows;
-                p.anchor = p.head = 0;
-                xst_resize(p.grid, cols, rows);
-                p.session.resize({SHORT(cols), SHORT(rows)});
-            }
+            auto fit = [&](Pane &pane) {
+                if (cols == pane.cols && rows == pane.rows) return;
+                pane.cols = cols;
+                pane.rows = rows;
+                pane.anchor = pane.head = 0;
+                xst_resize(pane.grid, cols, rows);
+                pane.session.resize({SHORT(cols), SHORT(rows)});
+            };
+            fit(p);
+            for (auto &under : n->underneath) fit(*under);
             return;
         }
         RECT a = r, b = r;
@@ -463,7 +530,8 @@ struct Workspace {
         std::vector<std::wstring> titles;
         for (auto &p : pages)
             titles.push_back(p.name.empty() ? p.active->title : p.name);
-        toolbar->update(titles, index, dark, pages.size() == 1 && page().name.empty());
+        toolbar->update(titles, index, dark, pages.size() == 1 && page().name.empty(),
+                        page().active->remote.has_value() && !page().active->interactiveSftp);
     }
     void activate(size_t i) {
         if (i >= pages.size())
@@ -482,16 +550,39 @@ struct Workspace {
         pages.insert(pages.begin() + position, std::move(tab));
         activate(position);
     }
-    void addTab() {
-        auto n = makePane();
-        if (!n)
-            return;
+    bool addTab(const RemoteHost *host = nullptr, bool sftp = false) {
+        auto n = makePane(host, sftp);
+        if (!n) return false;
         Page p;
         p.active = n->pane.get();
         p.root = std::move(n);
         insertTabAfterCurrent(std::move(p));
+        return true;
     }
-    void split(bool side) {
+    void connectHere(const RemoteHost &host) {
+        auto pane = makePane(&host);
+        if (!pane) return;
+        auto &leaf = *find(page().root, page().active);
+        leaf->underneath.push_back(std::move(leaf->pane));
+        leaf->pane = std::move(pane->pane);
+        page().active = leaf->pane.get();
+        activate(index);
+    }
+    bool focusPane(uint64_t id) {
+        for (size_t i = 0; i < pages.size(); ++i) {
+            Pane *target = nullptr;
+            visit(pages[i].root.get(), [&](Node *n) {
+                if (n->pane->id == id) target = n->pane.get();
+            });
+            if (target) {
+                pages[i].active = target;
+                activate(i);
+                return true;
+            }
+        }
+        return false;
+    }
+    void split(bool side, bool before = false) {
         auto child = makePane();
         if (!child)
             return;
@@ -501,7 +592,9 @@ struct Workspace {
         tree->a = std::move(*leaf);
         tree->b = std::move(child);
         page().active = tree->b->pane.get();
+        if (before) std::swap(tree->a, tree->b);
         *leaf = std::move(tree);
+        tabText(index);
         layout();
         SetFocus(hwnd);
         focusInput();
@@ -776,30 +869,53 @@ struct Workspace {
                 p.title = line.substr(at + 1, colon - at - 1);
         }
     }
+    bool pollPane(Pane &p, bool preserveSelection, bool *hasOutput = nullptr) {
+        std::string bytes;
+        p.drainText();
+        bool alive = p.session.poll(bytes);
+        if (hasOutput) *hasOutput = !bytes.empty();
+        if (!bytes.empty()) {
+            if (xst_feed(p.grid, reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()) && !preserveSelection)
+                p.head = p.anchor = 0;
+            xst_reply(p.grid, &p, reply);
+            p.receiveTitle(bytes);
+            if (!p.remote) xst_prompt_line(p.grid, &p, promptTitle);
+        }
+        return alive;
+    }
     void tick() {
         for (size_t i = 0; i < pages.size(); i++) {
             Pane *ended = nullptr;
             visit(pages[i].root.get(), [&](Node *n) {
+                // Keep the covered processes draining so a foreground job never stalls on a full PTY pipe.
+                std::erase_if(n->underneath, [&](auto &under) { return !pollPane(*under, false); });
                 Pane &p = *n->pane;
-                std::string bytes;
-                p.drainText();
-                bool alive = p.session.poll(bytes);
-                if (!bytes.empty()) {
-                    if (xst_feed(p.grid, reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()) &&
-                        !(selecting && i == index && &p == page().active))
-                        p.head = p.anchor = 0;
+                bool active = pages[i].active == &p;
+                auto previous = p.title;
+                bool hasOutput = false;
+                bool alive = pollPane(p, selecting && i == index && active, &hasOutput);
+                if (hasOutput) {
                     if (p.searching && !searchText.empty()) searchPending = true;
-                    xst_reply(p.grid, &p, reply);
-                    auto old = p.title;
-                    p.receiveTitle(bytes);
-                    xst_prompt_line(p.grid, &p, promptTitle);
-                    if (old != p.title && pages[i].active == &p)
-                        tabText(i);
-                    if (i == index)
-                        InvalidateRect(hwnd, &n->bounds, FALSE);
+                    if (active && previous != p.title) tabText(i);
+                    if (i == index) InvalidateRect(hwnd, &n->bounds, FALSE);
                 }
-                if (!alive)
+                if (alive) return;
+                if (n->underneath.empty()) {
                     ended = &p;
+                    return;
+                }
+                n->pane = std::move(n->underneath.back());
+                n->underneath.pop_back();
+                if (active) {
+                    pages[i].active = n->pane.get();
+                    if (i == index) {
+                        selecting = false;
+                        surrogate = 0;
+                        focusInput();
+                    }
+                    tabText(i);
+                }
+                if (i == index) InvalidateRect(hwnd, &n->bounds, FALSE);
             });
             if (ended) {
                 closePane(i, ended);
@@ -848,13 +964,20 @@ struct Workspace {
             addTab();
             return;
         }
-        if (id == Settings) {
-            showEditor(hwnd, false);
+        if (id == Settings || id == RemoteHosts) {
+            showEditor(hwnd, false, id == RemoteHosts);
             return;
         }
         if (pages.empty())
             return;
         Pane &p = *page().active;
+        if (id == RemoteFiles) {
+            if (p.remote && !p.interactiveSftp) {
+                auto host = *p.remote;
+                showRemoteFiles(hwnd, host, [this, host] { addTab(&host, true); });
+            }
+            return;
+        }
         switch (id) {
         case FindOutput:
             showFind();
@@ -865,7 +988,9 @@ struct Workspace {
             break;
         case Horizontal:
         case Vertical:
-            split(id == Horizontal);
+        case SplitLeft:
+        case SplitUp:
+            split(id == Horizontal || id == SplitLeft, id == SplitLeft || id == SplitUp);
             break;
         case Close:
             closePane(index, &p);
@@ -957,7 +1082,7 @@ struct Workspace {
 
 struct Editor {
     HWND owner{};
-    bool rename = false;
+    bool rename = false, remotePage = false;
     std::unique_ptr<SettingsView> view;
 };
 static BOOL CALLBACK refreshWindow(HWND w, LPARAM iconChanged) {
@@ -988,8 +1113,8 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         DwmSetWindowAttribute(w, 36, &colors.text, sizeof colors.text);
         try {
             e->view = makeSettingsView(
-                w, ws->dark, e->rename, ws->page().name.empty() ? ws->page().active->title : ws->page().name,
-                config, [e, ws](Values const &values, std::wstring const &name) -> std::wstring {
+                w, ws->dark, e->rename, e->remotePage, ws->page().name.empty() ? ws->page().active->title : ws->page().name,
+                config, [ws](const RemoteHost &host) { return ws->addTab(&host); }, [e, ws](Values const &values, std::wstring const &name) -> std::wstring {
                     if (e->rename) {
                         if (!ws->pages.empty()) {
                             ws->page().name = name;
@@ -1073,10 +1198,11 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcW(w, m, wp, lp);
 }
-static void showEditor(HWND owner, bool rename) {
+static void showEditor(HWND owner, bool rename, bool remotePage) {
     auto *e = new Editor;
     e->owner = owner;
     e->rename = rename;
+    e->remotePage = remotePage;
     RECT r;
     GetWindowRect(owner, &r);
     HWND w = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"xst-editor",
@@ -1088,20 +1214,62 @@ static void showEditor(HWND owner, bool rename) {
         ShowWindow(w, SW_SHOW);
     }
 }
-static void contextMenu(HWND w, POINT pt) {
-    if (pt.x == -1 && pt.y == -1) {
-        pt = {12, 32};
-        ClientToScreen(w, &pt);
+static void contextMenu(HWND w, POINT screen) {
+    auto *ws = reinterpret_cast<Workspace *>(GetWindowLongPtrW(w, GWLP_USERDATA));
+    if (!ws || ws->pages.empty()) return;
+    Node *target;
+    if (screen.x == -1 && screen.y == -1) {
+        target = find(ws->page().root, ws->page().active)->get();
+        screen = {target->bounds.left + dip(w, 10), target->bounds.top + dip(w, 10)};
+        ClientToScreen(w, &screen);
+    } else {
+        POINT client = screen;
+        ScreenToClient(w, &client);
+        target = at(ws->page().root.get(), client.x, client.y);
+        if (!target || !target->pane) return;
     }
-    auto menu = CreatePopupMenu();
-    for (int i = 0; i < ActionCount; i++) {
-        auto label = std::wstring(actions[i].label) + L"\t" + config[std::wstring(L"key.") + actions[i].id];
-        AppendMenuW(menu, MF_STRING, 100 + i, label.c_str());
+    auto paneId = target->pane->id;
+    bool hasRemoteFiles = target->pane->remote && !target->pane->interactiveSftp;
+    ws->focusPane(paneId);
+    HMENU menu = CreatePopupMenu();
+    auto action = [&](int id, const wchar_t *label = nullptr) {
+        auto key = config.at(std::wstring(L"key.") + actions[id].id);
+        std::wstring caption = label ? label : actions[id].label;
+        if (!key.empty()) caption += L"\t" + key;
+        AppendMenuW(menu, MF_STRING, 100 + id, caption.c_str());
+    };
+    action(SplitLeft);
+    action(Horizontal, L"向右分屏");
+    action(SplitUp);
+    action(Vertical, L"向下分屏");
+    HMENU connect = CreatePopupMenu();
+    std::wstring error;
+    auto hosts = remoteHosts(error);
+    constexpr UINT FirstHost = 1000;
+    if (!error.empty()) AppendMenuW(connect, MF_STRING | MF_GRAYED, 0, error.c_str());
+    for (size_t i = 0; i < hosts.size(); ++i) {
+        std::wstring label;
+        for (wchar_t c : hosts[i].name) {
+            if (c == L'&') label += L'&';
+            label += c;
+        }
+        AppendMenuW(connect, MF_STRING, FirstHost + i, label.c_str());
     }
-    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, w, nullptr);
+    if (!hosts.empty()) AppendMenuW(connect, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(connect, MF_STRING, 100 + RemoteHosts, L"管理远程主机…");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(connect), L"连接远程主机");
+    if (hasRemoteFiles) action(RemoteFiles);
+    action(Close, L"关闭当前终端");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    for (int id : {Copy, Paste, FindOutput, Tab, Window, Rename, Next, SaveLayout, RestoreLayout, Settings})
+        action(id);
+    UINT choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen.x, screen.y, 0, w, nullptr);
     DestroyMenu(menu);
-    if (cmd)
-        PostMessage(w, WM_COMMAND, cmd, 0);
+    // While the menu tracks the mouse, timers may close the shell or change the active tab.
+    ws = reinterpret_cast<Workspace *>(GetWindowLongPtrW(w, GWLP_USERDATA));
+    if (!choice || !ws || !ws->focusPane(paneId)) return;
+    if (choice >= FirstHost && choice - FirstHost < hosts.size()) ws->connectHere(hosts[choice - FirstHost]);
+    else if (choice >= 100 && choice < 100 + ActionCount) ws->action(choice - 100);
 }
 static int windows = 0;
 static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
@@ -1392,6 +1560,7 @@ static const wchar_t *terminalType(const wchar_t *database) {
     return L"xterm-256color";
 }
 int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
+    if (auto auth = sftpAskpassMode()) return *auth;
     instance = h;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SetEnvironmentVariableW(L"TERM", terminalType(_wgetenv(L"TERMINFO")));
@@ -1399,7 +1568,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     SetEnvironmentVariableW(L"COLORTERM", L"truecolor");
     if (FAILED(OleInitialize(nullptr)))
         return 1;
-    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_TAB_CLASSES};
+    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES};
     InitCommonControlsEx(&controls);
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.GetAddressOf())) ||
         FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
@@ -1450,7 +1619,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
                 continue;
             }
         }
-        if (winuiMessage(msg))
+        if (remoteFileMessage(msg) || winuiMessage(msg))
             continue;
         if (!wcscmp(cls, L"xst-terminal") && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)) {
             auto name = keyName(msg.wParam);

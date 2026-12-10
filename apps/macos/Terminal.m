@@ -482,6 +482,13 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
     if (match) _sshHost = [line substringWithRange:[match rangeAtIndex:1]];
     return _sshHost ?: @"SSH";
 }
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    NSMenu *menu = [NSMenu new];
+    [menu addItemWithTitle:XText(@"拷贝", @"Copy") action:@selector(copy:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:XText(@"粘贴", @"Paste") action:@selector(paste:) keyEquivalent:@""].target = self;
+    if (self.addContextItems) self.addContextItems(menu);
+    return menu;
+}
 - (void)copy:(id)sender {
     [self copyToBoard:NSPasteboard.generalPasteboard];
 }

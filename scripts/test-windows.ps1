@@ -31,6 +31,14 @@ public static class XstTestWindow {
         PostMessage(info.focus,0x101,(IntPtr)(long)key,(IntPtr)(flags|0xC0000000L));
     }
     [DllImport("user32")] public static extern bool GetClientRect(IntPtr w,out Rect bounds);
+    [StructLayout(LayoutKind.Sequential)] private struct Point {public int X,Y;}
+    [DllImport("user32")] private static extern bool ClientToScreen(IntPtr w,ref Point point);
+    public static void OpenContext(IntPtr w,double fx,double fy) {
+        Rect bounds;GetClientRect(w,out bounds);
+        var point=new Point{X=(int)(bounds.Right*fx),Y=(int)(bounds.Bottom*fy)};
+        ClientToScreen(w,ref point);
+        PostMessage(w,0x7b,w,(IntPtr)((point.X&0xffff)|(point.Y<<16)));
+    }
     public static void DragMiddle(IntPtr w) {
         Rect r; GetClientRect(w,out r);
         int x=r.Right/2+1, y=r.Bottom/2;
@@ -53,6 +61,27 @@ public static class XstTestWindow {
 '@
 $runDir = Join-Path ([IO.Path]::GetTempPath()) ('xst-test-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $runDir | Out-Null
+$testRoot=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$testOut=(Resolve-Path $OutputDirectory).Path
+try {
+    cl.exe /nologo /utf-8 /std:c++20 /EHsc /MD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 "/I$testRoot/crates/xst-core/include" "$testRoot/apps/windows/tests/remote_hosts_test.cpp" "$testRoot/apps/windows/remote.cpp" "/Fo$testOut\" "/Fe$testOut/remote-tests.exe" /link "$testRoot/target/release/xst_core.lib" comctl32.lib ole32.lib shell32.lib user32.lib advapi32.lib userenv.lib ws2_32.lib bcrypt.lib ntdll.lib uuid.lib
+    if ($LASTEXITCODE) { throw 'Windows 远程主机测试构建失败' }
+    & "$testOut/remote-tests.exe" (Join-Path $runDir 'remote-test')
+    if ($LASTEXITCODE) { throw 'Windows 远程主机保存或 SSH 参数检测失败' }
+    # Even a redirected pipe, host marker and prompt cannot open authentication from a non-SSH parent.
+    $probe=[Diagnostics.ProcessStartInfo]::new("$testOut/xst.exe",'"Password prompt"')
+    $probe.UseShellExecute=$false
+    $probe.RedirectStandardOutput=$true
+    $probe.EnvironmentVariables['XST_SFTP_ASKPASS_HOST']='test.invalid'
+    $auth=[Diagnostics.Process]::Start($probe)
+    try {
+        if (!$auth.WaitForExit(5000)) { $auth.Kill(); throw '无效的 OpenSSH 调用方触发了交互' }
+        if ($auth.ExitCode -eq 0 -or $auth.StandardOutput.ReadToEnd()) { throw '认证入口未拒绝非 SSH 调用方' }
+    } finally { $auth.Dispose() }
+} catch {
+    Remove-Item -LiteralPath $runDir -Recurse -Force
+    throw
+}
 $previousConfig = $env:XST_CONFIG_DIR
 $previousTerminfo = $env:TERMINFO
 $env:XST_CONFIG_DIR = $runDir
@@ -173,6 +202,92 @@ try {
     [XstTestWindow]::SendMessage($editor,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
     Start-Sleep -Milliseconds 300
     if ((Get-Content -Raw (Join-Path $runDir 'settings.ini')) -notmatch 'appearance=dark') { throw '设置未保存' }
+    function Find-MenuItem([string]$name) {
+        $ae=[Windows.Automation.AutomationElement]
+        $pidFilter=[Windows.Automation.PropertyCondition]::new($ae::ProcessIdProperty,$app.Id)
+        $match=[Windows.Automation.AndCondition]::new(
+            [Windows.Automation.PropertyCondition]::new($ae::NameProperty,$name),
+            [Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,[Windows.Automation.ControlType]::MenuItem))
+        for ($attempt=0;$attempt -lt 60;$attempt++) {
+            foreach ($window in $ae::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$pidFilter)) {
+                $item=$window.FindFirst([Windows.Automation.TreeScope]::Descendants,$match)
+                if ($item -and !$item.Current.IsOffscreen) { return $item }
+            }
+            Start-Sleep -Milliseconds 50
+        }
+        throw "找不到终端菜单项 $name"
+    }
+    function Use-PaneMenu([double]$x,[double]$y,[string]$name,[string]$parent='') {
+        [XstTestWindow]::OpenContext($handle,$x,$y)
+        if ($parent) {
+            (Find-MenuItem $parent).GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+        }
+        (Find-MenuItem $name).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+        Start-Sleep -Milliseconds 250
+    }
+    Use-PaneMenu .5 .6 '向右分屏'
+    $menuRight=Record-Shell 'menu-right'
+    Use-PaneMenu .2 .6 '向左分屏'
+    $menuLeft=Record-Shell 'menu-left'
+    Use-PaneMenu .8 .6 '向上分屏'
+    $menuUp=Record-Shell 'menu-up'
+    Use-PaneMenu .38 .65 '向下分屏'
+    $menuDown=Record-Shell 'menu-down'
+    if (@($first[0],$menuRight[0],$menuLeft[0],$menuUp[0],$menuDown[0] | Sort-Object -Unique).Count -ne 5) {
+        throw '鼠标命中面板的四向分屏未创建独立会话'
+    }
+    Use-PaneMenu .1 .65 '关闭当前终端'
+    Use-PaneMenu .8 .3 '关闭当前终端'
+    Use-PaneMenu .2 .8 '关闭当前终端'
+    Use-PaneMenu .8 .65 '关闭当前终端'
+    if ((Record-Shell 'restored-menu-root')[0] -ne $first[0]) { throw '关闭命中面板后未保留原 shell' }
+
+    if (Test-Path (Join-Path $env:SystemRoot 'System32/OpenSSH/ssh.exe')) {
+        # Keep the test local. Delay the SSH handshake while a real job continues in the original PTY.
+        $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+        $listener.Start()
+        try {
+            $fixture='"回环测试" "127.0.0.1" "" ' + $listener.LocalEndpoint.Port + ' ""'
+            [IO.File]::WriteAllText((Join-Path $runDir 'ssh-hosts.txt'),$fixture)
+            Send-Command ('Start-Sleep -Seconds 2; [IO.File]::WriteAllText(''{0}'',"$PID")' -f (Join-Path $runDir 'covered-job').Replace("'","''"))
+            Use-PaneMenu .5 .6 '回环测试' '连接远程主机'
+            for ($i=0;$i -lt 80 -and !$listener.Pending();$i++) { Start-Sleep -Milliseconds 100 }
+            if (!$listener.Pending()) { throw '右键连接没有启动指定 SSH 目标' }
+            $peer=$listener.AcceptTcpClient()
+            try {
+                Invoke-Action 14
+                $panel=[XstTestWindow]::Find($app.Id,'#32770')
+                if ($panel -eq [IntPtr]::Zero) { throw '远程文件面板未打开' }
+                for ($i=0;$i -lt 80 -and !$listener.Pending();$i++) { Start-Sleep -Milliseconds 100 }
+                if (!$listener.Pending()) { throw 'SFTP 后台未开始连接' }
+                $sftpPeer=$listener.AcceptTcpClient()
+                try {
+                    [XstTestWindow]::SendMessage($panel,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
+                    $stream=$sftpPeer.GetStream()
+                    $stream.ReadTimeout=3500
+                    $buffer=New-Object byte[] 4096
+                    try {
+                        do { $count=$stream.Read($buffer,0,$buffer.Length) } while ($count -gt 0)
+                    } catch [IO.IOException] {
+                        $reason=$_.Exception.GetBaseException()
+                        if ($reason -isnot [Net.Sockets.SocketException] -or
+                            $reason.SocketErrorCode -ne [Net.Sockets.SocketError]::ConnectionReset) { throw }
+                    }
+                } finally { $sftpPeer.Dispose() }
+                for ($i=0;$i -lt 80 -and !(Test-Path (Join-Path $runDir 'covered-job'));$i++) { Start-Sleep -Milliseconds 100 }
+                if ([IO.File]::ReadAllText((Join-Path $runDir 'covered-job')) -ne $first[0]) { throw '进入 SSH 后原任务未继续执行' }
+                Invoke-Action 11
+                if ((Get-Content -Raw (Join-Path $runDir 'layout.txt')) -notmatch '(?m)^layers 1\r?$') { throw 'SSH 未位于原面板上层' }
+            } finally { $peer.Dispose() }
+        } finally { $listener.Stop() }
+        for ($i=0;$i -lt 80;$i++) {
+            [XstTestWindow]::SendMessage($handle,0x111,[IntPtr]111,[IntPtr]::Zero) | Out-Null
+            if ((Get-Content -Raw (Join-Path $runDir 'layout.txt')) -notmatch '(?m)^layers ') { break }
+            Start-Sleep -Milliseconds 100
+        }
+        if ($i -eq 80) { throw 'SSH 结束后原面板没有恢复' }
+        if ((Record-Shell 'after-menu-ssh')[0] -ne $first[0]) { throw 'SSH 退出后未恢复原 shell 和输入焦点' }
+    }
     Invoke-Action 2
     $right=Record-Shell 'right'
     [XstTestWindow]::DragMiddle($handle)

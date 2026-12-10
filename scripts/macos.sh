@@ -69,7 +69,7 @@ SVG
 build_icon_resources "assets/xst-white.svg" "assets/MenuPromptTemplate.svg" DockPrompt MenuPromptTemplate
 build_icon_resources "$mac_icon" "assets/icons/cursor-cat/MenuPromptTemplate.svg" DockCursorCat MenuCursorCatTemplate
 xcrun clang -arch "$arch" -Icrates/xst-core/include -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 \
-  apps/macos/{main,App,Config,Language,Session,SettingsProcess,Shortcuts,Terminal,Updates,Wallpaper,Workspace,XSTWindow}.m "$core" -framework MetalKit -framework Metal -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa \
+  apps/macos/{main,App,Config,Language,Session,SettingsProcess,Shortcuts,SFTPBrowser,Terminal,Updates,Wallpaper,Workspace,XSTWindow}.m "$core" -framework MetalKit -framework Metal -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa \
   -framework QuartzCore -framework CoreText -framework CoreGraphics -o "$contents/MacOS/xst"
 helper="$contents/Helpers/xst-settings.app"
 mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
@@ -77,7 +77,7 @@ cp "$contents/Info.plist" "$helper/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier com.quwei.xst.settings' -c 'Set :CFBundleExecutable xst-settings' -c 'Set :CFBundleName xst Settings' -c 'Delete :CFBundleIconFile' -c 'Add :LSUIElement bool true' "$helper/Contents/Info.plist"
 cp "$contents"/Resources/{DockPrompt,DockCursorCat,MenuPromptTemplate*,MenuCursorCatTemplate*}.png "$helper/Contents/Resources/"
 xcrun clang -arch "$arch" -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 -Iapps/macos \
-  apps/macos/settings-helper/main.m apps/macos/{Settings,Config,Language,Shortcuts,Session,Wallpaper,XSTWindow}.m \
+  apps/macos/settings-helper/main.m apps/macos/{Settings,RemoteHostsView,Config,Language,Shortcuts,Session,Wallpaper,XSTWindow}.m \
   -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa -framework CoreText -framework QuartzCore -o "$helper/Contents/MacOS/xst-settings"
 xcrun clang -arch "$arch" -fobjc-arc -O2 -mmacosx-version-min=14.0 apps/macos/install-update.m \
   -framework Foundation -framework Security -o "$contents/Helpers/xst-install"

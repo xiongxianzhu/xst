@@ -1,4 +1,5 @@
 #import "Session.h"
+#import "Config.h"
 #import <util.h>
 #import <libproc.h>
 #import <sys/ioctl.h>
@@ -51,19 +52,28 @@ NSString *XTerminalTypeInDatabase(NSString *directory) {
 }
 - (NSString *)start:(NSString *)shell cols:(int)cols rows:(int)rows {
     _shell = [shell copy];
+    BOOL remote = self.remoteHost != nil;
+    if (remote) {
+        NSString *invalid = XRemoteHostError(self.remoteHost);
+        if (invalid) return invalid;
+        // A short, per-session path also fits sockaddr_un on macOS.
+        char directory[] = "/tmp/xst-ssh.XXXXXXXX";
+        if (!mkdtemp(directory)) return @(strerror(errno));
+        _controlPath = [@(directory) stringByAppendingPathComponent:@"socket"];
+    }
     NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
     // Use the system database that setuid programs such as top can also read.
-    env[@"TERM"] = XTerminalTypeInDatabase(@"/usr/share/terminfo");
+    env[@"TERM"] = remote ? @"xterm-256color" : XTerminalTypeInDatabase(@"/usr/share/terminfo");
     env[@"COLORTERM"] = @"truecolor";
     env[@"SHELL"] = shell;
     env[@"TERM_PROGRAM"] = @"xst";
     env[@"TERM_PROGRAM_VERSION"] =
         [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"dev";
     NSString *hooks = [NSBundle.mainBundle pathForResource:@"shell-integration" ofType:nil];
-    BOOL initFish = hooks && [shell.lastPathComponent isEqual:@"fish"];
+    BOOL initFish = !remote && hooks && [shell.lastPathComponent isEqual:@"fish"];
     if (initFish) {
         env[@"XST_FISH_INTEGRATION"] = [hooks stringByAppendingPathComponent:@"xst.fish"];
-    } else if (hooks && [shell.lastPathComponent isEqual:@"zsh"]) {
+    } else if (!remote && hooks && [shell.lastPathComponent isEqual:@"zsh"]) {
         env[@"XST_ORIGINAL_ZDOTDIR"] = env[@"ZDOTDIR"];
         env[@"ZDOTDIR"] = hooks;
     }
@@ -73,21 +83,30 @@ NSString *XTerminalTypeInDatabase(NSString *directory) {
     NSUInteger i = 0;
     for (NSString *k in env)
         envp[i++] = strdup([[NSString stringWithFormat:@"%@=%@", k, env[k]] UTF8String]);
-    char *path = strdup(shell.fileSystemRepresentation),
+    NSString *program = remote ? @"/usr/bin/ssh" : shell;
+    NSMutableArray<NSString *> *arguments;
+    if (remote) {
+        arguments = [@[@"ssh", @"-t", @"-M", @"-S", _controlPath, @"-oControlPersist=no"] mutableCopy];
+        NSNumber *port = self.remoteHost[@"port"];
+        if (port.integerValue) [arguments addObjectsFromArray:@[@"-p", port.stringValue]];
+        NSString *key = self.remoteHost[@"identityFile"];
+        if (key.length) [arguments addObjectsFromArray:@[@"-i", key.stringByExpandingTildeInPath]];
+        [arguments addObjectsFromArray:@[@"--", XSSHDestination(self.remoteHost)]];
+    } else {
+        arguments = [@[[@"-" stringByAppendingString:shell.lastPathComponent], @"-i"] mutableCopy];
+        if (initFish) [arguments addObjectsFromArray:@[@"-C", @"source \"$XST_FISH_INTEGRATION\"; set -e XST_FISH_INTEGRATION"]];
+    }
+    char **argv = calloc(arguments.count + 1, sizeof(*argv));
+    for (i = 0; i < arguments.count; i++) argv[i] = strdup(arguments[i].UTF8String);
+    char *path = strdup(program.fileSystemRepresentation),
          *home = strdup(NSHomeDirectory().fileSystemRepresentation);
     char *directory = _initialDirectory.length ? strdup(_initialDirectory.fileSystemRepresentation) : NULL;
-    char *name = strdup([[@"-" stringByAppendingString:shell.lastPathComponent] UTF8String]);
     struct winsize sz = {.ws_row = rows, .ws_col = cols};
     _pid = forkpty(&_master, NULL, NULL, &sz);
     int saved = errno;
     if (_pid == 0) {
         signal(SIGPIPE, SIG_DFL);
         signal(SIGHUP, SIG_DFL);
-        char *argv[] = {name, "-i", NULL, NULL, NULL};
-        if (initFish) {
-            argv[2] = "-C";
-            argv[3] = "source \"$XST_FISH_INTEGRATION\"; set -e XST_FISH_INTEGRATION";
-        }
         if ((directory && chdir(directory) == 0) || chdir(home) == 0)
             execve(path, argv, envp);
         const char msg[] = "xst: could not start the shell\r\n";
@@ -100,7 +119,8 @@ NSString *XTerminalTypeInDatabase(NSString *directory) {
     free(path);
     free(home);
     free(directory);
-    free(name);
+    for (i = 0; argv[i]; i++) free(argv[i]);
+    free(argv);
     if (_pid < 0)
         return @(strerror(saved));
     fcntl(_master, F_SETFD, FD_CLOEXEC);
@@ -243,6 +263,11 @@ NSString *XTerminalTypeInDatabase(NSString *directory) {
         ioctl(_master, TIOCSWINSZ, &sz);
 }
 - (void)stop {
+    if (_controlPath) {
+        unlink(_controlPath.fileSystemRepresentation);
+        rmdir(_controlPath.stringByDeletingLastPathComponent.fileSystemRepresentation);
+        _controlPath = nil;
+    }
     if (atomic_exchange(&_closed, true))
         return;
     if (_reader) {

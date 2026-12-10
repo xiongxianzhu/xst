@@ -1,4 +1,5 @@
 //! Single-owner terminal grid. C callers serialize access on the UI thread.
+mod sftp;
 use std::time::{Duration, Instant};
 use std::{collections::VecDeque, ffi::c_void, mem, slice};
 const DEFAULT: u32 = u32::MAX;

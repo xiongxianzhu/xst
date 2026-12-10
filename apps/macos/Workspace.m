@@ -2,6 +2,7 @@
 #import "Shortcuts.h"
 #import "Language.h"
 #import "Workspace.h"
+#import "SFTPBrowser.h"
 
 static const CGFloat AddTabButtonSize = 32;
 static const NSTimeInterval MinimumCommandDuration = 10;
@@ -153,6 +154,14 @@ static const NSTimeInterval MinimumCommandDuration = 10;
 @implementation SessionTab
 @end
 
+// An entry remains after its predecessor exits so the in-place SSH pane still
+// closes on exit. Regular SSH tabs retain their final output instead.
+@interface PaneReturn : NSObject
+@property(nonatomic, strong) Terminal *previous;
+@end
+@implementation PaneReturn
+@end
+
 static NSArray<Terminal *> *Leaves(NSView *node) {
     if ([node isKindOfClass:Terminal.class])
         return @[ (Terminal *)node ];
@@ -188,7 +197,9 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     NSVisualEffectView *_tabHoverGlass;
     SessionTab *_dragTab;
     NSBox *_dropMark;
-    TabIconButton *_add;
+    TabIconButton *_add, *_remoteFiles;
+    NSMapTable<Terminal *, SFTPBrowser *> *_fileWindows;
+    NSMapTable<Terminal *, PaneReturn *> *_paneReturns;
 }
 - (instancetype)initWithConfig:(Config *)config shell:(NSString *)shell {
     if (!(self = [super initWithFrame:NSMakeRect(0, 0, 840, 480)]))
@@ -230,6 +241,11 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
                                    action:@selector(newTab:)];
     _add.bordered = NO;
     [self addSubview:_add];
+    _remoteFiles = [TabIconButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"folder" accessibilityDescription:nil]
+                                           target:self action:@selector(openRemoteFiles:)];
+    _remoteFiles.bordered = NO;
+    _remoteFiles.hidden = YES;
+    [self addSubview:_remoteFiles];
     NSTrackingAreaOptions tracking = NSTrackingActiveInKeyWindow | NSTrackingMouseMoved |
         NSTrackingMouseEnteredAndExited | NSTrackingEnabledDuringMouseDrag;
     [clip addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
@@ -237,6 +253,8 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     [_add addTrackingArea:[[NSTrackingArea alloc]
         initWithRect:NSMakeRect(0, 0, AddTabButtonSize, AddTabButtonSize)
              options:tracking owner:self userInfo:nil]];
+    [_remoteFiles addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:tracking | NSTrackingInVisibleRect owner:self userInfo:nil]];
     NSNotificationCenter *notifications = NSNotificationCenter.defaultCenter;
     [notifications addObserver:self selector:@selector(tabHoverChanged:)
         name:NSViewBoundsDidChangeNotification object:clip];
@@ -245,8 +263,12 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     [super layout];
     CGFloat bar = !_strip || _strip.hidden ? 0 : 38;
     _body.frame = NSMakeRect(0, 0, self.bounds.size.width, MAX(0, self.bounds.size.height - bar));
-    _strip.frame = NSMakeRect(0, NSMaxY(_body.frame), MAX(0, self.bounds.size.width - 42), bar);
-    _add.frame = NSMakeRect(NSMaxX(_strip.frame) + 3, NSMaxY(_body.frame) + 3, AddTabButtonSize, AddTabButtonSize);
+    _remoteFiles.hidden = !bar || !_current.active.session.remoteHost;
+    _remoteFiles.enabled = _current.active.session.controlPath.length > 0;
+    CGFloat fileWidth = _remoteFiles.hidden ? 0 : AddTabButtonSize;
+    _strip.frame = NSMakeRect(0, NSMaxY(_body.frame), MAX(0, self.bounds.size.width - 42 - fileWidth), bar);
+    _remoteFiles.frame = NSMakeRect(NSMaxX(_strip.frame) + 3, NSMaxY(_body.frame) + 3, AddTabButtonSize, AddTabButtonSize);
+    _add.frame = NSOffsetRect(_remoteFiles.frame, fileWidth, 0);
     [self layoutTabFrames];
     _current.root.frame = _body.bounds;
     [self layoutSearchBar];
@@ -299,7 +321,7 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     }
 }
 - (void)refreshTabs {
-    if (_tabs.count < 2 && !_current.renamed && !_editingTab) {
+    if (_tabs.count < 2 && !_current.renamed && !_current.active.session.remoteHost && !_editingTab) {
         [self updateCompletionIndicator:_current];
         if (_strip && !_strip.hidden) {
             _strip.hidden = YES;
@@ -314,6 +336,9 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     _strip.hidden = NO;
     _add.hidden = NO;
     _add.contentTintColor = XColor(_config.colors[@"foreground"]);
+    _remoteFiles.contentTintColor = _add.contentTintColor;
+    _remoteFiles.toolTip = XText(@"打开此连接的 SFTP 文件", @"Open SFTP files for this connection");
+    [_remoteFiles setAccessibilityLabel:_remoteFiles.toolTip];
     _add.toolTip = XText(@"新标签页", @"New Tab");
     [_add setAccessibilityLabel:_add.toolTip];
     NSArray *jumps = XTabJumpCommands();
@@ -393,23 +418,26 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     NSWindow *window = self.window;
     NSPoint mouse = NSZeroPoint;
     TabButton *hovered = nil;
-    BOOL overAdd = NO;
+    BOOL overAdd = NO, overFiles = NO;
     if (_strip && !_strip.hidden && NSApp.active && window.keyWindow && window.visible && !window.attachedSheet) {
         mouse = window.mouseLocationOutsideOfEventStream;
         overAdd = PointerInVisibleRect(_add, mouse);
+        overFiles = !_remoteFiles.hidden && _remoteFiles.enabled && PointerInVisibleRect(_remoteFiles, mouse);
         if (!overAdd && PointerInVisibleRect(_buttons, mouse)) {
             NSView *hit = [_buttons hitTest:[_buttons.superview convertPoint:mouse fromView:nil]];
             while (hit && hit != _buttons && ![hit isKindOfClass:TabButton.class])
                 hit = hit.superview;
             if ([hit isKindOfClass:TabButton.class]) hovered = (TabButton *)hit;
         }
-        if ((overAdd || hovered) && [NSWindow windowNumberAtPoint:[window convertPointToScreen:mouse]
+        if ((overAdd || overFiles || hovered) && [NSWindow windowNumberAtPoint:[window convertPointToScreen:mouse]
                                      belowWindowWithWindowNumber:0] != window.windowNumber) {
             overAdd = NO;
+            overFiles = NO;
             hovered = nil;
         }
     }
     _add.hover = overAdd;
+    _remoteFiles.hover = overFiles;
     _tabHoverGlass.hidden = !hovered;
     if (hovered) {
         NSRect frame = [hovered convertRect:hovered.hoverBounds toView:_buttons];
@@ -534,7 +562,7 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
          [path.stringByResolvingSymlinksInPath isEqual:NSHomeDirectory().stringByResolvingSymlinksInPath])
             ? XText(@"主目录", @"Home")
             : path.lastPathComponent;
-    base = tab.active.remoteTitle ?: base;
+    base = tab.active.session.remoteHost[@"name"] ?: tab.active.remoteTitle ?: base;
     if (!base.length)
         base = @"/";
     if ([tab.directory isEqual:path] && [tab.directoryLabel isEqual:base])
@@ -573,13 +601,18 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     __weak Workspace *workspace = self;
     __weak SessionTab *owner = tab;
     __weak Terminal *view = pane;
+    pane.addContextItems = ^(NSMenu *menu) {
+        [workspace addContextItems:menu pane:view];
+    };
     pane.commandFinished = ^(NSTimeInterval duration) {
         [workspace commandFinishedInTab:owner duration:duration];
     };
     pane.focused = ^{
         SessionTab *t = owner;
         if (t && view.window) {
+            BOOL changedConnectionType = (t.active.session.remoteHost != nil) != (view.session.remoteHost != nil);
             t.active = view;
+            if (changedConnectionType) [workspace refreshTabs];
             [workspace bindSearchPane];
             view.window.initialFirstResponder = view;
         }
@@ -591,28 +624,34 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
             [workspace scheduleDirectoryCheck:owner];
     };
     session.ended = ^{
-        [workspace removePane:view fromTab:owner];
+        [workspace sessionEnded:view tab:owner];
     };
     return pane;
 }
-- (void)start:(Terminal *)pane {
-    [self start:pane shell:_shell];
+- (NSString *)start:(Terminal *)pane {
+    return [self start:pane shell:_shell];
 }
-- (void)start:(Terminal *)pane shell:(NSString *)shell {
+- (NSString *)start:(Terminal *)pane shell:(NSString *)shell {
     NSString *error = [pane.session start:shell cols:pane.cols rows:pane.rows];
+    if (pane.session.remoteHost) [self setNeedsLayout:YES];
     if (error)
         [pane consume:[[NSString stringWithFormat:XText(@"无法启动 %@：%@", @"Could not start %@: %@"),
                                                   shell, error] dataUsingEncoding:NSUTF8StringEncoding]];
+    return error;
 }
 - (void)insertTabAfterCurrent:(SessionTab *)tab {
     NSUInteger index = _current ? [_tabs indexOfObjectIdenticalTo:_current] + 1 : 0;
     [_tabs insertObject:tab atIndex:index];
 }
 - (void)newTab:(id)sender {
+    [self openRemoteHost:nil];
+}
+- (void)openRemoteHost:(NSDictionary *)profile {
     SessionTab *tab = [SessionTab new];
     Session *source = _current.active.session;
     tab.directory = source.workingDirectory ?: source.initialDirectory ?: NSHomeDirectory();
     Terminal *pane = [self newPaneForTab:tab];
+    pane.session.remoteHost = profile;
     pane.session.initialDirectory = tab.directory;
     tab.root = pane;
     tab.active = pane;
@@ -620,6 +659,27 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     [self updateDirectory:tab];
     [self showTab:tab];
     [self start:pane];
+}
+- (void)openRemoteFiles:(id)sender {
+    Terminal *pane = _current.active;
+    Session *session = pane.session;
+    if (!session.remoteHost || !session.controlPath.length) return;
+    if (![NSFileManager.defaultManager fileExistsAtPath:session.controlPath]) {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = XText(@"请先在此标签页完成 SSH 登录。", @"Finish signing in to SSH in this tab first.");
+        [alert beginSheetModalForWindow:self.window completionHandler:nil];
+        return;
+    }
+    if (!_fileWindows) _fileWindows = [NSMapTable weakToStrongObjectsMapTable];
+    SFTPBrowser *browser = [_fileWindows objectForKey:pane];
+    if (!browser) {
+        NSDictionary *p = session.remoteHost;
+        browser = [[SFTPBrowser alloc] initWithHost:XSSHDestination(p) port:[p[@"port"] unsignedIntegerValue]
+                                       identityFile:[p[@"identityFile"] stringByExpandingTildeInPath] controlPath:session.controlPath];
+        [_fileWindows setObject:browser forKey:pane];
+    }
+    [browser showWindow:nil];
+    [browser.window makeKeyAndOrderFront:nil];
 }
 - (void)replace:(NSView *)old with:(NSView *)replacement inTab:(SessionTab *)tab {
     replacement.frame = old.frame;
@@ -629,14 +689,130 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     if (tab.root == old)
         tab.root = replacement;
 }
-- (void)splitVertical:(BOOL)vertical {
-    Terminal *original = _current.active;
+- (void)addContextItems:(NSMenu *)menu pane:(Terminal *)pane {
+    [menu addItem:NSMenuItem.separatorItem];
+    NSArray *directions = @[
+        @[XText(@"向左分屏", @"Split Left"), @(NSMinXEdge)],
+        @[XText(@"向右分屏", @"Split Right"), @(NSMaxXEdge)],
+        @[XText(@"向上分屏", @"Split Up"), @(NSMaxYEdge)],
+        @[XText(@"向下分屏", @"Split Down"), @(NSMinYEdge)]
+    ];
+    for (NSArray *direction in directions) {
+        NSMenuItem *item = [menu addItemWithTitle:direction[0] action:@selector(splitContextPane:) keyEquivalent:@""];
+        item.target = self;
+        item.tag = [direction[1] integerValue];
+        item.representedObject = pane;
+    }
+    [menu addItem:NSMenuItem.separatorItem];
+    NSString *title = XText(@"连接 SSH 主机", @"Connect to SSH Host");
+    NSMenu *hosts = [[NSMenu alloc] initWithTitle:title];
+    [menu addItemWithTitle:title action:nil keyEquivalent:@""].submenu = hosts;
+    for (NSDictionary *profile in _config.values[@"remoteHosts"]) {
+        NSMenuItem *item = [hosts addItemWithTitle:profile[@"name"] action:@selector(connectContextPane:) keyEquivalent:@""];
+        item.toolTip = XSSHDestination(profile);
+        item.target = self;
+        item.representedObject = @[pane, profile[@"id"]];
+    }
+    if (!hosts.numberOfItems)
+        [hosts addItemWithTitle:XText(@"暂无已保存的主机", @"No saved hosts") action:nil keyEquivalent:@""].enabled = NO;
+    [menu addItem:NSMenuItem.separatorItem];
+    NSMenuItem *close = [menu addItemWithTitle:XText(@"关闭当前终端", @"Close This Terminal")
+                                        action:@selector(closeContextPane:) keyEquivalent:@""];
+    close.target = self;
+    close.representedObject = pane;
+}
+- (BOOL)containsCurrentPane:(Terminal *)pane {
+    return pane && _current.root && (pane == _current.root || [pane isDescendantOf:_current.root]);
+}
+- (void)splitContextPane:(NSMenuItem *)item {
+    Terminal *pane = item.representedObject;
+    if (![self containsCurrentPane:pane]) return;
+    BOOL vertical = item.tag == NSMinXEdge || item.tag == NSMaxXEdge;
+    [self splitPane:pane vertical:vertical before:item.tag == NSMinXEdge || item.tag == NSMaxYEdge];
+}
+- (void)closeContextPane:(NSMenuItem *)item {
+    Terminal *pane = item.representedObject;
+    if ([self containsCurrentPane:pane]) [self removePane:pane fromTab:_current];
+}
+- (void)connectContextPane:(NSMenuItem *)item {
+    NSArray *target = item.representedObject;
+    Terminal *original = target.firstObject;
+    if (![self containsCurrentPane:original]) return;
+    for (NSDictionary *profile in _config.values[@"remoteHosts"]) {
+        if (![profile[@"id"] isEqual:target.lastObject]) continue;
+        [self.window makeFirstResponder:original];
+        Terminal *remote = [self newPaneForTab:_current];
+        remote.session.remoteHost = profile;
+        remote.session.initialDirectory = original.session.workingDirectory ?: original.session.initialDirectory;
+        if (!_paneReturns) _paneReturns = [NSMapTable weakToStrongObjectsMapTable];
+        PaneReturn *link = [PaneReturn new];
+        link.previous = original;
+        [_paneReturns setObject:link forKey:remote];
+        [[_fileWindows objectForKey:original] close];
+        [self replaceTerminal:original with:remote tab:_current];
+        NSString *error = [self start:remote];
+        if (error) {
+            [self sessionEnded:remote tab:_current];
+            NSAlert *alert = [NSAlert new];
+            alert.messageText = XText(@"无法启动 SSH", @"Could not start SSH");
+            alert.informativeText = error;
+            [alert beginSheetModalForWindow:self.window completionHandler:nil];
+        }
+        return;
+    }
+}
+- (void)replaceTerminal:(Terminal *)old with:(Terminal *)replacement tab:(SessionTab *)tab {
+    BOOL active = tab.active == old;
+    NSWindow *window = tab == _current && active ? self.window : nil;
+    BOOL focused = window.firstResponder == old;
+    if (focused) [window makeFirstResponder:nil];
+    [self replace:old with:replacement inTab:tab];
+    if (active) {
+        tab.active = replacement;
+        window.initialFirstResponder = replacement;
+        if (focused) [window makeFirstResponder:replacement];
+        if (tab == _current) [self bindSearchPane];
+        [self updateDirectory:tab];
+    }
+    [self refreshTabs];
+    [self layoutSubtreeIfNeeded];
+}
+- (void)sessionEnded:(Terminal *)pane tab:(SessionTab *)tab {
+    if (!pane || !tab || ![_tabs containsObject:tab]) return;
+    PaneReturn *link = [_paneReturns objectForKey:pane];
+    for (PaneReturn *child in _paneReturns.objectEnumerator) {
+        if (child.previous == pane) {
+            child.previous = link.previous;
+            [_paneReturns removeObjectForKey:pane];
+            [self stopPane:pane];
+            return;
+        }
+    }
+    if (link) {
+        [_paneReturns removeObjectForKey:pane];
+        Terminal *previous = link.previous;
+        if (previous) {
+            [previous applyConfig];
+            [self replaceTerminal:pane with:previous tab:tab];
+            [self stopPane:pane];
+        } else {
+            [self removePane:pane fromTab:tab];
+        }
+    } else if (pane.session.remoteHost) {
+        [self setNeedsLayout:YES];
+        [pane consume:[XText(@"\r\n[SSH 连接已结束]\r\n", @"\r\n[SSH connection closed]\r\n") dataUsingEncoding:NSUTF8StringEncoding]];
+    } else {
+        [self removePane:pane fromTab:tab];
+    }
+}
+- (void)splitPane:(Terminal *)original vertical:(BOOL)vertical before:(BOOL)before {
     CGFloat span = vertical ? original.bounds.size.width : original.bounds.size.height;
     if (span < (vertical ? 140 : 85)) {
         NSBeep();
         return;
     }
     Terminal *pane = [self newPaneForTab:_current];
+    pane.session.remoteHost = original.session.remoteHost;
     pane.session.initialDirectory = original.session.workingDirectory ?: original.session.initialDirectory;
     NSSplitView *split = (NSSplitView *)original.superview;
     if (split == _current.root && split.subviews.count == 1) {
@@ -649,10 +825,11 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
         [self replace:original with:split inTab:_current];
         [split addSubview:original];
     }
-    [split addSubview:pane];
+    [split addSubview:pane positioned:before ? NSWindowBelow : NSWindowAbove relativeTo:original];
     [split adjustSubviews];
     [split setPosition:floor((span - split.dividerThickness) / 2) ofDividerAtIndex:0];
     _current.active = pane;
+    self.window.initialFirstResponder = pane;
     [self.window makeFirstResponder:pane];
     [self start:pane];
 }
@@ -755,7 +932,10 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
 - (NSDictionary *)describePane:(NSView *)node {
     if ([node isKindOfClass:Terminal.class]) {
         Session *session = ((Terminal *)node).session;
-        return @{@"shell": session.shell ?: _shell, @"directory": session.workingDirectory ?: NSHomeDirectory()};
+        NSMutableDictionary *leaf = [@{@"shell": session.shell ?: _shell,
+                                        @"directory": session.workingDirectory ?: NSHomeDirectory()} mutableCopy];
+        if (session.remoteHost) leaf[@"remoteHost"] = session.remoteHost[@"id"];
+        return leaf;
     }
     NSSplitView *split = (NSSplitView *)node;
     if (split.subviews.count == 1) return [self describePane:split.subviews[0]];
@@ -780,6 +960,11 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
         if (![node[@"shell"] isKindOfClass:NSString.class] ||
             ![node[@"directory"] isKindOfClass:NSString.class]) return nil;
         Terminal *pane = [self newPaneForTab:tab];
+        if (node[@"remoteHost"]) {
+            for (NSDictionary *p in _config.values[@"remoteHosts"])
+                if ([p[@"id"] isEqual:node[@"remoteHost"]]) { pane.session.remoteHost = p; break; }
+            if (!pane.session.remoteHost) return nil;
+        }
         pane.frame = frame;
         pane.session.initialDirectory = node[@"directory"];
         NSString *shell = node[@"shell"];
@@ -839,10 +1024,10 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
 - (void)increaseFont:(id)sender { [self adjustFontSize:1]; }
 - (void)decreaseFont:(id)sender { [self adjustFontSize:-1]; }
 - (void)splitRight:(id)sender {
-    [self splitVertical:YES];
+    [self splitPane:_current.active vertical:YES before:NO];
 }
 - (void)splitDown:(id)sender {
-    [self splitVertical:NO];
+    [self splitPane:_current.active vertical:NO before:NO];
 }
 - (void)moveTab:(NSInteger)step {
     NSInteger n = _tabs.count, i = [_tabs indexOfObject:_current];
@@ -951,9 +1136,15 @@ static void ReclaimClosedSessions(void) {
     });
 }
 - (void)stopPane:(Terminal *)pane {
+    Terminal *previous = [_paneReturns objectForKey:pane].previous;
+    [_paneReturns removeObjectForKey:pane];
+    if (previous) [self stopPane:previous];
+    [[_fileWindows objectForKey:pane] close];
+    [_fileWindows removeObjectForKey:pane];
     pane.session.ended = nil;
     pane.session.output = nil;
     pane.focused = nil;
+    pane.addContextItems = nil;
     pane.commandFinished = nil;
     [pane.session stop];
     ReclaimClosedSessions();
@@ -1057,6 +1248,8 @@ static void ReclaimClosedSessions(void) {
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (!self.window.keyWindow || self.window.attachedSheet || !_current)
         return NO;
+    if (item.action == @selector(openRemoteFiles:))
+        return _current.active.session.remoteHost && _current.active.session.controlPath.length;
     if (item.action == @selector(findNext:) || item.action == @selector(findPrevious:)) return _searchBar && _nextMatch.enabled;
     if (item.action == @selector(jumpToTab:))
         return item.tag == 9 || (item.tag > 0 && item.tag <= (NSInteger)_tabs.count);
