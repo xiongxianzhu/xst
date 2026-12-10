@@ -15,6 +15,7 @@ import zipfile
 
 REPO = "xiongxianzhu/xst"
 API = f"https://api.github.com/repos/{REPO}"
+GITHUB_JSON = "application/vnd.github+json"
 ARCHITECTURES = ("arm64", "x86_64")
 
 
@@ -44,11 +45,11 @@ class GitHub:
             raise ValueError("请设置 GH_TOKEN，或配置 GitHub HTTPS 凭据。")
         self.opener = urllib.request.build_opener(Redirect)
 
-    def request(self, url, data=None, method=None, content_type="application/json", binary=False):
+    def request(self, url, data=None, method=None, content_type="application/json", binary=False, accept=None):
         if not url.startswith(("https://api.github.com/", "https://uploads.github.com/")):
             raise ValueError("无效的 GitHub API 地址")
         headers = {"Authorization": f"Bearer {self.token}", "Content-Type": content_type,
-                   "Accept": "application/octet-stream" if binary else "application/vnd.github+json"}
+                   "Accept": accept or ("application/octet-stream" if binary else GITHUB_JSON)}
         request = urllib.request.Request(url, data=data, method=method, headers=headers)
         with self.opener.open(request, timeout=60) as response:
             return response.read() if binary else json.load(response)
@@ -88,7 +89,9 @@ def release_files(gh, tag):
         if not artifact:
             raise ValueError(f"macos-{arch} 产物不存在或已过期，请重新运行标签工作流。")
         name = dmg_name(tag, arch)
-        with zipfile.ZipFile(io.BytesIO(gh.request(artifact["archive_download_url"], binary=True))) as archive:
+        # Actions negotiates a JSON API request, then redirects to the ZIP download.
+        content = gh.request(artifact["archive_download_url"], binary=True, accept=GITHUB_JSON)
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
             for filename in (name, name + ".sha256"):
                 files[filename] = archive.read(filename)
     print(run["html_url"])
