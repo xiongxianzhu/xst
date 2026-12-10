@@ -26,6 +26,7 @@ static NSDictionary *Defaults(void) {
     return @{
         @"language" : @"zh-Hans",
         @"menuBarExtra" : @NO,
+        @"commandCompletionAlert" : @"visual",
         @"shortcuts" : @{},
         @"shell" : @"",
         @"font" : @{@"family" : @"System Mono", @"size" : @14},
@@ -99,6 +100,8 @@ static NSString *Validate(id v) {
             return k;
     if (v[@"menuBarExtra"] && CFGetTypeID((__bridge CFTypeRef)v[@"menuBarExtra"]) != CFBooleanGetTypeID())
         return @"menuBarExtra";
+    if (![@[ @"off", @"visual", @"sound" ] containsObject:v[@"commandCompletionAlert"]])
+        return @"commandCompletionAlert (off / visual / sound)";
     NSString *bindingError = XBindingError(v[@"shortcuts"]);
     if (bindingError)
         return bindingError;
@@ -220,9 +223,10 @@ static NSString *Validate(id v) {
     if (data && [data isEqual:_last] && !_errorMessage)
         return;
     id v = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:&e] : nil;
-    if ([v isKindOfClass:NSDictionary.class] && !v[@"language"]) {
+    if ([v isKindOfClass:NSDictionary.class] && (!v[@"language"] || !v[@"commandCompletionAlert"])) {
         NSMutableDictionary *legacy = [v mutableCopy];
-        legacy[@"language"] = @"zh-Hans";
+        legacy[@"language"] = v[@"language"] ?: @"zh-Hans";
+        legacy[@"commandCompletionAlert"] = v[@"commandCompletionAlert"] ?: @"visual";
         v = legacy;
     }
     NSString *bad = e.localizedDescription ?: Validate(v);

@@ -155,6 +155,7 @@ static void updateTests(void) {
     [network finishTasksAndInvalidate];
 }
 @interface Terminal (ClipboardChecks)
+- (BOOL)bracketedPasteEnabled;
 - (uint64_t)boundaryAtPoint:(NSPoint)point;
 - (void)pasteFromBoard:(NSPasteboard *)board;
 - (void)copyToBoard:(NSPasteboard *)board;
@@ -223,6 +224,12 @@ static void shellTest(NSString *path, Config *config, NSURL *dir) {
     NSString *failure = [session start:path cols:term.cols rows:term.rows];
     check(failure == nil, failure);
     pump(.8);
+    __block NSTimeInterval elapsed = 0;
+    term.commandFinished = ^(NSTimeInterval duration) { elapsed = duration; };
+    committed(term, @" sleep 0.3; false");
+    returnKey(term);
+    check(waitFor(5, ^BOOL { return elapsed >= .2; }),
+          [path stringByAppendingString:@" 在复合命令结束时报告耗时"]);
     NSString *file = [[dir URLByAppendingPathComponent:path.lastPathComponent] path];
     if ([path isEqual:@"/bin/zsh"]) {
         NSURL *fixture = [dir URLByAppendingPathComponent:@"fullscreen.txt"];
@@ -272,11 +279,14 @@ static void shellTest(NSString *path, Config *config, NSURL *dir) {
     check(!term.hasMarkedText, @"确认后清除预编辑");
     committed(term, [NSString stringWithFormat:@"' > '%@'; stty size >> '%@'; printf '%%s\\n' \"$TERM\" >> '%@'",
                      file, file, file]);
+    BOOL usesBracketedPaste = term.bracketedPasteEnabled;
+    elapsed = 0;
     returnKey(term);
     NSString *expected = [NSString stringWithFormat:@"曲尾科技\n%d %d\n%@\n", term.rows, term.cols,
                           XTerminalTypeInDatabase(@"/usr/share/terminfo")];
     BOOL ok = waitFor(15, ^BOOL {
-        return [readFile(file) isEqual:expected];
+        // The file can be complete before the shell has restored its input modes.
+        return elapsed > 0 && (!usesBracketedPaste || term.bracketedPasteEnabled) && [readFile(file) isEqual:expected];
     });
     check(ok, [NSString
                   stringWithFormat:@"%@ 中文命令 / 行列 / TERM，期望 %@，收到 %@", path, expected, readFile(file)]);
@@ -722,12 +732,96 @@ static void verifyRecording(Settings *guide, Config *cfg) {
 #import "SettingsProcess.h"
 @interface FixtureApplication : NSApplication
 @property(nonatomic) BOOL requestedExit;
+@property(nonatomic) NSUInteger attentionRequests;
 @end
 @implementation FixtureApplication
+- (NSInteger)requestUserAttention:(NSRequestUserAttentionType)type {
+    if (type == NSInformationalRequest) self.attentionRequests++;
+    return [super requestUserAttention:type];
+}
 - (void)terminate:(id)sender {
     self.requestedExit = YES;
 }
 @end
+static void commandAlertTest(Config *cfg, NSURL *dir) {
+    FixtureApplication *app = (FixtureApplication *)NSApp;
+    NSUInteger requests = app.attentionRequests;
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 290, 180)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    win.releasedWhenClosed = NO;
+    Workspace *ws = [[Workspace alloc] initWithConfig:cfg shell:@"/bin/zsh"];
+    win.contentView = ws;
+    [NSApp activateIgnoringOtherApps:YES];
+    [win makeKeyAndOrderFront:nil];
+    check(waitFor(3, ^BOOL { return NSApp.active && win.keyWindow; }), @"命令提醒测试窗口已激活");
+
+    // Exercise the packaged zsh shim with a user's own login and prompt files.
+    [@"xst_startup=env\n" writeToURL:[dir URLByAppendingPathComponent:@".zshenv"]
+                          atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [@"xst_startup+=,rc\nPROMPT='xst-ready> '\n" writeToURL:[dir URLByAppendingPathComponent:@".zshrc"]
+                          atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [@"xst_startup+=,login\n" writeToURL:[dir URLByAppendingPathComponent:@".zlogin"]
+                          atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSString *previous = NSProcessInfo.processInfo.environment[@"ZDOTDIR"];
+    setenv("ZDOTDIR", dir.fileSystemRepresentation, 1);
+    [ws newTab:nil];
+    Terminal *first = (Terminal *)win.firstResponder;
+    [ws newTab:nil];
+    Terminal *second = (Terminal *)win.firstResponder;
+    if (previous) setenv("ZDOTDIR", previous.fileSystemRepresentation, 1);
+    else unsetenv("ZDOTDIR");
+    NSArray<NSButton *> *buttons = [[ws valueForKey:@"tabs"] valueForKey:@"button"];
+    NSButton *source = buttons[0], *current = buttons[1];
+    NSMenu *menu = ws.sessionMenu;
+    check(waitFor(4, ^BOOL { return [first findText:@"xst-ready" backward:YES]; }),
+          @"自定义 ZDOTDIR 的提示符生效");
+    for (NSString *mode in @[@"light", @"dark"]) {
+        [cfg setValueAt:@[@"appearance"] value:mode];
+        win.appearance = [NSAppearance appearanceNamed:[mode isEqual:@"dark"] ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+        win.backgroundColor = XColor(cfg.colors[@"background"]);
+        [ws applyConfig];
+        NSData *rest = tabIconSnapshot(source);
+        second.commandFinished(10);
+        first.commandFinished(9.99);
+        check(![[current valueForKey:@"unseenCompletion"] boolValue] &&
+              ![[source valueForKey:@"unseenCompletion"] boolValue], @"当前标签和短命令保持安静");
+        first.commandFinished(10);
+        check([source.accessibilityLabel containsString:@"命令已结束"] && rest &&
+              ![rest isEqual:tabIconSnapshot(source)] && win.firstResponder == second &&
+              app.attentionRequests == requests, @"小窗口后台标签显示标记并保持当前输入焦点");
+        menuAction(menu, @"上一个标签页");
+        check(![[source valueForKey:@"unseenCompletion"] boolValue], @"查看原标签清除标记");
+        menuAction(menu, @"下一个标签页");
+    }
+
+    menuAction(menu, @"上一个标签页");
+    committed(first, @" sleep 10.3; print -r -- \"$xst_startup\" > \"$ZDOTDIR/startup-result\"; false");
+    returnKey(first);
+    menuAction(menu, @"下一个标签页");
+    [NSApp hide:nil];
+    check(waitFor(3, ^BOOL { return !NSApp.active; }), @"终端转入后台");
+    check(waitFor(15, ^BOOL { return app.attentionRequests == requests + 1; }) &&
+          [[source valueForKey:@"unseenCompletion"] boolValue] && !NSApp.active &&
+          [readFile([dir URLByAppendingPathComponent:@"startup-result"].path) isEqual:@"env,rc,login\n"],
+          @"真实 zsh 耗时命令结束时请求程序坞提醒并保留用户启动文件");
+    second.commandFinished(10);
+    check([[current valueForKey:@"unseenCompletion"] boolValue] && app.attentionRequests == requests + 1,
+          @"应用在后台时也标记选中标签，相邻的完成只请求一次程序坞提醒");
+    [NSApp unhide:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    [win makeKeyAndOrderFront:nil];
+    check(waitFor(3, ^BOOL { return NSApp.active && win.keyWindow && ![[current valueForKey:@"unseenCompletion"] boolValue]; }) &&
+          [[source valueForKey:@"unseenCompletion"] boolValue], @"回到应用只清除可见标签的标记");
+    [cfg setValueAt:@[@"commandCompletionAlert"] value:@"off"];
+    [ws applyConfig];
+    first.commandFinished(30);
+    check(![[source valueForKey:@"unseenCompletion"] boolValue], @"关闭提醒清除并停用标记");
+    [cfg setValueAt:@[@"commandCompletionAlert"] value:@"visual"];
+    [cfg setValueAt:@[@"appearance"] value:@"system"];
+    [ws stop];
+    [win close];
+    NSLog(@"PASS 后台命令提醒、程序坞请求、标签标记和焦点恢复");
+}
 static NSButton *buttonNamed(NSView *view, NSString *title) {
     if ([view isKindOfClass:NSButton.class] && [((NSButton *)view).title isEqual:title])
         return (NSButton *)view;
@@ -1245,6 +1339,12 @@ int main(void) {
               @"原地编辑触发无效 JSON 提示");
         [cfg setValueAt:@[ @"opacity" ] value:@1];
         check([readFile(file.path) isEqual:@"{"] && [cfg.values[@"opacity"] isEqual:@.75], @"无效文件保留");
+        NSMutableDictionary *legacy = [defaults mutableCopy];
+        [legacy removeObjectForKey:@"commandCompletionAlert"];
+        legacy[@"language"] = @"en";
+        [[NSJSONSerialization dataWithJSONObject:legacy options:0 error:nil] writeToURL:file atomically:YES];
+        check(waitFor(2, ^BOOL { return !cfg.errorMessage && [cfg.values[@"language"] isEqual:@"en"]; }) &&
+              [cfg.values[@"commandCompletionAlert"] isEqual:@"visual"], @"旧配置自动采用视觉提醒并保留所选语言");
         [[NSJSONSerialization dataWithJSONObject:defaults options:0
                                            error:nil] writeToURL:file atomically:YES];
         check(waitFor(2,
@@ -1297,6 +1397,16 @@ int main(void) {
         check(waitFor(2, ^BOOL { return !preferences.miniaturized; }), @"设置还原");
         settings.selectedPage = SettingsPageTerminal;
         NSArray *controls = [settings valueForKey:@"controls"];
+        NSPopUpButton *alerts = [controls filteredArrayUsingPredicate:
+            [NSPredicate predicateWithFormat:@"identifier == 'commandCompletionAlert'"]].firstObject;
+        check([alerts.selectedItem.representedObject isEqual:@"visual"], @"默认使用静音视觉提醒");
+        for (NSString *mode in @[@"sound", @"off", @"visual"]) {
+            [alerts selectItemAtIndex:[alerts indexOfItemWithRepresentedObject:mode]];
+            [alerts sendAction:alerts.action to:alerts.target];
+            [settings refresh];
+            check([cfg.values[@"commandCompletionAlert"] isEqual:mode] &&
+                  [alerts.selectedItem.representedObject isEqual:mode], @"命令完成提醒设置保存并回显");
+        }
         for (NSString *key in @[ @"cursor.follow", @"cursor.blink", @"menuBarExtra" ]) {
             NSSwitch *toggle = [controls filteredArrayUsingPredicate:
                 [NSPredicate predicateWithFormat:@"identifier == %@", key]].firstObject;
@@ -1356,6 +1466,7 @@ int main(void) {
         else
             NSLog(@"SKIP fish 未安装");
         restartPromptTest();
+        commandAlertTest(cfg, dir);
         [NSFileManager.defaultManager removeItemAtURL:dir error:nil];
         NSLog(@"PASS 配置、设置面板、版本比较及 AppKit/PTY 集成");
     }

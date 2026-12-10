@@ -20,6 +20,7 @@ arch=$(lipo -archs "$core")
 bundle="$PWD/build/xst.app"
 contents="$bundle/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources" build/xst.iconset
+cp -R apps/macos/shell-integration "$contents/Resources/"
 rm -rf "$contents/Resources/terminfo"
 mkdir -p "$contents/Resources/terminfo"
 cp assets/xterm-xst.terminfo "$contents/Resources/"

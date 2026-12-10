@@ -547,7 +547,7 @@ static NSString *const MesloDownload =
     c.action = @selector(edit:);
     [_controls addObject:c];
 }
-- (void)popup:(NSString *)key label:(NSString *)label names:(NSArray *)names values:(NSArray *)values {
+- (NSPopUpButton *)popup:(NSString *)key label:(NSString *)label names:(NSArray *)names values:(NSArray *)values {
     NSPopUpButton *p = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     for (NSUInteger i = 0; i < names.count; i++) {
         [p addItemWithTitle:names[i]];
@@ -556,6 +556,7 @@ static NSString *const MesloDownload =
     [p.widthAnchor constraintEqualToConstant:[key isEqual:@"font.size"] ? 82 : 238].active = YES;
     [self bind:p key:key];
     [self row:label view:p];
+    return p;
 }
 - (NSColorWell *)well:(NSString *)key {
     NSColorWell *well = [NSColorWell colorWellWithStyle:NSColorWellStyleMinimal];
@@ -836,6 +837,14 @@ static NSString *const MesloDownload =
           names:@[ @"简体中文", @"English" ]
          values:@[ @"zh-Hans", @"en" ]];
     [self switchRow:XText(@"显示菜单栏图标", @"Show menu bar icon") key:@"menuBarExtra"];
+    NSPopUpButton *completion = [self popup:@"commandCompletionAlert"
+        label:XText(@"命令完成提醒", @"Command alerts")
+        names:@[ XText(@"关闭", @"Off"), XText(@"仅视觉提醒", @"Visual only"),
+                 XText(@"视觉提醒和系统声音", @"Visual and system sound") ]
+        values:@[ @"off", @"visual", @"sound" ]];
+    completion.toolTip = XText(@"切到其他标签、窗口或应用后，运行至少 10 秒的命令结束时提醒。",
+                               @"Get an alert if a command runs for at least 10 seconds and finishes while you're in another tab, window, or app.");
+    [completion setAccessibilityHelp:completion.toolTip];
     NSArray *shells = XShells();
     [self popup:@"shell"
           label:XText(@"登录 shell", @"Login shell")

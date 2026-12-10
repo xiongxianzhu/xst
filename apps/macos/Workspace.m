@@ -4,6 +4,7 @@
 #import "Workspace.h"
 
 static const CGFloat AddTabButtonSize = 32;
+static const NSTimeInterval MinimumCommandDuration = 10;
 
 // Both tab-strip actions share a circular hover treatment and a larger hit area.
 @interface TabIconButton : NSButton
@@ -34,7 +35,7 @@ static const CGFloat AddTabButtonSize = 32;
 @property(nonatomic, copy) void (^closeTab)(void);
 @property(nonatomic, strong) TabIconButton *closeButton;
 @property(nonatomic, strong) NSTextField *titleView;
-@property(nonatomic) BOOL current, editing, hover;
+@property(nonatomic) BOOL current, editing, hover, unseenCompletion;
 @property(nonatomic) NSRect slot;
 @property(nonatomic, copy) NSString *hint;
 @property(nonatomic, strong) NSColor *ink, *ground, *accent;
@@ -80,6 +81,10 @@ static const CGFloat AddTabButtonSize = 32;
     }
     if (self.editing)
         return;
+    if (self.unseenCompletion) {
+        [self.ink setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(12, floor(NSMidY(r) - 3), 6, 6)] fill];
+    }
     if (self.hint.length) {
         NSDictionary *small = @{
             NSFontAttributeName : [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium],
@@ -133,6 +138,7 @@ static const CGFloat AddTabButtonSize = 32;
 @interface SessionTab : NSObject
 @property(nonatomic, copy) NSString *name, *directory, *directoryLabel;
 @property(nonatomic) BOOL needsDirectoryCheck;
+@property(nonatomic) BOOL unseenCompletion;
 @property(nonatomic, strong) TabButton *button;
 @property(nonatomic) BOOL renamed;
 @property(nonatomic, strong) NSView *root;
@@ -185,6 +191,12 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     _tabs = [NSMutableArray array];
     _body = [[NSView alloc] initWithFrame:self.bounds];
     [self addSubview:_body];
+    NSNotificationCenter *notifications = NSNotificationCenter.defaultCenter;
+    for (NSNotificationName name in @[NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification])
+        [notifications addObserver:self selector:@selector(tabWindowChanged:) name:name object:NSApp];
+    for (NSNotificationName name in @[NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
+                                      NSWindowDidMoveNotification, NSWindowDidChangeOcclusionStateNotification])
+        [notifications addObserver:self selector:@selector(tabWindowChanged:) name:name object:nil];
     return self;
 }
 - (void)createTabStrip {
@@ -212,11 +224,6 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     NSNotificationCenter *notifications = NSNotificationCenter.defaultCenter;
     [notifications addObserver:self selector:@selector(tabHoverChanged:)
         name:NSViewBoundsDidChangeNotification object:clip];
-    for (NSNotificationName name in @[NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification])
-        [notifications addObserver:self selector:@selector(tabHoverChanged:) name:name object:NSApp];
-    for (NSNotificationName name in @[NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
-                                      NSWindowDidMoveNotification, NSWindowDidChangeOcclusionStateNotification])
-        [notifications addObserver:self selector:@selector(tabWindowChanged:) name:name object:nil];
 }
 - (void)layout {
     [super layout];
@@ -233,9 +240,51 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     CGFloat width = MIN(330, MAX(0, NSWidth(self.bounds) - 8));
     _searchBar.frame = NSMakeRect(NSMaxX(self.bounds) - width - 4, NSMaxY(_body.frame) - 36, width, 32);
 }
+- (BOOL)viewingCurrentTab {
+    NSWindow *window = self.window;
+    return NSApp.active && window.keyWindow && window.onActiveSpace && window.visible &&
+           !window.miniaturized && !window.attachedSheet;
+}
+- (void)updateCompletionIndicator:(SessionTab *)tab {
+    NSString *name = tab.name ?: @"xst";
+    if (tab == _current)
+        self.window.title = tab.unseenCompletion ? [@"●  " stringByAppendingString:name] : name;
+    TabButton *button = tab.button;
+    if (!button) return;
+    NSString *detail = tab.directory ?: name;
+    NSString *status = XText(@"命令已结束", @"Command finished");
+    button.unseenCompletion = tab.unseenCompletion;
+    button.toolTip = tab.unseenCompletion ? [NSString stringWithFormat:@"%@\n%@", detail, status] : detail;
+    [button setAccessibilityLabel:tab.unseenCompletion
+        ? [NSString stringWithFormat:XText(@"%@，%@", @"%@, %@"), name, status] : name];
+    [button setNeedsDisplay:YES];
+}
+- (void)commandFinishedInTab:(SessionTab *)tab duration:(NSTimeInterval)duration {
+    NSString *mode = _config.values[@"commandCompletionAlert"];
+    if (duration < MinimumCommandDuration || !tab || ![_tabs containsObject:tab] || [mode isEqual:@"off"] ||
+        (tab == _current && self.viewingCurrentTab)) return;
+    if (!tab.unseenCompletion) {
+        tab.unseenCompletion = YES;
+        [self updateCompletionIndicator:tab];
+    }
+    BOOL background = !NSApp.active;
+    BOOL sound = [mode isEqual:@"sound"];
+    if (!background && !sound) return;
+    // Each tab keeps its mark when several commands finish together. Coalesce system feedback.
+    static NSTimeInterval nextBounce, nextSound;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (background && now >= nextBounce) {
+        nextBounce = now + 2;
+        [NSApp requestUserAttention:NSInformationalRequest];
+    }
+    if (sound && now >= nextSound) {
+        nextSound = now + 2;
+        NSBeep();
+    }
+}
 - (void)refreshTabs {
-    self.window.title = _current.name ?: @"xst";
     if (_tabs.count < 2 && !_current.renamed && !_editingTab) {
+        [self updateCompletionIndicator:_current];
         if (_strip && !_strip.hidden) {
             _strip.hidden = YES;
             _add.hidden = YES;
@@ -311,13 +360,12 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
         b.titleView.textColor = b.ink;
         if (!b.editing) b.titleView.stringValue = b.title;
         b.tag = [_tabs indexOfObject:tab];
-        b.toolTip = tab.directory ?: tab.name;
+        [self updateCompletionIndicator:tab];
         [b setAccessibilityValue:@(b.current)];
         NSInteger index = b.tag;
         NSArray *jump = index < 8 ? jumps[index] : (tab == _tabs.lastObject ? jumps.lastObject : nil);
         NSDictionary *binding = jump ? XBinding(jump, _config.values[@"shortcuts"]) : nil;
         b.hint = [binding[@"key"] length] ? XKeyLabel(binding) : @"";
-        [b setNeedsDisplay:YES];
     }
     [self layoutTabFrames];
     [self setNeedsLayout:YES];
@@ -356,7 +404,12 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
 }
 - (void)tabHoverChanged:(NSNotification *)note { [self syncTabHover]; }
 - (void)tabWindowChanged:(NSNotification *)note {
-    if (note.object == self.window) [self syncTabHover];
+    if (note.object != NSApp && note.object != self.window) return;
+    if (_current.unseenCompletion && self.viewingCurrentTab) {
+        _current.unseenCompletion = NO;
+        [self updateCompletionIndicator:_current];
+    }
+    [self syncTabHover];
 }
 - (void)mouseEntered:(NSEvent *)event { [self syncTabHover]; }
 - (void)mouseExited:(NSEvent *)event { [self syncTabHover]; }
@@ -441,6 +494,7 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     self.window.initialFirstResponder = target;
     [self.window makeFirstResponder:target];
     [outgoing removeFromSuperview];
+    if (self.viewingCurrentTab) tab.unseenCompletion = NO;
     [self refreshTabs];
     if (self.window.firstResponder != target)
         [self.window makeFirstResponder:target];
@@ -498,6 +552,9 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     __weak Workspace *workspace = self;
     __weak SessionTab *owner = tab;
     __weak Terminal *view = pane;
+    pane.commandFinished = ^(NSTimeInterval duration) {
+        [workspace commandFinishedInTab:owner duration:duration];
+    };
     pane.focused = ^{
         SessionTab *t = owner;
         if (t && view.window) {
@@ -876,6 +933,7 @@ static void ReclaimClosedSessions(void) {
     pane.session.ended = nil;
     pane.session.output = nil;
     pane.focused = nil;
+    pane.commandFinished = nil;
     [pane.session stop];
     ReclaimClosedSessions();
 }
@@ -945,8 +1003,11 @@ static void ReclaimClosedSessions(void) {
     [self removeTab:_current];
 }
 - (void)applyConfig {
-    for (SessionTab *tab in _tabs)
+    for (SessionTab *tab in _tabs) {
+        if ([_config.values[@"commandCompletionAlert"] isEqual:@"off"])
+            tab.unseenCompletion = NO;
         [self updateDirectory:tab];
+    }
     for (SessionTab *tab in _tabs)
         for (Terminal *pane in Leaves(tab.root))
             [pane applyConfig];

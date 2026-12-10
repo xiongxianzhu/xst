@@ -1,4 +1,5 @@
 //! Single-owner terminal grid. C callers serialize access on the UI thread.
+use std::time::{Duration, Instant};
 use std::{collections::VecDeque, ffi::c_void, mem, slice};
 const DEFAULT: u32 = u32::MAX;
 const RGB: u32 = 1 << 24;
@@ -68,7 +69,10 @@ enum State {
     Charset,
     Csi,
     IgnoreCsi,
-    String(bool),
+    String {
+        osc: bool,
+        escaped: bool,
+    },
 }
 const HISTORY_LINES: usize = 2000;
 const HISTORY_CELLS: usize = 128 * 1024;
@@ -166,7 +170,9 @@ pub struct Grid {
     pending_wrap: bool,
     style: Style,
     state: State,
-    csi_bytes: Vec<u8>,
+    control_bytes: Vec<u8>,
+    command_started: Option<Instant>,
+    completed_command: Duration,
     utf8: Vec<u8>,
     dirty: Vec<bool>,
     // Conservative right edge of painted content per live row. The PTY grid
@@ -226,7 +232,9 @@ impl Grid {
             pending_wrap: false,
             style: Style::default(),
             state: State::Ground,
-            csi_bytes: Vec::new(),
+            control_bytes: Vec::new(),
+            command_started: None,
+            completed_command: Duration::ZERO,
             utf8: Vec::new(),
             dirty: vec![true; h],
             paint_cols: vec![0; h],
@@ -930,6 +938,20 @@ impl Grid {
         }
         self.pending_wrap = false;
     }
+    fn finish_osc(&mut self) {
+        // The first six bytes distinguish an OSC 133 marker and its optional parameters.
+        // Parameters can include the entire command line and are never needed for timing.
+        match self.control_bytes.as_slice() {
+            b"133;C" | b"133;C;" => self.command_started = Some(Instant::now()),
+            b"133;D" | b"133;D;" => {
+                if let Some(start) = self.command_started.take() {
+                    self.completed_command = self.completed_command.max(start.elapsed());
+                }
+            }
+            b"133;A" | b"133;A;" => self.command_started = None,
+            _ => {}
+        }
+    }
     fn feed(&mut self, mut data: &[u8]) {
         self.search.stale = !self.search.query.is_empty();
         while let Some((&c, rest)) = data.split_first() {
@@ -986,10 +1008,16 @@ impl Grid {
                 }
                 State::Escape => match c {
                     b'[' => {
-                        self.csi_bytes.clear();
+                        self.control_bytes.clear();
                         self.state = State::Csi;
                     }
-                    b']' | b'P' | b'_' | b'^' => self.state = State::String(false),
+                    b']' | b'P' | b'_' | b'^' => {
+                        self.control_bytes.clear();
+                        self.state = State::String {
+                            osc: c == b']',
+                            escaped: false,
+                        };
+                    }
                     b'(' | b')' => self.state = State::Charset,
                     b'7' => self.saved = (self.x, self.y),
                     b'8' => {
@@ -1009,11 +1037,11 @@ impl Grid {
                 },
                 State::Csi => {
                     if (0x40..=0x7e).contains(&c) {
-                        let bytes = mem::take(&mut self.csi_bytes);
+                        let bytes = mem::take(&mut self.control_bytes);
                         self.csi(&bytes, c);
-                        self.csi_bytes = bytes;
-                    } else if self.csi_bytes.len() < 128 {
-                        self.csi_bytes.push(c);
+                        self.control_bytes = bytes;
+                    } else if self.control_bytes.len() < 128 {
+                        self.control_bytes.push(c);
                         self.state = State::Csi
                     } else {
                         self.state = State::IgnoreCsi
@@ -1024,9 +1052,19 @@ impl Grid {
                         self.state = State::IgnoreCsi
                     }
                 }
-                State::String(esc) => {
-                    if !(c == 7 || esc && c == b'\\') {
-                        self.state = State::String(c == 27)
+                State::String { osc, escaped } => {
+                    if c == 7 || (escaped && c == b'\\') {
+                        if osc {
+                            self.finish_osc();
+                        }
+                    } else if !matches!(c, 0x18 | 0x1a) {
+                        if osc && !escaped && c != 27 && self.control_bytes.len() < 6 {
+                            self.control_bytes.push(c);
+                        }
+                        self.state = State::String {
+                            osc: osc && !escaped,
+                            escaped: c == 27,
+                        };
                     }
                 }
                 State::Charset => {}
@@ -1059,6 +1097,10 @@ mod abi {
             }
         }
         g.output_scrolled
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn xst_take_command_duration(g: &mut Grid) -> f64 {
+        mem::take(&mut g.completed_command).as_secs_f64()
     }
     #[unsafe(no_mangle)]
     pub extern "C" fn xst_resize(g: &mut Grid, w: u32, h: u32) {
@@ -1272,6 +1314,33 @@ mod tests {
             .iter()
             .map(|c| std::str::from_utf8(c.text.bytes()).unwrap())
             .collect()
+    }
+    #[test]
+    fn osc_133_pairs_command_markers_across_reads_and_screen_changes() {
+        let mut g = Grid::new(16, 4);
+        for byte in b"\x1b]133;D;0\x07\x1bP133;C\x1b\\\x1b]133;Corrupt\x07" {
+            g.feed(slice::from_ref(byte));
+        }
+        assert!(g.command_started.is_none());
+        assert_eq!(abi::xst_take_command_duration(&mut g), 0.0);
+
+        g.feed(b"\x1b]133;C;cmdline_url=");
+        g.feed(&[b'x'; 2048]);
+        assert_eq!(g.control_bytes, b"133;C;");
+        g.feed(b"\x1b");
+        assert!(g.command_started.is_none());
+        g.feed(b"\\");
+        let start = g.command_started.unwrap();
+        g.command_started = Some(start - Duration::from_secs(10));
+        g.feed(b"\x1b[?1049houtput\x1b[?1049l");
+        // A second, short command in the same read must not hide the first completion.
+        g.feed(b"\x1b]133;D;1\x07\x1b]133;C\x07\x1b]133;D\x1b\\ok");
+        assert!(abi::xst_take_command_duration(&mut g) >= 10.0);
+        assert_eq!(abi::xst_take_command_duration(&mut g), 0.0);
+        assert_eq!(line(&g, 0), "ok");
+
+        g.feed(b"\x1b]133;C\x07\x1b]133;A\x07\x1b]133;D;0\x07");
+        assert_eq!(abi::xst_take_command_duration(&mut g), 0.0);
     }
     #[test]
     fn combined_glyph_survives_resize() {

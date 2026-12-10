@@ -59,6 +59,14 @@ NSString *XTerminalTypeInDatabase(NSString *directory) {
     env[@"TERM_PROGRAM"] = @"xst";
     env[@"TERM_PROGRAM_VERSION"] =
         [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"dev";
+    NSString *hooks = [NSBundle.mainBundle pathForResource:@"shell-integration" ofType:nil];
+    BOOL initFish = hooks && [shell.lastPathComponent isEqual:@"fish"];
+    if (initFish) {
+        env[@"XST_FISH_INTEGRATION"] = [hooks stringByAppendingPathComponent:@"xst.fish"];
+    } else if (hooks && [shell.lastPathComponent isEqual:@"zsh"]) {
+        env[@"XST_ORIGINAL_ZDOTDIR"] = env[@"ZDOTDIR"];
+        env[@"ZDOTDIR"] = hooks;
+    }
     if (!env[@"LANG"])
         env[@"LANG"] = @"en_US.UTF-8";
     char **envp = calloc(env.count + 1, sizeof(char *));
@@ -75,7 +83,11 @@ NSString *XTerminalTypeInDatabase(NSString *directory) {
     if (_pid == 0) {
         signal(SIGPIPE, SIG_DFL);
         signal(SIGHUP, SIG_DFL);
-        char *argv[] = {name, "-i", NULL};
+        char *argv[] = {name, "-i", NULL, NULL, NULL};
+        if (initFish) {
+            argv[2] = "-C";
+            argv[3] = "source \"$XST_FISH_INTEGRATION\"; set -e XST_FISH_INTEGRATION";
+        }
         if ((directory && chdir(directory) == 0) || chdir(home) == 0)
             execve(path, argv, envp);
         const char msg[] = "xst: could not start the shell\r\n";

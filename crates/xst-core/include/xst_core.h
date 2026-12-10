@@ -12,6 +12,8 @@ typedef struct {
 Grid *xst_new(uint32_t, uint32_t);
 void xst_free(Grid *);
 bool xst_feed(Grid *, const uint8_t *, size_t);
+/* Longest completed OSC 133 command in seconds since the last call, or zero. */
+double xst_take_command_duration(Grid *);
 void xst_resize(Grid *, uint32_t, uint32_t);
 uint32_t xst_scroll_position(const Grid *, uint32_t *offset);
 /* Search from a viewport selection boundary and reveal the matched cells. */

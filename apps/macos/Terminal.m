@@ -502,6 +502,10 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
 - (void)paste:(id)sender {
     [self pasteFromBoard:NSPasteboard.generalPasteboard];
 }
+- (BOOL)bracketedPasteEnabled {
+    uint32_t x, y;
+    return (xst_cursor(_grid, &x, &y) & 4) != 0;
+}
 - (void)pasteFromBoard:(NSPasteboard *)board {
     NSString *text = [board stringForType:NSPasteboardTypeString];
     if (!text.length)
@@ -515,8 +519,7 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
                                                                                         withString:@"\n"];
     // Clipboard text is data. Never let pasted escape bytes terminate the bracketed payload.
     text = [text stringByReplacingOccurrencesOfString:@"\033" withString:@""];
-    uint32_t x, y;
-    if (xst_cursor(_grid, &x, &y) & 4)
+    if (self.bracketedPasteEnabled)
         text = [NSString stringWithFormat:@"\033[200~%@\033[201~", text];
     else
         text = [text stringByReplacingOccurrencesOfString:@"\n" withString:@"\r"];
@@ -841,6 +844,8 @@ static void Reply(void *ctx, const uint8_t *p, size_t n) {
 - (void)consume:(NSData *)data {
     NSString *selected = !_selecting && _anchor != _head ? self.selectionText : nil;
     BOOL scrolled = xst_feed(_grid, data.bytes, data.length);
+    NSTimeInterval duration = xst_take_command_duration(_grid);
+    if (duration > 0 && _commandFinished) _commandFinished(duration);
     if (_searchNeedsRefresh) _searchNeedsRefresh();
     if (scrolled && _renderer && !_suspended) [self showScroller];
     else if (_scroller) [self updateScroller];
