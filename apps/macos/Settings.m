@@ -806,6 +806,16 @@ static NSString *const MesloDownload =
 }
 - (void)buildAbout {
     [self group:@"xst"];
+    NSImageView *logo = [NSImageView imageViewWithImage:XAppIcon(72)];
+    [logo setAccessibilityLabel:XText(@"xst 应用图标", @"xst app icon")];
+    NSStackView *details = [NSStackView new];
+    details.orientation = NSUserInterfaceLayoutOrientationVertical;
+    details.alignment = NSLayoutAttributeLeading;
+    details.spacing = _content.spacing;
+    NSStackView *row = [NSStackView stackViewWithViews:@[logo, details]];
+    row.spacing = 16;
+    [_content addArrangedSubview:row];
+    _content = details;
     NSString *version = XAppVersion();
     NSButton *update = [NSButton buttonWithTitle:XText(@"检查更新", @"Check for Updates")
                                           target:NSApp.delegate

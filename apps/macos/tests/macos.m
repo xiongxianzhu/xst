@@ -2,6 +2,7 @@
 #import "Workspace.h"
 #import "Shortcuts.h"
 #import "App.h"
+#import "AppInfo.h"
 #import "Settings.h"
 #import "Updates.h"
 #import <fcntl.h>
@@ -736,6 +737,18 @@ static NSButton *buttonNamed(NSView *view, NSString *title) {
     }
     return nil;
 }
+static BOOL showsDockIcon(NSView *view) {
+    if (view.hiddenOrHasHiddenAncestor || NSIsEmptyRect(view.visibleRect))
+        return NO;
+    if ([view isKindOfClass:NSImageView.class]) {
+        NSImage *image = ((NSImageView *)view).image;
+        if (image && [image.TIFFRepresentation isEqualToData:XAppIcon(image.size.width).TIFFRepresentation])
+            return YES;
+    }
+    for (NSView *child in view.subviews)
+        if (showsDockIcon(child)) return YES;
+    return NO;
+}
 @interface Updates (RestartChecks)
 - (void)updateReadyWithConsent:(NSFileHandle *)consent;
 @end
@@ -907,6 +920,7 @@ static void dockTest(Config *cfg) {
         }
         menuAction(appMenu, @"关于 xst");
         waitForSheetButton(first, @"GitHub");
+        check(showsDockIcon(first.attachedSheet.contentView), @"关于弹窗显示程序坞图标");
         [waitForSheetButton(first, @"好") performClick:nil];
         check(waitFor(3, ^BOOL { return !first.attachedSheet; }), @"关于弹窗正常关闭");
         [first makeKeyAndOrderFront:nil];
@@ -968,6 +982,8 @@ static void dockTest(Config *cfg) {
     NSButton *github = buttonNamed(guide.window.contentView, @"GitHub");
     [guide.window setContentSize:guide.window.contentMinSize];
     [guide.window.contentView layoutSubtreeIfNeeded];
+    NSView *aboutPage = [guide valueForKey:@"pages"][SettingsPageAbout];
+    check(showsDockIcon(aboutPage), @"最小窗口下的关于设置页显示程序坞图标");
     check(github.target == guide && github.action == @selector(openRepository:) &&
           NSContainsRect(guide.window.contentView.bounds, [github convertRect:github.bounds toView:guide.window.contentView]) &&
           [guide.window makeFirstResponder:github], @"最小窗口下 GitHub 按钮可见且可获得焦点");

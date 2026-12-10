@@ -2,6 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 scripts/macos.sh build
+# The command-line test bundle resolves resources next to its executable.
+cp build/xst.app/Contents/Helpers/xst-settings.app/Contents/Resources/DockPrompt.png build/
 xcrun clang -Icrates/xst-core/include -fobjc-arc -O1 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 -Iapps/macos \
   apps/macos/tests/macos.m apps/macos/{App,Terminal,Config,Session,Settings,SettingsProcess,Updates,Language,Shortcuts,Wallpaper,Workspace,XSTWindow}.m target/release/libxst_core.a \
   -framework MetalKit -framework Metal -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa -framework CoreText -framework CoreGraphics \

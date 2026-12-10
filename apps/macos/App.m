@@ -299,12 +299,8 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     [self apply];
 }
 - (void)loadDockIcon {
-    NSURL *url = [NSBundle.mainBundle URLForResource:@"DockPrompt" withExtension:@"png"];
-    if (!url) return;
-    NSImage *art = [[NSImage alloc] initByReferencingURL:url];
-    art.size = NSMakeSize(512, 512);
-    art.cacheMode = NSImageCacheNever;
-    NSApp.applicationIconImage = art;
+    NSImage *icon = XAppIcon(512);
+    if (icon) NSApp.applicationIconImage = icon;
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     _wallpaper = [Wallpaper new];
@@ -456,6 +452,7 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     NSWindow *host = [self activateTerminalWindow];
     if (!host) return;
     NSAlert *alert = [NSAlert new];
+    alert.icon = XAppIcon(64);
     alert.messageText = XText(@"关于 xst", @"About xst");
     NSString *build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"];
     NSString *version = build.length ? [NSString stringWithFormat:@"%@ (%@)", XAppVersion(), build] : XAppVersion();
