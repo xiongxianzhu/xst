@@ -1516,6 +1516,26 @@ bool runSshPrompt(const wchar_t *host,const wchar_t *prompt,bool confirm,bool lo
     return sent;
 }
 
+// The extended title bar already covers the top. Include the visible portion
+// of the resize frame on the other three sides in the XAML client area.
+static constexpr wchar_t settingsProcKey[]=L"xst.settings.frameProc";
+static LRESULT CALLBACK settingsFrame(HWND window,UINT msg,WPARAM wp,LPARAM lp) {
+    auto previous=reinterpret_cast<WNDPROC>(GetPropW(window,settingsProcKey));
+    if (msg==WM_NCDESTROY) {
+        SetWindowLongPtrW(window,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(previous));
+        RemovePropW(window,settingsProcKey);
+    }
+    RECT outer{};
+    if (msg==WM_NCCALCSIZE) outer=*reinterpret_cast<RECT*>(lp);
+    auto result=CallWindowProcW(previous,window,msg,wp,lp);
+    if (msg==WM_NCCALCSIZE && !IsZoomed(window)) {
+        auto &client=*reinterpret_cast<RECT*>(lp);
+        client.left=outer.left;
+        client.right=outer.right;
+        client.bottom=outer.bottom;
+    }
+    return result;
+}
 class GlassSettings final : public SettingsView {
     // XAML and UI Automation can retain controls after their host HWND closes.
     std::shared_ptr<int> lifetime = std::make_shared<int>(0);
@@ -1526,6 +1546,48 @@ class GlassSettings final : public SettingsView {
     }
     HWND window;
     C::ContentDialog confirmation{nullptr};
+    HWND frameGrip{};
+    static LRESULT CALLBACK frameGripProc(HWND grip,UINT msg,WPARAM wp,LPARAM lp) {
+        if (msg==WM_SETCURSOR || msg==WM_LBUTTONDOWN) {
+            POINT point{};
+            GetCursorPos(&point);
+            ScreenToClient(grip,&point);
+            RECT bounds{};
+            GetClientRect(grip,&bounds);
+            int corner=MulDiv(10,GetDpiForWindow(grip),96);
+            bool left=point.x<corner,right=point.x>=bounds.right-corner;
+            int side=left?WMSZ_LEFT:WMSZ_RIGHT;
+            if (point.y<corner) side=left?WMSZ_TOPLEFT:right?WMSZ_TOPRIGHT:WMSZ_TOP;
+            if (point.y>=bounds.bottom-corner) side=left?WMSZ_BOTTOMLEFT:right?WMSZ_BOTTOMRIGHT:WMSZ_BOTTOM;
+            if (msg==WM_LBUTTONDOWN) {
+                SendMessageW(GetParent(grip),WM_SYSCOMMAND,SC_SIZE+side,GetMessagePos());
+                return 0;
+            }
+            auto cursor=IDC_SIZEWE;
+            if (side==WMSZ_TOP || side==WMSZ_BOTTOM) cursor=IDC_SIZENS;
+            if (side==WMSZ_TOPLEFT || side==WMSZ_BOTTOMRIGHT) cursor=IDC_SIZENWSE;
+            if (side==WMSZ_TOPRIGHT || side==WMSZ_BOTTOMLEFT) cursor=IDC_SIZENESW;
+            SetCursor(LoadCursorW(nullptr,cursor));
+            return TRUE;
+        }
+        return DefWindowProcW(grip,msg,wp,lp);
+    }
+    void positionFrameGrip(int width,int height) {
+        if (!frameGrip) return;
+        int edge=MulDiv(5,GetDpiForWindow(window),96);
+        if (IsZoomed(window) || width<=2*edge || height<=2*edge) {
+            ShowWindow(frameGrip,SW_HIDE);
+            return;
+        }
+        auto ring=CreateRectRgn(0,0,width,height);
+        auto inside=CreateRectRgn(edge,edge,width-edge,height-edge);
+        CombineRgn(ring,ring,inside,RGN_DIFF);
+        DeleteObject(inside);
+        if (!SetWindowRgn(frameGrip,ring,FALSE)) DeleteObject(ring);
+        POINT origin{};
+        ClientToScreen(window,&origin);
+        SetWindowPos(frameGrip,HWND_TOP,origin.x,origin.y,width,height,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    }
     HWND gripWindow{};
     C::ColumnDefinition navColumn{nullptr};
     double preferredSidebar=164., dragStartWidth=0.;
@@ -1580,6 +1642,14 @@ class GlassSettings final : public SettingsView {
         wc.lpszClassName=L"xst-sidebar-grip";wc.hCursor=LoadCursorW(nullptr,IDC_SIZEWE);
         wc.hbrBackground=static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
         RegisterClassW(&wc);
+        wc.lpfnWndProc=frameGripProc;
+        wc.lpszClassName=L"xst-settings-frame";
+        wc.hCursor=nullptr;
+        RegisterClassW(&wc);
+        frameGrip=CreateWindowExW(WS_EX_LAYERED|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,wc.lpszClassName,L"",WS_POPUP,
+                                  0,0,0,0,window,nullptr,wc.hInstance,nullptr);
+        if (frameGrip) SetLayeredWindowAttributes(frameGrip,0,1,LWA_ALPHA);
+        wc.lpszClassName=L"xst-sidebar-grip";
         gripWindow=CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,wc.lpszClassName,L"调整侧栏宽度",WS_POPUP,
             0,0,0,0,window,nullptr,wc.hInstance,this);
         if(gripWindow) {
@@ -2942,6 +3012,7 @@ class GlassSettings final : public SettingsView {
     void resize(int width, int height) override {
         island.SiteBridge().MoveAndResize({0,0,width,height});
         positionGrip();
+        positionFrameGrip(width,height);
         if (!rename) {
             const UINT dpi=GetDpiForWindow(window);
             const double caption=settingsTitleBar ? std::ceil(settingsTitleBar.Height()*96.0/dpi) : 0.0;
@@ -2953,6 +3024,7 @@ class GlassSettings final : public SettingsView {
         if (settingsTitleBar && width > settingsTitleBar.RightInset()) {
             Windows::Graphics::RectInt32 drag{0,0,width-settingsTitleBar.RightInset(),MulDiv(32,GetDpiForWindow(window),96)};
             settingsTitleBar.SetDragRectangles({drag});
+
         }
     }
     void setAppIcon(const std::wstring &value) override {
@@ -2978,7 +3050,15 @@ class GlassSettings final : public SettingsView {
         root.RequestedTheme(night ? X::ElementTheme::Dark : X::ElementTheme::Light);
         settingsMaterial();
     }
-    void reveal() override {revealAfterLayout(window,root);}
+    void reveal() override {
+        if (settingsTitleBar) {
+            auto previous=GetWindowLongPtrW(window,GWLP_WNDPROC);
+            if (SetPropW(window,settingsProcKey,reinterpret_cast<HANDLE>(previous)))
+                SetWindowLongPtrW(window,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(settingsFrame));
+            SetWindowPos(window,nullptr,0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+        }
+        revealAfterLayout(window,root);
+    }
     void confirm(const wchar_t *title,const std::wstring &question,const wchar_t *action,std::function<void()> accepted) override {
         if (confirmation) return;
         auto prompt=appPrompt(root,schemeColor(persisted,dark,L"background"),schemeColor(persisted,dark,L"foreground"),
@@ -3000,7 +3080,7 @@ class GlassSettings final : public SettingsView {
         commit();
         return rename || persisted == draft;
     }
-    ~GlassSettings() { lifetime.reset(); if(gripWindow) DestroyWindow(gripWindow); island.Close(); }
+    ~GlassSettings() { lifetime.reset(); if(IsWindow(frameGrip)) DestroyWindow(frameGrip); if(gripWindow) DestroyWindow(gripWindow); island.Close(); }
 };
 std::unique_ptr<SettingsView>
 makeSettingsView(HWND w, bool dark, bool rename, int initialSection, const std::wstring &name, Values values,
