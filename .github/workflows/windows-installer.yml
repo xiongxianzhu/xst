@@ -1,5 +1,7 @@
 name: Publish Windows installer
 on: workflow_dispatch
+env:
+  RUSTUP_TOOLCHAIN: 1.91.1
 permissions:
   contents: read
 jobs:
@@ -12,6 +14,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
       - name: Verify release source
         shell: pwsh
         run: |
