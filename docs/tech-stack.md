@@ -12,7 +12,7 @@ xst 用 Rust stable（Edition 2024）编写共享内核，第一版内核仅依�
 | 屏幕模型 | Rust 行缓冲、有限回滚、脏行标记 | 维护主屏与备用屏、光标、样式、滚动区域和宽字符续格。按固定版本 Unicode 数据生成属性表，结合字素簇和约定的宽度策略处理中文、组合字符与 emoji |
 | 会话与绘制 | Rust 会话状态、可见行快照 | 内核产出单元格、样式和光标。平台根据网格定位字形，处理输入法预编辑、字体回退和显示缩放。跨语言边界批量传递行，明确快照生命周期 |
 | macOS | AppKit、Core Text、Metal、Unix PTY | 用薄 Objective-C 适配层对接系统 SDK，接入 NSTextInputClient，按字体、字号和缩放缓存字形。[Core Text](https://developer.apple.com/documentation/coretext) |
-| Windows 11 x64 | C++/WinRT、WinUI 3、TSF、DirectWrite、Direct2D、ConPTY | Windows App SDK 2.7 的 XAML Islands 承载标签与设置，Composition 绘制玻璃高光；ConPTY 输入输出分开读写。Direct2D 承担硬件加速绘制。[ConPTY 会话](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session) |
+| Windows 10 1809 及以上 x64 | C++/WinRT、WinUI 3、TSF、DirectWrite、Direct2D、ConPTY | Windows App SDK 2.7 的 XAML Islands 承载标签与设置，Composition 绘制玻璃高光；ConPTY 输入输出分开读写。Direct2D 承担硬件加速绘制。[ConPTY 会话](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session) |
 
 Unix 适配层负责创建 PTY、建立控制终端、设置窗口大小并回收子进程。Windows 适配层封装相同操作。Rust 侧持有会话句柄，断开、退出和关闭窗口走统一的资源回收路径。共享内核用 Cargo 构建。Rust 暴露窄 C ABI，原生前端通过不透明句柄创建会话、提交输入和读取快照。macOS 用 Xcode/Clang 构建 Objective-C 前端，Windows 用 MSVC 构建 C++ 前端。
 
@@ -39,7 +39,7 @@ Cargo workspace 在仓库根目录；共享终端状态机及 C ABI 在 `crates/
 
 | 平台 | 初始验证环境 | 必测交互 | 首发交付设想 |
 | --- | --- | --- | --- |
-| Windows | Windows 11 x64、Direct2D、PowerShell | 微软拼音、125%/150% 缩放、Ctrl+C 中断、退出后释放 ConPTY | 带运行库的 ZIP，再制作签名安装包 |
+| Windows | Windows 10 1809 及以上 x64、Direct2D、PowerShell | 微软拼音、125%/150% 缩放、Ctrl+C 中断、退出后释放 ConPTY | 带运行库的 ZIP，再制作签名安装包 |
 | macOS | Apple Silicon、Metal、zsh | 中文输入法候选窗随光标移动、Command 快捷键、Retina 跨屏缩放 | 签名公证的 .app，以 DMG 分发 |
 
 ## 性能预算

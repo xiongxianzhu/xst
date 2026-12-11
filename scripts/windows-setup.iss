@@ -14,7 +14,7 @@ RestartApplications=no
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-MinVersion=10.0.22000
+MinVersion=10.0.17763
 UninstallDisplayIcon={app}\xst.exe
 SetupIconFile=..\assets\icons\cursor-cat\xst.ico
 OutputDir=..\build
@@ -37,6 +37,7 @@ chinesesimplified.VcError=Microsoft Visual C++ 运行库安装失败（%1）。
 english.AppRuntimeError=Windows App Runtime installation failed (%1).
 chinesesimplified.AppRuntimeError=Windows App Runtime 安装失败（%1）。
 [Files]
+Source: "..\build\windows\Microsoft.WindowsAppRuntime.Bootstrap.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\windows\xst.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\windows\xterm-xst.terminfo"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\windows-prereqs\vc_redist.x64.exe"; Flags: dontcopy

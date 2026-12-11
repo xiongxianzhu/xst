@@ -40,7 +40,7 @@ xst 是采用自研 Rust 内核的终端。共享内核位于 Cargo workspace，
 
 ## 环境与构建
 
-在仓库根目录运行命令。内核使用支持 Edition 2024 的 Rust 工具链。构建和运行 macOS 客户端还需 Xcode Command Line Tools、macOS SDK 和 Metal 设备；应用的最低系统版本为 macOS 14。
+在仓库根目录运行命令。内核使用支持 Edition 2024 的 Rust 工具链。构建和运行 macOS 客户端还需 Xcode Command Line Tools、macOS SDK 和 Metal 设备；应用的最低系统版本为 macOS 15。
 
 | 用途 | 命令 | 产物或行为 |
 | --- | --- | --- |

@@ -3,6 +3,7 @@ import plistlib
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 
@@ -41,5 +42,15 @@ with tempfile.TemporaryDirectory(dir=app.parent, prefix=".pkg-") as temp:
     resource = Path("Contents/Resources") / info["CFBundleIconFile"]
     if (extracted / resource).read_bytes() != (app / resource).read_bytes():
         raise ValueError("Packaged icon differs from the build")
-    pkg.replace(output)
+    distribution = work / "distribution.xml"
+    run("productbuild", "--synthesize", "--package", pkg, distribution)
+    xml = ET.parse(distribution)
+    xml.getroot().find("options").set("hostArchitectures", arch)
+    volumes = ET.SubElement(xml.getroot(), "volume-check")
+    versions = ET.SubElement(volumes, "allowed-os-versions")
+    ET.SubElement(versions, "os-version", min=info["LSMinimumSystemVersion"])
+    xml.write(distribution, encoding="utf-8", xml_declaration=True)
+    product = work / "product.pkg"
+    run("productbuild", "--distribution", distribution, "--package-path", work, product)
+    product.replace(output)
 print(output)

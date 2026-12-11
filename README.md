@@ -3,9 +3,9 @@
   <h1>xst</h1>
   <p>Super Terminal · 共享 Rust 终端内核，原生 macOS 和 Windows 客户端。</p>
   <p>
-    <img src="https://img.shields.io/badge/macOS-14%2B-343A40?style=for-the-badge&amp;logo=apple&amp;logoColor=white" alt="macOS 14 及以上">
+    <img src="https://img.shields.io/badge/macOS-15%2B-343A40?style=for-the-badge&amp;logo=apple&amp;logoColor=white" alt="macOS 15 及以上">
     <img src="https://img.shields.io/badge/macOS-arm64_%2B_x86__64-526476?style=for-the-badge" alt="Apple Silicon · arm64 和 Intel · x86_64">
-    <img src="https://img.shields.io/badge/Windows_11-x64-426789?style=for-the-badge" alt="Windows 11 x64">
+    <img src="https://img.shields.io/badge/Windows_10_1809%2B-x64-426789?style=for-the-badge" alt="Windows 10 1809 及以上 x64">
     <img src="https://img.shields.io/badge/Rust-2024_Edition-995737?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="Rust 2024 Edition">
   </p>
   <p>
@@ -35,7 +35,7 @@
 
 ## 快速开始
 
-**安装**　适用于 macOS 14 及以上。Apple Silicon Mac 下载 `-arm64.dmg`，Intel Mac 下载 `-x86_64.dmg`。打开 DMG，将 xst 拖入「应用程序」。
+**安装**　适用于 macOS 15 及以上。Apple Silicon Mac 下载 `-arm64.dmg`，Intel Mac 下载 `-x86_64.dmg`。打开 DMG，将 xst 拖入「应用程序」。
 
 **使用**　⌘T 新建标签，⌘D 左右分屏，⇧⌘D 上下分屏。按 ⌘, 打开设置，可切换 zsh、fish 或修改键位。
 
@@ -65,9 +65,9 @@ macOS 文件窗口复用该标签已认证的 SSH 连接。Windows 需要安装�
 
 在 Apple Silicon 上打包 Intel DMG 时，先运行 `rustup target add x86_64-apple-darwin`，再运行 `./scripts/macos.sh dmg x86_64`。
 
-**Windows 11 x64**　安装 MSVC C++ 桌面开发工具、Windows 11 SDK、Rust MSVC 工具链和 [Windows App Runtime 2.7 x64](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/downloads)。首次构建会从 NuGet 下载带校验和的编译依赖并生成 C++/WinRT 头文件，在 PowerShell 中执行 `./scripts/windows.ps1 run`。单独构建使用 `build`，产物为 `build/windows/xst.exe`。运行该程序需要 x64 Microsoft Visual C++ 运行库和 Windows App Runtime 2.7。
+**Windows 10 1809 及以上 x64**　安装 MSVC C++ 桌面开发工具、Windows 11 SDK、Rust MSVC 工具链和 [Windows App Runtime 2.7 x64](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/downloads)。首次构建会从 NuGet 下载带校验和的编译依赖并生成 C++/WinRT 头文件，在 PowerShell 中执行 `./scripts/windows.ps1 run`。单独构建使用 `build`，产物为 `build/windows/xst.exe`。运行该程序需要 x64 Microsoft Visual C++ 运行库和 Windows App Runtime 2.7。
 
-Windows 安装包面向 Windows 11 x64，内含 Microsoft VC++ 和 Windows App Runtime。使用 Inno Setup 6 打包时，在仓库根目录执行 `./scripts/package-windows.ps1`。
+Windows 安装包面向 Windows 10 1809 及以上 x64，内含 Microsoft VC++ 和 Windows App Runtime。使用 Inno Setup 6 打包时，在仓库根目录执行 `./scripts/package-windows.ps1`。
 
 Windows 可在「设置 → 外观 → 等宽字体」选择本机等宽字体。已安装的 MesloLGM Nerd Font Mono 会排在推荐位置。Windows 默认配色为 Catppuccin。正文和提示符文字默认随所选字体实时更新；主题图标和分隔符保留独立的符号字体。关闭「提示符文字跟随字体」可让带 OSC 133 标记的提示符和常见 Powerline 分段使用固定字体。字号支持 6–72 pt，可输入整数或用箭头微调。「设置 → 配色 → 配色方案」使用与 macOS 相同的深色和浅色预设，背景、正文、强调色和 ANSI 色可单独调整。
 

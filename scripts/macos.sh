@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export MACOSX_DEPLOYMENT_TARGET=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" apps/macos/Info.plist)
 mode=${1:-run}
 case "$mode" in build|run|dmg|pkg) ;; *) echo '用法：scripts/macos.sh [build|run|dmg|pkg] [arm64|x86_64]' >&2; exit 2;; esac
 case "${2:-}" in
@@ -68,7 +69,7 @@ SVG
 }
 build_icon_resources "assets/xst-white.svg" "assets/MenuPromptTemplate.svg" DockPrompt MenuPromptTemplate
 build_icon_resources "$mac_icon" "assets/icons/cursor-cat/MenuPromptTemplate.svg" DockCursorCat MenuCursorCatTemplate
-xcrun clang -arch "$arch" -Icrates/xst-core/include -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 \
+xcrun clang -arch "$arch" -Icrates/xst-core/include -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" \
   apps/macos/{main,App,Config,Language,Session,SettingsProcess,Shortcuts,SFTPBrowser,Terminal,Updates,Wallpaper,Workspace,XSTWindow}.m "$core" -framework MetalKit -framework Metal -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa \
   -framework QuartzCore -framework CoreText -framework CoreGraphics -o "$contents/MacOS/xst"
 helper="$contents/Helpers/xst-settings.app"
@@ -78,10 +79,10 @@ cp "$contents/Info.plist" "$helper/Contents/Info.plist"
 cp "$contents"/Resources/{DockPrompt,DockCursorCat,MenuPromptTemplate*,MenuCursorCatTemplate*}.png "$helper/Contents/Resources/"
 cp assets/xst.png "$helper/Contents/Resources/ClassicPreview.png"
 cp assets/icons/cursor-cat/xst.png "$helper/Contents/Resources/CursorCatPreview.png"
-xcrun clang -arch "$arch" -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 -Iapps/macos \
+xcrun clang -arch "$arch" -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" -Iapps/macos \
   apps/macos/settings-helper/main.m apps/macos/{Settings,RemoteHostsView,Config,Language,Shortcuts,Session,Wallpaper,XSTWindow}.m \
   -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa -framework CoreText -framework QuartzCore -o "$helper/Contents/MacOS/xst-settings"
-xcrun clang -arch "$arch" -fobjc-arc -O2 -mmacosx-version-min=14.0 apps/macos/install-update.m \
+xcrun clang -arch "$arch" -fobjc-arc -O2 -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" apps/macos/install-update.m \
   -framework Foundation -framework Security -o "$contents/Helpers/xst-install"
 codesign --force --sign - "$contents/Helpers/xst-install"
 codesign --force --sign - "$helper"

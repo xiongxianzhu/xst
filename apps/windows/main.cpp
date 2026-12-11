@@ -2002,7 +2002,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     try {
         startWinUI();
     } catch (...) {
-        MessageBoxW(nullptr, L"需要 Windows 11 和 x64 Windows App Runtime 2.7。", L"xst", MB_ICONERROR);
+        MessageBoxW(nullptr, L"需要 Windows 10 1809 或更高版本和 x64 Windows App Runtime 2.7。", L"xst", MB_ICONERROR);
         return 1;
     }
     config = loadSettings();

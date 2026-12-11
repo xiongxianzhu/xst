@@ -32,8 +32,9 @@ try {
     $presets | Set-Content -Encoding utf8 (Join-Path $out 'xst_presets.inc')
     rc.exe /nologo /i apps/windows /fo "$out/xst.res" apps/windows/xst.rc
     if ($LASTEXITCODE) { throw 'Windows 图标编译失败' }
-    cl.exe /nologo /utf-8 /std:c++20 /bigobj /await:strict "/I$out" /Ibuild/winui-headers /DNTDDI_VERSION=0x0A00000B /EHsc /O2 /MD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /Icrates/xst-core/include apps/windows/main.cpp apps/windows/winui.cpp apps/windows/remote.cpp apps/windows/askpass.cpp "/Fo$out\" "/Fe$out/xst.exe" "$out/xst.res" /link /SUBSYSTEM:WINDOWS target/release/xst_core.lib d2d1.lib dwmapi.lib dwrite.lib windowscodecs.lib imm32.lib comctl32.lib uxtheme.lib dwmapi.lib gdi32.lib ole32.lib shell32.lib advapi32.lib user32.lib gdi32.lib userenv.lib ws2_32.lib bcrypt.lib ntdll.lib uuid.lib windowsapp.lib OneCoreUAP.lib comdlg32.lib shlwapi.lib shcore.lib
+    cl.exe /nologo /utf-8 /std:c++20 /bigobj /await:strict "/I$out" /Ibuild/winui-headers /DNTDDI_VERSION=0x0A00000B /EHsc /O2 /MD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /Icrates/xst-core/include apps/windows/main.cpp apps/windows/winui.cpp apps/windows/remote.cpp apps/windows/askpass.cpp "/Fo$out\" "/Fe$out/xst.exe" "$out/xst.res" /link build/winui-headers/Microsoft.WindowsAppRuntime.Bootstrap.lib /SUBSYSTEM:WINDOWS target/release/xst_core.lib d2d1.lib dwmapi.lib dwrite.lib windowscodecs.lib imm32.lib comctl32.lib uxtheme.lib dwmapi.lib gdi32.lib ole32.lib shell32.lib advapi32.lib user32.lib gdi32.lib userenv.lib ws2_32.lib bcrypt.lib ntdll.lib uuid.lib windowsapp.lib OneCoreUAP.lib comdlg32.lib shlwapi.lib shcore.lib
     if ($LASTEXITCODE) { throw 'Windows 客户端构建失败' }
+    Copy-Item -LiteralPath build/winui-headers/Microsoft.WindowsAppRuntime.Bootstrap.dll -Destination $out
     Copy-Item -LiteralPath assets/xterm-xst.terminfo -Destination $out
     if ($Action -eq 'run') { & "$out/xst.exe" }
 } finally { Pop-Location }

@@ -1,6 +1,6 @@
 #define NOMINMAX
 #include "winui.hpp"
-#include <appmodel.h>
+#include <MddBootstrap.h>
 #include "../common/colors.h"
 #include <dwrite_1.h>
 #include <dwmapi.h>
@@ -57,19 +57,8 @@ struct HostApplication : X::ApplicationT<HostApplication, X::Markup::IXamlMetada
 static com_ptr<HostApplication> application;
 static DispatcherQueueController dispatcher{nullptr};
 static X::Hosting::WindowsXamlManager manager{nullptr};
-static PACKAGEDEPENDENCY_CONTEXT dependency{};
-static PWSTR dependencyId{};
-
 void startWinUI() try {
-    PACKAGE_VERSION minimum{};
-    minimum.Major = 2;
-    minimum.Minor = 7;
-    check_hresult(TryCreatePackageDependency(nullptr, L"Microsoft.WindowsAppRuntime.2_8wekyb3d8bbwe", minimum,
-                                             PackageDependencyProcessorArchitectures_X64,
-                                             PackageDependencyLifetimeKind_Process, nullptr,
-                                             CreatePackageDependencyOptions_None, &dependencyId));
-    check_hresult(
-        AddPackageDependency(dependencyId, 0, AddPackageDependencyOptions_None, &dependency, nullptr));
+    check_hresult(MddBootstrapInitialize(0x00020007, nullptr, PACKAGE_VERSION{}));
     dispatcher = DispatcherQueueController::CreateOnCurrentThread();
     application = make_self<HostApplication>();
 
@@ -88,12 +77,7 @@ void stopWinUI() {
         dispatcher.ShutdownQueue();
         dispatcher = nullptr;
     }
-    if (dependency)
-        RemovePackageDependency(dependency);
-    if (dependencyId) {
-        DeletePackageDependency(dependencyId);
-        HeapFree(GetProcessHeap(), 0, dependencyId);
-    }
+    MddBootstrapShutdown();
 }
 
 // Keep the controls alive across the request even if the user changes settings pages.
