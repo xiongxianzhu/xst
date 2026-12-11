@@ -46,6 +46,23 @@ fn resolve(word: &str, cwd: &Path) -> Option<PathBuf> {
     p.is_absolute().then_some(p)
 }
 
+// For shells without OSC 133, recognize the path-bearing prefix on the
+// logical line. ConPTY can repaint a prompt without its original OSC marks.
+fn looks_like_prompt_prefix(text: &str) -> bool {
+    let text = text.trim_start();
+    let bytes = text.as_bytes();
+    text.starts_with("PS ")
+        || text.starts_with(['/', '~', '['])
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'))
+        || text
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| word.contains('@'))
+}
+
 impl Grid {
     fn refresh_links(&mut self, cwd: Option<&Path>) {
         let expired = self
@@ -73,14 +90,19 @@ impl Grid {
             let mut input_start = None;
             let mut input_range = 0..0;
             let mut prompt_ends = Vec::with_capacity(self.rows.len());
+            let mut leading = String::new();
+            let mut found_marker = false;
             for y in 0..self.rows.len() {
                 let mut prefix = 0;
                 let mut seen_text = false;
                 let mut marked_input = false;
-                let mut drive_prefix = [0_u8; 3];
                 let wrapped = self.visit_row(y, |x, b, w, style| {
-                    if cfg!(windows) && x < 3 && b.len() == 1 {
-                        drive_prefix[x] = b[0];
+                    let marker = matches!(b, b">" | b"$" | b"#" | b"%")
+                        || b == "❯".as_bytes()
+                        || b == "›".as_bytes();
+                    let path_prompt = !found_marker && marker && looks_like_prompt_prefix(&leading);
+                    if !found_marker {
+                        leading.push_str(str::from_utf8(b).unwrap_or(""));
                     }
                     if b.is_empty() || b == b" " {
                         return;
@@ -90,19 +112,21 @@ impl Grid {
                     // plain prompts commonly begin with a standalone prompt glyph.
                     if style.flags & 32 != 0
                         || matches!(b, [0xee, 0x82, 0xb0..=0xbf])
-                        || (cfg!(windows)
-                            && prefix == 0
-                            && b == b">"
-                            && drive_prefix[0].is_ascii_alphabetic()
-                            && drive_prefix[1..] == *b":\\")
+                        || path_prompt
                         || (!seen_text && matches!(b, b"$" | b"%" | b"#" | b">"))
                         || b == "❯".as_bytes() && !seen_text
                     {
                         prefix = end;
+                        if marker {
+                            found_marker = true;
+                        }
                     }
                     marked_input |= style.flags & 128 != 0;
                     seen_text = true;
                 });
+                if prefix > 0 {
+                    prompt_ends[logical_start..].fill(self.cols);
+                }
                 prompt_ends.push(prefix);
                 if prefix > 0 {
                     input_start = Some(y * self.cols + prefix);
@@ -115,6 +139,8 @@ impl Grid {
                     {
                         input_range = left..(y + 1) * self.cols;
                     }
+                    leading.clear();
+                    found_marker = false;
                     logical_start = y + 1;
                     input_start = None;
                 }
@@ -300,6 +326,21 @@ mod tests {
         g.refresh_links(Some(&cwd));
         assert_eq!(g.links.underline(47), Some(false));
     }
+    #[test]
+    fn unmarked_wrapped_prompt_paths_are_neither_links_nor_hover_targets() {
+        let cwd = std::env::temp_dir();
+        for prompt in ["PS ./ >", "[user@host ./]$", "user@host ./ %", "~/ ./ ❯"] {
+            let mut grid = Grid::new(7, 12);
+            grid.output_cwd = Some(cwd.as_path().into());
+            grid.feed(format!("./\r\n{prompt} cd ./").as_bytes());
+            grid.refresh_links(Some(&cwd));
+            assert_eq!(grid.links.spans.len(), 2, "{prompt}");
+            assert_eq!(grid.links.underline(0), Some(false));
+            assert_eq!(grid.links.underline(7 + prompt.find("./").unwrap()), None);
+            assert!(grid.links.spans[1].3);
+        }
+    }
+
     #[test]
     fn only_existing_directories_link_across_wrapped_cells() {
         let cwd = std::env::temp_dir().join(format!("xst-dir-links-{}", std::process::id()));

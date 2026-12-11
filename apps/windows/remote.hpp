@@ -19,7 +19,6 @@ std::wstring updateRemoteHost(const RemoteHost *before, const RemoteHost *after)
 std::optional<std::wstring> choosePrivateKey(HWND owner);
 std::wstring saveHostForm(const RemoteHost *original, RemoteHost updated, std::wstring_view password);
 std::wstring credentialTarget(std::wstring_view destination, unsigned port, std::wstring_view id);
-bool deleteRemoteHost(HWND owner, const RemoteHost &host);
 bool validRemoteHost(const RemoteHost &host);
 std::wstring sshProgram(bool sftp);
 std::wstring sshCommand(const RemoteHost &host, bool sftp);
@@ -36,6 +35,9 @@ struct RemoteFileSurface {
     virtual HWND handle() const = 0;
     virtual int selection() const = 0;
     virtual std::wstring typedPath() const = 0;
+    using NameAccepted = std::function<void(std::wstring)>;
+    virtual void promptName(std::wstring initial, NameAccepted accepted) = 0;
+    virtual void confirmDelete(const std::wstring &question,std::function<void()> accepted) = 0;
     virtual void restorePath() = 0;
     virtual void applyTheme() = 0;
     virtual void setEntries(const std::vector<FileListEntry> &,const std::wstring &directory) = 0;

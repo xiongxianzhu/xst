@@ -2,6 +2,7 @@
 #include "remote.hpp"
 #include "remote_ids.h"
 #include "settings.hpp"
+#include "error_dialog.hpp"
 #include "remote_theme.hpp"
 #include <shobjidl.h>
 #include <wincred.h>
@@ -26,12 +27,6 @@ bool token(const std::wstring &s, const wchar_t *punctuation) {
         return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') ||
                (c != 0 && wcschr(punctuation, c));
     });
-}
-std::wstring field(HWND w, int id) {
-    auto edit = GetDlgItem(w, id);
-    std::wstring s(GetWindowTextLengthW(edit) + 1, L'\0');
-    s.resize(GetWindowTextW(edit, s.data(), static_cast<int>(s.size())));
-    return s;
 }
 std::optional<fs::path> choose(HWND owner, bool folder, const wchar_t *title) {
     ComPtr<IFileOpenDialog> dialog;
@@ -194,15 +189,6 @@ std::vector<RemoteHost> remoteHosts(std::wstring &error) {
 std::optional<std::wstring> choosePrivateKey(HWND owner) {
     if (auto file = choose(owner, false, L"选择私钥文件")) return file->wstring();
     return std::nullopt;
-}
-bool deleteRemoteHost(HWND w, const RemoteHost &h) {
-    if (MessageBoxW(w, (L"从主机列表移除“" + h.name + L"”？").c_str(), L"删除主机配置",
-                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES)
-        return false;
-    auto error = updateRemoteHost(&h, nullptr);
-    if (!error.empty())
-        MessageBoxW(w, error.c_str(), L"远程主机", MB_ICONERROR);
-    return error.empty();
 }
 std::wstring sshProgram(bool sftp) {
     wchar_t dir[MAX_PATH];
@@ -411,32 +397,6 @@ class FileWorker : public std::enable_shared_from_this<FileWorker> {
     }
 };
 
-INT_PTR CALLBACK renameProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
-    if(auto result=remoteSurfaceMessage(w,m,wp,lp)) return result;
-    if (m == WM_INITDIALOG) {
-        SetWindowLongPtrW(w, DWLP_USER, lp);
-        auto &initial=*reinterpret_cast<std::wstring*>(lp);
-        if(initial.empty()){SetWindowTextW(w,L"新建目录");SetDlgItemTextW(w,IDOK,L"创建");}
-        SetDlgItemTextW(w,IDC_NEW_NAME,initial.c_str());
-        return TRUE;
-    }
-    if (m != WM_COMMAND)
-        return FALSE;
-    if (LOWORD(wp) == IDCANCEL) {
-        EndDialog(w, IDCANCEL);
-        return TRUE;
-    }
-    if (LOWORD(wp) != IDOK)
-        return FALSE;
-    auto name = field(w, IDC_NEW_NAME);
-    if (name.empty() || name == L"." || name == L".." || name.find(L'/') != name.npos || !singleLine(name)) {
-        MessageBoxW(w, L"请输入一个有效的远程文件名。", L"远程文件", MB_ICONWARNING);
-        return TRUE;
-    }
-    *reinterpret_cast<std::wstring *>(GetWindowLongPtrW(w, DWLP_USER)) = std::move(name);
-    EndDialog(w, IDOK);
-    return TRUE;
-}
 bool localName(const std::wstring &n) {
     if (n.empty() || n.back() == L'.' || n.back() == L' ' || n.find_first_of(L"<>:\"/\\|?*") != n.npos ||
         std::any_of(n.begin(), n.end(), [](wchar_t c) { return c < 32; }))
@@ -500,7 +460,7 @@ struct FilesView {
     }
     void command(int id) {
         if (id == IDCANCEL) {
-            DestroyWindow(window);
+            PostMessageW(window,WM_CLOSE,0,0);
             return;
         }
         if (id == IDC_FILES_TERMINAL) {
@@ -531,10 +491,9 @@ struct FilesView {
         if (directory.empty())
             return;
         if (id==IDC_FILES_MKDIR) {
-            std::wstring name;
-            if(DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_REMOTE_RENAME),window,
-                               renameProc,reinterpret_cast<LPARAM>(&name))==IDOK)
-                submit({Operation::MakeDirectory,directory,{},join(directory,utf8(name))},L"正在创建目录…");
+            surface->promptName({}, [this, parent = directory](std::wstring name) {
+                submit({Operation::MakeDirectory,parent,{},join(parent,utf8(name))},L"正在创建目录…");
+            });
             return;
         }
         if (id == IDC_FILES_UPLOAD || id == IDC_FILES_FOLDER) {
@@ -566,18 +525,16 @@ struct FilesView {
                 submit({Operation::Download, directory, remote, utf8((*folder / name).wstring())},
                        L"正在下载…");
         } else if (id == IDC_FILES_RENAME) {
-            auto changed = name;
-            if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_REMOTE_RENAME), window,
-                                renameProc, reinterpret_cast<LPARAM>(&changed)) == IDOK &&
-                changed != name)
-                submit({Operation::Rename, directory, remote, join(directory, utf8(changed))},
-                       L"正在重命名…");
+            surface->promptName(name, [this, parent = directory, remote, name](std::wstring changed) {
+                if (changed != name)
+                    submit({Operation::Rename,parent,remote,join(parent,utf8(changed))},L"正在重命名…");
+            });
         } else if (id == IDC_FILES_DELETE) {
             auto question =
                 L"删除远程项目“" + name + L"”？" + (item->kind == 2 ? L"目录中的全部内容也会删除。" : L"");
-            if (MessageBoxW(window, question.c_str(), L"删除远程项目",
-                            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES)
-                submit({Operation::Remove, directory, remote, {}}, L"正在删除…");
+            surface->confirmDelete(question,[this,parent=directory,remote] {
+                submit({Operation::Remove,parent,remote,{}},L"正在删除…");
+            });
         }
     }
 };
@@ -637,5 +594,5 @@ void showRemoteFiles(HWND owner,const RemoteHost &host,std::function<void()> int
         };
         live->submit({},L"正在连接 SFTP…");
         live->surface->show();
-    } catch (...) { MessageBoxW(owner,L"无法创建远程文件窗口。",L"远程文件",MB_ICONERROR); }
+    } catch (...) { showErrorDialog(owner,L"远程文件",L"无法创建远程文件窗口。"); }
 }

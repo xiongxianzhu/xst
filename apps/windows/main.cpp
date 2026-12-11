@@ -20,6 +20,7 @@
 #include <cmath>
 #include <memory>
 #include "settings.hpp"
+#include "error_dialog.hpp"
 #include "icon_resources.h"
 #include <tuple>
 #include <type_traits>
@@ -276,11 +277,12 @@ struct Workspace {
     bool cursorLit = true;
     ComPtr<IDWriteTextFormat> regular, bold, symbols, promptRegular, promptBold;
     int cw = 10, ch = 20, bar = 32, pad = 6;
-    int caretTop = 3, caretHeight = 14;
     float em = 18;
     bool dark = true, selecting = false, selectionMoved = false;
     POINT dragPoint{};
     ULONGLONG nextSelectionScroll = 0;
+    uint64_t scrollDragPane = 0;
+    int thumbGrabOffset = 0;
     Node *divider = nullptr;
     int dividerGrabOffset = 0;
     wchar_t surrogate = 0;
@@ -310,15 +312,18 @@ struct Workspace {
             if (!validRemoteHost(*pane.remote)) return false;
             program = sshProgram(pane.interactiveSftp);
             if (program.empty() || GetFileAttributesW(program.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                MessageBoxW(hwnd, L"请在 Windows 设置的可选功能中安装 OpenSSH 客户端。", L"远程主机", MB_ICONERROR);
+                showErrorDialog(hwnd,L"远程主机",L"请在 Windows 设置的可选功能中安装 OpenSSH 客户端。");
                 return false;
             }
             command = sshCommand(*pane.remote, pane.interactiveSftp);
         }
         if (!_wcsicmp(command.c_str(), L"powershell.exe -NoLogo") ||
             !_wcsicmp(command.c_str(), L"powershell.exe -NoLogo -NoProfile")) {
-            command +=
-                LR"( -NoExit -Command "$global:__xstPrompt=$function:prompt; function global:prompt { $rendered=& $global:__xstPrompt; $loc=Get-Location; if ($loc.Provider.Name -eq 'FileSystem') { $prefix='xst-cwd:'; $entry=Get-History -Count 1; if ($entry -and $entry.Id -ne $global:__xstHistoryId) { $global:__xstHistoryId=$entry.Id; if (($entry.EndExecutionTime-$entry.StartExecutionTime).TotalSeconds -ge 10) { $prefix='xst-done-cwd:' } }; $Host.UI.RawUI.WindowTitle=$prefix+$loc.ProviderPath }; ([char]27).ToString()+']133;A'+[char]7+$rendered+[char]27+']133;B'+[char]7 }")";
+            auto resource = FindResourceW(instance, L"XST_POWERSHELL_INIT", RT_RCDATA);
+            if (resource) {
+                auto bytes = static_cast<const char *>(LockResource(LoadResource(instance,resource)));
+                if (bytes) command += L" -NoExit -Command \"" + wide(bytes,SizeofResource(instance,resource)) + L"\"";
+            }
         }
         std::vector<wchar_t> env;
         if (pane.remote && !pane.remote->passwordRef.empty()) {
@@ -347,7 +352,7 @@ struct Workspace {
         if (FAILED(hr)) {
             wchar_t msg[128];
             swprintf_s(msg, L"Shell 启动失败 (0x%08lx)", hr);
-            MessageBoxW(hwnd, msg, L"xst", MB_ICONERROR);
+            showErrorDialog(hwnd,L"xst",msg);
             return false;
         }
         pane.title = pane.remote ? (pane.interactiveSftp ? L"SFTP · " : L"SSH · ") + pane.remote->name :
@@ -519,7 +524,7 @@ struct Workspace {
             std::ostringstream out;
             out << "xst-layout-1 " << std::quoted(utf8(page().name)) << '\n';
             writeNode(out, *page().root);
-            if (!writeAtomic(path, out.str())) MessageBoxW(hwnd, L"无法保存布局。", L"xst", MB_ICONERROR);
+            if (!writeAtomic(path, out.str())) showErrorDialog(hwnd,L"xst",L"无法保存布局。");
             return;
         }
         std::error_code ec;
@@ -531,7 +536,7 @@ struct Workspace {
         if (!ec && length <= 4 * 1024 * 1024 && in >> version >> std::quoted(name) && version == "xst-layout-1")
             tab.root = readNode(in, tab, 0, count);
         if (!tab.root || !(in >> std::ws).eof()) {
-            MessageBoxW(hwnd, L"无法读取已存布局。", L"xst", MB_ICONWARNING);
+            showErrorDialog(hwnd,L"xst",L"无法读取已存布局。");
             return;
         }
         bool started = true;
@@ -561,6 +566,8 @@ struct Workspace {
             int rows = std::clamp<int>((r.bottom - r.top - 2 * pad) / ch, 1, 500);
             auto fit = [&](Pane &pane) {
                 if (cols == pane.cols && rows == pane.rows) return;
+                // Interpret queued output using the grid dimensions it was written for.
+                pollPane(pane, true);
                 pane.cols = cols;
                 pane.rows = rows;
                 pane.anchor = pane.head = 0;
@@ -790,12 +797,6 @@ struct Workspace {
             cw = std::max(1, int(ceil(m.width)));
             ch = std::max(1, int(ceil(m.height)));
         }
-        glyphBounds.clear();
-        caretHeight=std::clamp(int(std::round(em*.7f)),1,ch);
-        caretTop=(ch-caretHeight)/2;
-        auto [capTop,capBottom]=inkBounds(regular.Get(),L'H');
-        caretTop=capTop;
-        caretHeight=capBottom-capTop;
         setTerminalOpacity(hwnd, _wtoi(config[L"opacity"].c_str()));
         imageStrength = std::clamp(_wtoi(config[L"image-strength"].c_str()), 0, 100) / 100.f;
         const auto &hex = config[L"cursor-color"];
@@ -842,44 +843,11 @@ struct Workspace {
         brush->SetColor(D2D1::ColorF(rgb));
         canvas->FillRectangle(D2D1::RectF(x, y, x + w, y + h), brush.Get());
     }
-    std::map<std::pair<IDWriteTextFormat*,wchar_t>,std::pair<int,int>> glyphBounds;
-    std::pair<int,int> inkBounds(IDWriteTextFormat *format,wchar_t glyph) {
-        auto key=std::make_pair(format,glyph);
-        if(auto found=glyphBounds.find(key);found!=glyphBounds.end()) return found->second;
-        int first=caretTop,last=caretTop+caretHeight;
-        // Measure rasterized coverage once per font/size, including fallback for the prompt glyph.
-        // Fractional outline bounds alone can make a small caret two pixels taller than H.
-        ComPtr<IWICBitmap> bitmap;
-        ComPtr<ID2D1RenderTarget> target;
-        ComPtr<ID2D1SolidColorBrush> white;
-        auto props=D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_IGNORE),96,96);
-        if(format && wic && SUCCEEDED(wic->CreateBitmap(cw,ch,GUID_WICPixelFormat32bppBGR,WICBitmapCacheOnLoad,&bitmap)) &&
-           SUCCEEDED(d2d->CreateWicBitmapRenderTarget(bitmap.Get(),props,&target)) &&
-           SUCCEEDED(target->CreateSolidColorBrush(D2D1::ColorF(0xffffff),&white))) {
-            target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-            target->BeginDraw();
-            target->Clear(D2D1::ColorF(0u));
-            target->DrawTextW(&glyph,1,format,D2D1::RectF(0,0,float(cw),float(ch)),white.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            std::vector<BYTE> pixels(size_t(cw)*ch*4);
-            if(SUCCEEDED(target->EndDraw()) && SUCCEEDED(bitmap->CopyPixels(nullptr,cw*4,UINT(pixels.size()),pixels.data()))) {
-                int top=ch,bottom=0;
-                for(int y=0;y<ch;++y) for(int x=0;x<cw;++x) {
-                    auto px=pixels.data()+(size_t(y)*cw+x)*4;
-                    if(px[1]>=128) { top=std::min(top,y);bottom=y+1;break; }
-                }
-                if(bottom>top){first=top;last=bottom;}
-            }
-        }
-        return glyphBounds.emplace(key,std::make_pair(first,last)).first->second;
-    }
     struct Paint {
         Workspace *ws;
         Node *n;
         int row;
         uint64_t origin;
-        uint32_t cursorRow=UINT32_MAX,cursorCol=0;
-        int markerCenter2=-1;
     };
     static void cell(void *ctx, uint32_t col, const uint8_t *bytes, size_t len, uint8_t width, XStyle style) {
         auto &d = *static_cast<Paint *>(ctx);
@@ -913,23 +881,35 @@ struct Workspace {
         if (!w.promptFontFollows && (style.flags & XST_PROMPT) && w.promptRegular) fmt = style.flags & 1 ? w.promptBold.Get() : w.promptRegular.Get();
         if (w.symbols && !str.empty() && str.front() >= 0xe000 && str.front() <= 0xf8ff)
             fmt = w.symbols.Get();
-        bool promptMarker=uint32_t(d.row)==d.cursorRow && col<d.cursorCol && str.size()==1 &&
-           (str[0]==L'>' || str[0]==L'❯' || str[0]==L'›') && (col==0 || (style.flags&XST_PROMPT) || d.markerCenter2<0);
-        if(promptMarker) {
-            auto [first,last]=w.inkBounds(fmt,str[0]);
-            d.markerCenter2=first+last;
-        }
-        float textTop=y;
-        if(!promptMarker && uint32_t(d.row)==d.cursorRow && d.markerCenter2>=0 && fmt) {
-            auto [capTop,capBottom]=w.inkBounds(fmt,L'H');
-            textTop+=std::round((d.markerCenter2-capTop-capBottom)*.5f);
-        }
         if (fmt)
             w.canvas->DrawTextW(str.data(), UINT32(str.size()), fmt,
-                                D2D1::RectF(x, textTop, x + width * w.cw, y + w.ch), w.brush.Get(),
+                                D2D1::RectF(x, y, x + width * w.cw, y + w.ch), w.brush.Get(),
                                 D2D1_DRAW_TEXT_OPTIONS_CLIP);
         if (style.flags & 2)
             w.fill(x, y + w.ch - 2, width * w.cw, 1, fg);
+    }
+    struct ScrollThumb {
+        int top, height, travel;
+        uint32_t history, offset;
+    };
+    std::optional<ScrollThumb> scrollThumb(Node *n) const {
+        uint32_t offset = 0;
+        auto history = xst_scroll_position(n->pane->grid, &offset);
+        int track = n->bounds.bottom - n->bounds.top - 2 * pad;
+        if (!history || track < 2) return {};
+        int height = std::clamp(MulDiv(track, n->pane->rows, history + n->pane->rows),
+                                std::min(2 * pad, track - 1), track - 1);
+        int travel = track - height;
+        int top = n->bounds.top + pad + MulDiv(travel, history - offset, history);
+        return ScrollThumb{top, height, travel, history, offset};
+    }
+    void dragThumb(Node *n, int y) {
+        auto thumb = scrollThumb(n);
+        if (!thumb) return;
+        int pos = std::clamp<int>(y - n->bounds.top - pad - thumbGrabOffset, 0, thumb->travel);
+        int target = MulDiv(thumb->travel - pos, thumb->history, thumb->travel);
+        if (xst_scroll(n->pane->grid, target - int(thumb->offset)))
+            InvalidateRect(hwnd, &n->bounds, FALSE);
     }
     void paintDividers(Node *node, D2D1_RECT_F area) {
         if (node->pane) return;
@@ -977,7 +957,6 @@ struct Workspace {
                 bool hasMarkedText = p.store && !p.store->marked().empty();
                 bool cursorOnGrid=(xst_cursor(p.grid,&x,&y)&1)!=0;
                 bool showCaret=cursorOnGrid && cursorLit && !hasMarkedText && page().active==&p && GetFocus()==hwnd;
-                if(cursorOnGrid){state.cursorRow=y;state.cursorCol=x;}
                 for (; state.row < p.rows; state.row++)
                     xst_row(p.grid, state.row, true, &state, cell);
                 if (showCaret) {
@@ -988,8 +967,10 @@ struct Workspace {
                         canvas->DrawRectangle(D2D1::RectF(left, top, left + cw, top + ch), brush.Get());
                     } else if (shape == L"underline")
                         fill(left, top + ch - 2, cw, 2, cursorColor);
-                    else
-                        fill(left, top + caretTop, 2, caretHeight, cursorColor);
+                    else {
+                        const int inset = (ch + 8) / 16;
+                        fill(left, top + inset, 2, ch - 2 * inset, cursorColor);
+                    }
                 }
                 if (page().active == &p && hasMarkedText) {
                     uint32_t cx, cy;
@@ -999,6 +980,13 @@ struct Workspace {
                     brush->SetColor(D2D1::ColorF(foreground));
                     canvas->DrawTextW(marked.data(), UINT32(marked.size()), regular.Get(),
                                       D2D1::RectF(left, top, r.right, top + ch), brush.Get());
+                }
+                if (auto thumb = scrollThumb(n)) {
+                    float width = std::max(3, pad / 2);
+                    float left = r.right - (pad + width) / 2;
+                    auto bounds = D2D1::RectF(left, float(thumb->top), left + width, float(thumb->top + thumb->height));
+                    brush->SetColor(D2D1::ColorF(foreground, scrollDragPane == p.id ? .85f : .55f));
+                    canvas->FillRoundedRectangle(D2D1::RoundedRect(bounds, width / 2, width / 2), brush.Get());
                 }
                 canvas->PopAxisAlignedClip();
             });
@@ -1296,6 +1284,7 @@ void previewImageStrength(int percent) {
 }
 
 struct Editor {
+    bool discardConfirmed=false;
     HWND owner{};
     bool rename = false;
     int initialSection = 0;
@@ -1306,7 +1295,7 @@ static BOOL CALLBACK refreshWindow(HWND w, LPARAM iconChanged) {
     GetClassNameW(w, name, 64);
     if (!wcscmp(name, L"xst-terminal"))
         SendMessage(w, Refresh, 0, 0);
-    else if (iconChanged && (GetPropW(w,L"xst.remote.surface") || GetPropW(w,L"xst.remote.files"))) SendMessageW(w,RemoteThemeChanged,0,0);
+    else if (iconChanged && GetPropW(w,L"xst.remote.files")) SendMessageW(w,RemoteThemeChanged,0,0);
     else if (iconChanged && !wcscmp(name, L"xst-editor"))
         SendMessage(w, Refresh, 0, 0);
     return TRUE;
@@ -1316,7 +1305,7 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_NCCREATE) {
         e = static_cast<Editor *>(reinterpret_cast<CREATESTRUCT *>(lp)->lpCreateParams);
         SetWindowLongPtr(w, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(e));
-        return TRUE;
+        return DefWindowProcW(w, m, wp, lp);
     }
     if (!e)
         return DefWindowProcW(w, m, wp, lp);
@@ -1329,7 +1318,8 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         DwmSetWindowAttribute(w, 20, &dark, sizeof dark);
         COLORREF border = 0xfffffffe;
         DwmSetWindowAttribute(w, 34, &border, sizeof border);
-        DwmSetWindowAttribute(w, 35, &colors.surface, sizeof colors.surface);
+        COLORREF caption=e->rename ? colors.surface : DWMWA_COLOR_NONE;
+        DwmSetWindowAttribute(w,DWMWA_CAPTION_COLOR,&caption,sizeof caption);
         DwmSetWindowAttribute(w, 36, &colors.text, sizeof colors.text);
         try {
             e->view = makeSettingsView(
@@ -1369,7 +1359,8 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         BOOL night = config.at(L"appearance") == L"dark";
         auto colors = chrome(night);
         DwmSetWindowAttribute(w, 20, &night, sizeof night);
-        DwmSetWindowAttribute(w, 35, &colors.surface, sizeof colors.surface);
+        COLORREF caption=e->rename ? colors.surface : DWMWA_COLOR_NONE;
+        DwmSetWindowAttribute(w,DWMWA_CAPTION_COLOR,&caption,sizeof caption);
         DwmSetWindowAttribute(w, 36, &colors.text, sizeof colors.text);
         e->view->setTheme(night);
         e->view->syncPalette(config);
@@ -1394,12 +1385,17 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER);
         return 0;
     }
-    if (m == WM_CLOSE && e->view && !e->view->flush()) {
+    if (m == WM_CLOSE && GetPropW(w,L"xst.dialog.faded")) return DefWindowProcW(w,m,wp,lp);
+    if (m == WM_CLOSE && !e->discardConfirmed && e->view && !e->view->flush()) {
         auto reason = e->view->saveError() + L"\n放弃尚未保存的修改并关闭设置？";
-        if (MessageBoxW(w,reason.c_str(),L"xst 设置",MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES)
-            return 0;
-        previewTerminalOpacity(_wtoi(config.at(L"opacity").c_str()));
+        e->view->confirm(L"放弃设置修改",reason,L"放弃并关闭",[e,w] {
+            e->discardConfirmed=true;
+            previewTerminalOpacity(_wtoi(config.at(L"opacity").c_str()));
+            PostMessageW(w,WM_CLOSE,0,0);
+        });
+        return 0;
     }
+    if (m == WM_CLOSE && fadeDialogOnClose(w)) return 0;
     if (m == WM_DESTROY) {
         EnableWindow(e->owner, TRUE);
         SetActiveWindow(e->owner);
@@ -1472,6 +1468,28 @@ static const std::wstring &trayGroup() {
         return result;
     }();
     return group;
+}
+// Retire a closing window from the group before destroying it. Two processes
+// closing concurrently must agree on which one keeps the final session.
+static bool keepLastTerminal(HWND window) {
+    static const auto mutexName = std::wstring(L"Local\\xst.close.") + trayGroup();
+    HANDLE mutex = CreateMutexW(nullptr,FALSE,mutexName.c_str());
+    if (!mutex) return true;
+    DWORD wait = WaitForSingleObject(mutex,INFINITE);
+    bool last = true;
+    if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+        HWND other = nullptr;
+        while ((other = FindWindowExW(nullptr,other,L"xst-terminal",nullptr))) {
+            if (other != window && GetPropW(other,trayGroup().c_str())) {
+                RemovePropW(window,trayGroup().c_str());
+                last = false;
+                break;
+            }
+        }
+        ReleaseMutex(mutex);
+    }
+    CloseHandle(mutex);
+    return last;
 }
 static constexpr UINT RestoreTrayGroup = WM_APP + 10, QuitTrayGroup = WM_APP + 11;
 static NOTIFYICONDATAW trayData() {
@@ -1634,7 +1652,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         ws = new Workspace;
         ws->hwnd = w;
         SetWindowLongPtr(w, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ws));
-        return TRUE;
+        return DefWindowProcW(w, m, wp, lp);
     }
     if (!ws)
         return DefWindowProcW(w, m, wp, lp);
@@ -1692,6 +1710,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     }
     case WM_CREATE: {
         windows++;
+        SetPropW(w,trayGroup().c_str(),reinterpret_cast<HANDLE>(1));
         DragAcceptFiles(w, TRUE);
 
         try {
@@ -1765,10 +1784,10 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             case MenuCloseTab: ws->removeTab(ws->index); return 0;
             case MenuMinimize: ShowWindow(w, SW_MINIMIZE); return 0;
             case MenuMaximize: ShowWindow(w, IsZoomed(w) ? SW_RESTORE : SW_MAXIMIZE); return 0;
-            case MenuLargerFont:
-            case MenuSmallerFont: {
+            case 100+LargerFont:
+            case 100+SmallerFont: {
                 auto updated = config;
-                int delta = LOWORD(wp) == MenuLargerFont ? 1 : -1;
+                int delta = LOWORD(wp) == 100+LargerFont ? 1 : -1;
                 updated[L"size"] = std::to_wstring(std::clamp(_wtoi(config[L"size"].c_str()) + delta, 6, 72));
                 if (saveSettings(updated)) {
                     config = std::move(updated);
@@ -1873,6 +1892,14 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             ws->page().active = &p;
             ws->focusInput();
             ws->tabText(ws->index);
+            if (auto thumb = ws->scrollThumb(n); thumb && x >= n->bounds.right - ws->pad) {
+                ws->scrollDragPane = p.id;
+                bool onThumb = y >= thumb->top && y < thumb->top + thumb->height;
+                ws->thumbGrabOffset = onThumb ? y - thumb->top : thumb->height / 2;
+                if (!onThumb) ws->dragThumb(n, y);
+                InvalidateRect(w, &n->bounds, FALSE);
+                return 0;
+            }
             uint32_t local = ws->hit(n, x, y);
             uint64_t origin = xst_viewport_origin(p.grid);
             p.head = p.anchor = origin + local;
@@ -1884,6 +1911,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 if (xst_word_range(p.grid, local / (p.cols + 1), local % (p.cols + 1), &start, &end)) {
                     p.anchor = origin + start;
                     p.head = origin + end;
+                    if (p.remote) ws->action(Copy);
                 }
                 ws->selecting = false;
             }
@@ -1901,6 +1929,12 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             updateDirectoryHover(w, ws, {x,y}, m == WM_MOUSEMOVE && (wp & MK_CONTROL));
         }
         if (m == WM_MOUSELEAVE) return 0;
+        if (ws->scrollDragPane && !ws->pages.empty()) {
+            auto &page = ws->page();
+            if (page.active->id == ws->scrollDragPane)
+                ws->dragThumb(find(page.root, page.active)->get(), y);
+            return 0;
+        }
         if (ws->divider) {
             Node *n = ws->divider;
             RECT r = n->bounds;
@@ -1924,9 +1958,13 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_LBUTTONUP:
+        if (ws->selecting && !ws->pages.empty() && ws->page().active->remote)
+            ws->action(Copy);
         ReleaseCapture();
         [[fallthrough]];
     case WM_CAPTURECHANGED:
+        if (ws->scrollDragPane) InvalidateRect(w, nullptr, FALSE);
+        ws->scrollDragPane = 0;
         ws->selecting = false;
         ws->divider = nullptr;
         return 0;
@@ -2015,13 +2053,14 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (wp && (lp & ENDSESSION_CLOSEAPP)) PostMessageW(w, WM_CLOSE, 1, 0);
         return 0;
     case WM_CLOSE:
-        if (!wp && !ws->pages.empty() && config.at(L"close-behavior") == L"tray") {
-            if (!hideTerminal(w)) MessageBoxW(w,L"无法创建托盘图标，终端仍保持打开。",L"xst",MB_ICONWARNING);
+        if (!wp && !ws->pages.empty() && config.at(L"close-behavior") == L"tray" && keepLastTerminal(w)) {
+            if (!hideTerminal(w)) showErrorDialog(w,L"xst",L"无法创建托盘图标，终端仍保持打开。");
             return 0;
         }
         break;
     case WM_DESTROY:
         closeHelpWindow(w);
+        RemovePropW(w,trayGroup().c_str());
         std::erase(hiddenTerminals,w);
         if (windows==1) clearTray();
         if (textManager) {
@@ -2103,7 +2142,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     try {
         startWinUI();
     } catch (...) {
-        MessageBoxW(nullptr, L"需要 Windows 10 1809 或更高版本和 x64 Windows App Runtime 2.7。", L"xst", MB_ICONERROR);
+        showErrorDialog(nullptr,L"xst",L"需要 Windows 10 1809 或更高版本和 x64 Windows App Runtime 2.7。");
         return 1;
     }
     config = loadSettings();
@@ -2142,6 +2181,16 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
                 }
             }
             if (handled) continue;
+            if ((name==L"Ctrl+=" || name==L"Ctrl+Shift+=") &&
+                !_wcsicmp(config.at(L"key.larger-font").c_str(),L"Ctrl++")) {
+                SendMessageW(root,WM_COMMAND,100+LargerFont,0);
+                continue;
+            }
+            if (msg.hwnd==root && !ws->pages.empty() && ws->page().active->remote) {
+                auto &pane=*ws->page().active;
+                if (name==L"Ctrl+V") {ws->action(Paste);continue;}
+                if (name==L"Ctrl+C" && pane.anchor!=pane.head) {ws->action(Copy);continue;}
+            }
         }
         if (!wcscmp(cls,L"xst-sidebar-grip")) { DispatchMessageW(&msg); continue; }
         if (winuiMessage(msg)) continue;

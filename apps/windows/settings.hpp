@@ -23,7 +23,7 @@ inline std::string utf8(const std::wstring &s) {
         WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), result.data(), size, nullptr, nullptr);
     return result;
 }
-enum Action { Window, Tab, Horizontal, Vertical, Close, Next, Copy, Paste, Settings, Rename, FindOutput, SaveLayout, RestoreLayout, RemoteHosts, RemoteFiles, SplitLeft, SplitUp, PreviousTab, FirstTab, LastTab = FirstTab + 8, PreviousPane, NextPane, ActionCount };
+enum Action { Window, Tab, Horizontal, Vertical, Close, Next, Copy, Paste, Settings, Rename, FindOutput, SaveLayout, RestoreLayout, RemoteHosts, RemoteFiles, SplitLeft, SplitUp, PreviousTab, FirstTab, LastTab = FirstTab + 8, PreviousPane, NextPane, LargerFont, SmallerFont, ActionCount };
 struct Binding {
     const wchar_t *id, *label, *key;
 };
@@ -55,7 +55,9 @@ static const Binding actions[] = {{L"window", L"新建窗口", L"Ctrl+Shift+N"},
                                   {L"tab-8", L"第 8 个标签", L"Alt+8"},
                                   {L"tab-9", L"最后一个标签", L"Alt+9"},
                                   {L"previous-pane", L"上一个分屏", L"Ctrl+Shift+["},
-                                  {L"next-pane", L"下一个分屏", L"Ctrl+Shift+]"}};
+                                  {L"next-pane", L"下一个分屏", L"Ctrl+Shift+]"},
+                                  {L"larger-font", L"放大字号", L"Ctrl++"},
+                                  {L"smaller-font", L"缩小字号", L"Ctrl+-"}};
 static_assert(sizeof(actions) / sizeof(actions[0]) == ActionCount);
 enum class OptionGroup { Appearance, Palette, Terminal, Shortcuts };
 struct Option {
@@ -167,6 +169,9 @@ inline std::wstring keyName(WPARAM vk) {
         name += L"Alt+";
     if (vk == VK_TAB)
         return name + L"Tab";
+    if (vk == VK_OEM_PLUS) return name + L"=";
+    if (vk == VK_ADD) return name + L"+";
+    if (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) return name + L"-";
     if (vk == VK_OEM_4) return name + L"[";
     if (vk == VK_OEM_6) return name + L"]";
     if (vk == VK_OEM_COMMA)
@@ -220,7 +225,7 @@ inline bool validShortcuts(const Values &values) {
             if (value.rfind(prefix, 0) == 0)
                 value.erase(0, wcslen(prefix));
         }
-        if (value == L"TAB" || value == L"," || value == L"[" || value == L"]" || (value.size() == 1 && iswalnum(value[0]) && value[0] < 128))
+        if (value == L"+" || value == L"=" || value == L"-" || value == L"TAB" || value == L"," || value == L"[" || value == L"]" || (value.size() == 1 && iswalnum(value[0]) && value[0] < 128))
             continue;
         if (value.size() < 2 || value[0] != L'F')
             return false;

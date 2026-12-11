@@ -13,6 +13,7 @@ void startWinUI();
 bool runSshPrompt(const wchar_t *host,const wchar_t *prompt,bool confirm,bool loginPassword,HANDLE parent,
                   std::function<bool(std::wstring_view)> answer);
 void stopWinUI();
+bool fadeDialogOnClose(HWND);
 void prepareInitialFrame(HWND window);
 void previewTerminalOpacity(int percent);
 void previewImageStrength(int percent);
@@ -52,6 +53,7 @@ struct SettingsView {
     virtual void setTheme(bool night) = 0;
     virtual void reveal() = 0;
     virtual bool captureShortcut(WPARAM key) = 0;
+    virtual void confirm(const wchar_t *title,const std::wstring &question,const wchar_t *action,std::function<void()> accepted) = 0;
     virtual bool flush() = 0;
     virtual std::wstring saveError() const = 0;
     virtual void setAppIcon(const std::wstring &value) = 0;

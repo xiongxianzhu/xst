@@ -10,6 +10,12 @@ public static class XstTestWindow {
     [DllImport("user32",SetLastError=true)] public static extern bool GetLayeredWindowAttributes(IntPtr w,out uint color,out byte alpha,out uint flags);
     [StructLayout(LayoutKind.Sequential)] struct IconId { public uint size; public IntPtr window; public uint id; public Guid guid; }
     [DllImport("shell32")] static extern int Shell_NotifyIconGetRect(ref IconId id,out Rect bounds);
+    [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr w,System.Text.StringBuilder value,int capacity);
+    public static string Title(IntPtr w) {
+        var value=new System.Text.StringBuilder(128);
+        GetWindowText(w,value,value.Capacity);
+        return value.ToString();
+    }
     public static bool HasTrayIcon(IntPtr window) {
         var id=new IconId{size=(uint)Marshal.SizeOf(typeof(IconId)),window=window,id=1};
         Rect bounds;return Shell_NotifyIconGetRect(ref id,out bounds)>=0;
@@ -212,6 +218,9 @@ try {
     Invoke-Action 8
     $editor=[XstTestWindow]::Find($app.Id,'xst-editor')
     if ($editor -eq [IntPtr]::Zero) { throw '设置窗口未打开' }
+    if ([XstTestWindow]::Title($handle) -ne 'xst' -or [XstTestWindow]::Title($editor) -ne 'xst 设置') {
+        throw '终端或设置窗口缺少系统可读取的标题'
+    }
     Add-Type -AssemblyName @('UIAutomationClient','UIAutomationTypes')
     $settings=[Windows.Automation.AutomationElement]::FromHandle($editor)
     function Find-Setting($root,[string]$name,$type){
@@ -526,9 +535,11 @@ try {
     if (!$classic.GetCurrentPattern($selection).Current.IsSelected) { throw '重启后未保留经典图标选择' }
     [XstTestWindow]::SendMessage($editor,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
     $beforeTray=Record-Shell 'tray-before'
-    [XstTestWindow]::SendMessage($handle,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
-    $tray=[XstTestWindow]::Find($app.Id,'xst-tray')
-    if (!$tray.ToInt64() -or [XstTestWindow]::IsWindowVisible($handle)) { throw '关闭后未进入托盘' }
+    Invoke-Action 0
+    $extra=[XstTestWindow]::Find($app.Id,'xst-terminal',$handle.ToInt64())
+    if (!$extra.ToInt64()) {throw '未创建同进程的第二个窗口'}
+    [XstTestWindow]::SendMessage($extra,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
+    if ([XstTestWindow]::Find($app.Id,'xst-terminal',$handle.ToInt64()).ToInt64()) {throw '关闭的窗口仍留在进程中'}
     $env:XST_CONFIG_DIR=$runDir
     try { $peer=Start-Process "$OutputDirectory/xst.exe" -WorkingDirectory $runDir -PassThru -WindowStyle Hidden }
     finally { $env:XST_CONFIG_DIR=$previousConfig }
@@ -540,22 +551,23 @@ try {
         }
         if(!$peerWindow.ToInt64()){throw '未找到另一次独立启动的终端'}
         [XstTestWindow]::SendMessage($peerWindow,0x10,[IntPtr]::Zero,[IntPtr]::Zero)|Out-Null
-        $peerTray=[XstTestWindow]::Find($peer.Id,'xst-tray')
-        if(!$peerTray.ToInt64() -or ![XstTestWindow]::HasTrayIcon($tray) -or [XstTestWindow]::HasTrayIcon($peerTray)){
-            throw '两个独立进程未共用一个托盘图标'
+        if (!$peer.WaitForExit(10000)) {throw '其他终端仍在时，独立启动的窗口未退出'}
+        if (![XstTestWindow]::IsWindowVisible($handle)) {throw '关闭其他窗口时影响了剩余窗口'}
+        for ($cycle=0;$cycle -lt 2;$cycle++) {
+            [XstTestWindow]::SendMessage($handle,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
+            $tray=[XstTestWindow]::Find($app.Id,'xst-tray')
+            if (!$tray.ToInt64() -or ![XstTestWindow]::HasTrayIcon($tray) -or [XstTestWindow]::IsWindowVisible($handle)) {
+                throw '最后一个窗口未进入托盘'
+            }
+            [XstTestWindow]::SendMessage($tray,0x8009,[IntPtr]::Zero,[IntPtr]0x400) | Out-Null
+            if (![XstTestWindow]::IsWindowVisible($handle) -or
+                [XstTestWindow]::Find($app.Id,'xst-terminal',$handle.ToInt64()).ToInt64() -or
+                (Record-Shell "tray-after-$cycle")[0] -ne $beforeTray[0]) {
+                throw '托盘未单独恢复最后一个窗口及原会话'
+            }
         }
-        [XstTestWindow]::SendMessage($tray,0x8009,[IntPtr]::Zero,[IntPtr]0x400) | Out-Null
-        for($i=0;$i -lt 50 -and ![XstTestWindow]::IsWindowVisible($peerWindow);$i++){Start-Sleep -Milliseconds 50}
-        if(![XstTestWindow]::IsWindowVisible($peerWindow) -or ![XstTestWindow]::IsWindowVisible($handle) -or (Record-Shell 'tray-after')[0] -ne $beforeTray[0]){
-            throw '点击公共托盘图标未恢复两个终端及原会话'
-        }
-        if(![XstTestWindow]::HasTrayIcon($tray) -or [XstTestWindow]::HasTrayIcon($peerTray)){throw '恢复后公共托盘图标状态错误'}
-        [XstTestWindow]::PostMessage($handle,0x10,[IntPtr]1,[IntPtr]::Zero)|Out-Null
-        if(!$app.WaitForExit(10000)){throw '托盘所有者未退出'}
-        for($i=0;$i -lt 60 -and ![XstTestWindow]::HasTrayIcon($peerTray);$i++){Start-Sleep -Milliseconds 50}
-        if(![XstTestWindow]::HasTrayIcon($peerTray)){throw '所有者退出后剩余终端未接管图标'}
-        [XstTestWindow]::PostMessage($peerWindow,0x10,[IntPtr]1,[IntPtr]::Zero)|Out-Null
-        if(!$peer.WaitForExit(10000)){throw '剩余终端未退出'}
+        [XstTestWindow]::PostMessage($tray,0x800b,[IntPtr]::Zero,[IntPtr]::Zero)|Out-Null
+        if(!$app.WaitForExit(10000)){throw '从托盘退出后进程仍在运行'}
     } finally { if(!$peer.HasExited){$peer.Kill();$peer.WaitForExit()} }
     'Windows 图标与搜索设置、ConPTY、标签、分屏尺寸、关闭与进程回收测试通过'
 } finally {
