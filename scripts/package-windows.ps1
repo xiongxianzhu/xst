@@ -26,5 +26,5 @@ try {
     if ($LASTEXITCODE) { throw 'Windows 安装包生成失败' }
     $installer = Get-Item "build/xst-$version-windows-x64-setup.exe"
     $digest = (Get-FileHash $installer.FullName).Hash.ToLowerInvariant()
-    "$digest  $($installer.Name)" | Set-Content -Encoding ascii "$($installer.FullName).sha256"
+    [IO.File]::WriteAllText("$($installer.FullName).sha256", "$digest  $($installer.Name)`n", [Text.Encoding]::ASCII)
 } finally { Pop-Location }
