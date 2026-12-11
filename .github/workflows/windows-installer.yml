@@ -1,0 +1,40 @@
+name: Publish Windows installer
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  installer:
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release source
+        shell: pwsh
+        run: |
+          $version = ((cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'xst-core').version
+          git diff --exit-code "v$version" HEAD -- apps/windows crates Cargo.toml Cargo.lock assets scripts/windows.ps1 scripts/windows-winui.ps1 scripts/package-windows.ps1 scripts/windows-setup.iss scripts/ChineseSimplified.isl apps/macos/CodexColors.inc
+          if ($LASTEXITCODE) { throw 'Installer sources differ from release tag' }
+          "VERSION=$version" >> $env:GITHUB_ENV
+      - name: Install Windows App Runtime
+        shell: pwsh
+        run: |
+          $file = Join-Path $env:RUNNER_TEMP 'windowsappruntimeinstall.exe'
+          Invoke-WebRequest 'https://aka.ms/windowsappsdk/2.7/2.7.0/windowsappruntimeinstall-x64.exe' -OutFile $file
+          if ((Get-AuthenticodeSignature $file).Status -ne 'Valid') { throw 'Invalid runtime signature' }
+          $install = Start-Process $file -ArgumentList '--quiet' -Wait -PassThru
+          if ($install.ExitCode) { throw "Runtime installer failed ($($install.ExitCode))" }
+      - name: Test and package
+        run: ./scripts/package-windows.ps1
+      - name: Add verified installer to release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $file = "build/xst-$env:VERSION-windows-x64-setup.exe"
+          $hash = (Get-FileHash $file).Hash.ToLowerInvariant()
+          if ((Get-Content "$file.sha256" -Raw).Trim() -ne "$hash  $(Split-Path $file -Leaf)") { throw 'Checksum mismatch' }
+          gh release upload "v$env:VERSION" $file "$file.sha256"
