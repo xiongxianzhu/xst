@@ -9,18 +9,24 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Links {
-    spans: Vec<(usize, usize, CString)>,
+    spans: Vec<(usize, usize, CString, bool)>,
+    hover: Option<usize>,
     cache: HashMap<PathBuf, bool>,
     refreshed: Option<Instant>,
     cwd: Option<PathBuf>,
 }
 impl Links {
-    pub(super) fn at(&self, pos: usize) -> Option<&CStr> {
-        let i = self.spans.partition_point(|s| s.1 <= pos);
+    fn span(&self, pos: usize) -> Option<&(usize, usize, CString, bool)> {
         self.spans
-            .get(i)
+            .get(self.spans.partition_point(|s| s.1 <= pos))
             .filter(|s| s.0 <= pos)
-            .map(|s| s.2.as_c_str())
+    }
+    pub(super) fn underline(&self, pos: usize) -> Option<bool> {
+        let span = self.span(pos)?;
+        Some(span.3 || self.hover.is_some_and(|h| (span.0..span.1).contains(&h)))
+    }
+    pub(super) fn at(&self, pos: usize) -> Option<&CStr> {
+        self.span(pos).map(|s| s.2.as_c_str())
     }
 }
 
@@ -56,15 +62,76 @@ impl Grid {
         }
         links.cwd = cwd.map(Path::to_owned);
         let mut spans = Vec::new();
-        if let Some(cwd) = cwd.filter(|_| !self.alternate) {
+        if cwd.is_some() && !self.alternate {
             let mut word = String::new();
             let mut start = None;
             let mut end = 0;
             let mut quote = None;
             let mut escaped = false;
+            let cursor = self.y + self.offset;
+            let mut logical_start = 0;
+            let mut input_start = None;
+            let mut input_range = 0..0;
+            let mut prompt_ends = Vec::with_capacity(self.rows.len());
+            for y in 0..self.rows.len() {
+                let mut prefix = 0;
+                let mut seen_text = false;
+                let mut marked_input = false;
+                let mut drive_prefix = [0_u8; 3];
+                let wrapped = self.visit_row(y, |x, b, w, style| {
+                    if cfg!(windows) && x < 3 && b.len() == 1 {
+                        drive_prefix[x] = b[0];
+                    }
+                    if b.is_empty() || b == b" " {
+                        return;
+                    }
+                    let end = x + usize::from(w);
+                    // Unmarked Powerline prompts end with a segment separator;
+                    // plain prompts commonly begin with a standalone prompt glyph.
+                    if style.flags & 32 != 0
+                        || matches!(b, [0xee, 0x82, 0xb0..=0xbf])
+                        || (cfg!(windows)
+                            && prefix == 0
+                            && b == b">"
+                            && drive_prefix[0].is_ascii_alphabetic()
+                            && drive_prefix[1..] == *b":\\")
+                        || (!seen_text && matches!(b, b"$" | b"%" | b"#" | b">"))
+                        || b == "❯".as_bytes() && !seen_text
+                    {
+                        prefix = end;
+                    }
+                    marked_input |= style.flags & 128 != 0;
+                    seen_text = true;
+                });
+                prompt_ends.push(prefix);
+                if prefix > 0 {
+                    input_start = Some(y * self.cols + prefix);
+                } else if marked_input && input_start.is_none() {
+                    input_start = Some(logical_start * self.cols);
+                }
+                if !wrapped || y + 1 == self.rows.len() {
+                    if (logical_start..=y).contains(&cursor)
+                        && let Some(left) = input_start
+                    {
+                        input_range = left..(y + 1) * self.cols;
+                    }
+                    logical_start = y + 1;
+                    input_start = None;
+                }
+            }
             let mut finish = |word: &mut String, start: &mut Option<usize>, end| {
                 if let Some(left) = start.take()
-                    && let Some(path) = resolve(word, cwd)
+                    && let Some(base) = {
+                        let y = left / self.cols;
+                        if y < self.offset {
+                            self.history[self.history.len() - self.offset + y]
+                                .cwd
+                                .as_deref()
+                        } else {
+                            self.row_cwds[y - self.offset].as_deref()
+                        }
+                    }
+                    && let Some(path) = resolve(word, base)
                     && *links
                         .cache
                         .entry(path.clone())
@@ -72,12 +139,18 @@ impl Grid {
                     && let Some(text) = path.to_str()
                     && let Ok(target) = CString::new(text)
                 {
-                    spans.push((left, end, target));
+                    spans.push((left, end, target, input_range.contains(&left)));
                 }
                 word.clear();
             };
-            for y in 0..self.rows.len() {
-                let wrapped = self.visit_row(y, |x, data, width, _| {
+            for (y, prefix) in prompt_ends.into_iter().enumerate() {
+                let wrapped = self.visit_row(y, |x, data, width, style| {
+                    if x < prefix || style.flags & 32 != 0 {
+                        finish(&mut word, &mut start, end);
+                        quote = None;
+                        escaped = false;
+                        return;
+                    }
                     let pos = y * self.cols + x;
                     let text = str::from_utf8(data).unwrap_or("");
                     let ch = text.chars().next().unwrap_or(' ');
@@ -114,6 +187,18 @@ impl Grid {
         self.links = links;
     }
 }
+// Capture the directory when PTY output arrives, including offscreen tabs.
+#[unsafe(no_mangle)]
+extern "C" fn xst_output_directory(g: &mut Grid, cwd: *const c_char) {
+    let path = if cwd.is_null() {
+        None
+    } else {
+        unsafe { CStr::from_ptr(cwd) }.to_str().ok().map(Path::new)
+    };
+    if g.output_cwd.as_deref() != path {
+        g.output_cwd = path.map(std::sync::Arc::from);
+    }
+}
 #[unsafe(no_mangle)]
 extern "C" fn xst_directory_links(g: &mut Grid, cwd: *const c_char) {
     let path = if cwd.is_null() {
@@ -133,16 +218,94 @@ extern "C" fn xst_directory_at(g: &Grid, row: u32, col: u32) -> *const c_char {
         .map_or(std::ptr::null(), CStr::as_ptr)
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn xst_directory_hover(g: &mut Grid, row: i32, col: i32) -> bool {
+    let point = (row >= 0 && col >= 0 && (row as usize) < g.rows.len() && (col as usize) < g.cols)
+        .then(|| row as usize * g.cols + col as usize);
+    let range = |p: Option<usize>| {
+        p.and_then(|v| g.links.span(v))
+            .filter(|s| !s.3)
+            .map(|s| (s.0, s.1))
+    };
+    let old = range(g.links.hover);
+    let new = range(point);
+    g.links.hover = point;
+    if old == new {
+        return false;
+    }
+    for (a, b) in [old, new].into_iter().flatten() {
+        let height = g.dirty.len();
+        for row in g
+            .dirty
+            .iter_mut()
+            .take(((b - 1) / g.cols + 1).min(height))
+            .skip(a / g.cols)
+        {
+            *row = true;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn old_listing_keeps_its_directory_after_cd_scroll_and_reflow() {
+        let root = std::env::temp_dir().join(format!("xst-cd-links-{}", std::process::id()));
+        let next = root.join("Downloads");
+        for cwd in [&root, &next] {
+            std::fs::create_dir_all(cwd.join("shared")).unwrap();
+        }
+        let mut g = Grid::new(20, 2);
+        g.output_cwd = Some(root.as_path().into());
+        g.feed(b"shared/\r\n");
+        g.output_cwd = Some(next.as_path().into());
+        g.feed(b"shared/\r\nnext");
+        for width in [20, 5, 16] {
+            g.resize(width, 4);
+            g.scroll(i32::MAX);
+            g.refresh_links(Some(&next));
+            let targets: Vec<_> = g
+                .links
+                .spans
+                .iter()
+                .map(|s| Path::new(s.2.to_str().unwrap()))
+                .collect();
+            assert_eq!(targets, [root.join("shared"), next.join("shared")]);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn prompt_output_and_command_have_distinct_link_behavior() {
+        let cwd = std::env::temp_dir();
+        let mut g = Grid::new(40, 5);
+        g.output_cwd = Some(std::sync::Arc::from(cwd.as_path()));
+        g.feed(b"./ ./\r\n\x1b]133;A\x07~ > \x1b]133;B\x07cd ./");
+        g.refresh_links(Some(&cwd));
+        assert_eq!(g.links.at(40), None);
+        assert_eq!(g.links.underline(0), Some(false));
+        assert_eq!(g.links.underline(3), Some(false));
+        assert_eq!(g.links.underline(47), Some(true));
+        assert!(xst_directory_hover(&mut g, 0, 1));
+        assert_eq!(g.links.underline(0), Some(true));
+        assert_eq!(g.links.underline(3), Some(false));
+        assert!(xst_directory_hover(&mut g, -1, -1));
+        assert_eq!(g.links.underline(0), Some(false));
+        assert_eq!(g.links.underline(47), Some(true));
+        g.output_cwd = Some(std::sync::Arc::from(cwd.as_path()));
+        g.feed(b"\r\n\x1b]133;C\x07");
+        g.refresh_links(Some(&cwd));
+        assert_eq!(g.links.underline(47), Some(false));
+    }
     #[test]
     fn only_existing_directories_link_across_wrapped_cells() {
         let cwd = std::env::temp_dir().join(format!("xst-dir-links-{}", std::process::id()));
         std::fs::create_dir_all(cwd.join("中文 folder")).unwrap();
         std::fs::write(cwd.join("file"), []).unwrap();
         let mut g = Grid::new(8, 8);
+        g.output_cwd = Some(std::sync::Arc::from(cwd.as_path()));
         g.feed("cd '中文 folder' file missing".as_bytes());
         g.refresh_links(Some(&cwd));
         assert_eq!(g.links.spans.len(), 1);

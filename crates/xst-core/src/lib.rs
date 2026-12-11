@@ -79,14 +79,16 @@ enum State {
 const HISTORY_LINES: usize = 50_000;
 const HISTORY_CELLS: usize = 4 * 1024 * 1024;
 // History is immutable. Store glyph bytes once and share the style of consecutive cells.
+type OutputDirectory = Option<std::sync::Arc<std::path::Path>>;
 struct ArchivedRow {
+    cwd: OutputDirectory,
     glyphs: Box<[u8]>,
     styles: Box<[(usize, Style)]>,
     columns: usize,
     wrapped: bool,
 }
 impl ArchivedRow {
-    fn new(cells: &[Cell], wrapped: bool) -> Self {
+    fn new(cells: &[Cell], wrapped: bool, cwd: OutputDirectory) -> Self {
         let mut glyphs = Vec::with_capacity(cells.len());
         let mut styles = Vec::new();
         let mut style = Style::default();
@@ -107,6 +109,7 @@ impl ArchivedRow {
             }
         }
         Self {
+            cwd,
             glyphs: glyphs.into(),
             styles: styles.into(),
             columns: cells.len(),
@@ -168,6 +171,8 @@ struct Search {
     stale: bool,
 }
 pub struct Grid {
+    output_cwd: OutputDirectory,
+    row_cwds: Vec<OutputDirectory>,
     links: directory_links::Links,
     search: Search,
     inactive: Option<Box<Grid>>,
@@ -189,6 +194,7 @@ pub struct Grid {
     state: State,
     control_bytes: Vec<u8>,
     in_prompt: bool,
+    in_input: bool,
     command_started: Option<Instant>,
     completed_command: Duration,
     utf8: Vec<u8>,
@@ -233,6 +239,8 @@ impl Grid {
         let (cols, h) = (dimension(cols), dimension(rows));
         Self {
             search: Search::default(),
+            output_cwd: None,
+            row_cwds: vec![None; h],
             links: directory_links::Links::default(),
             inactive: None,
             alternate: false,
@@ -253,6 +261,7 @@ impl Grid {
             state: State::Ground,
             control_bytes: Vec::new(),
             in_prompt: false,
+            in_input: false,
             command_started: None,
             completed_command: Duration::ZERO,
             utf8: Vec::new(),
@@ -284,6 +293,7 @@ impl Grid {
         }
         swap_fields!(
             rows,
+            row_cwds,
             wrapped,
             paint_cols,
             history,
@@ -311,7 +321,7 @@ impl Grid {
         self.first_edited = 0;
         self.dirty.fill(true);
     }
-    fn archive(&mut self, row: &mut Vec<Cell>, wrapped: bool) {
+    fn archive(&mut self, row: &mut Vec<Cell>, wrapped: bool, cwd: OutputDirectory) {
         self.top_line += 1;
         if self.alternate {
             return;
@@ -322,7 +332,7 @@ impl Grid {
             row.pop();
         }
         self.history_cells += row.len();
-        self.history.push_back(ArchivedRow::new(row, wrapped));
+        self.history.push_back(ArchivedRow::new(row, wrapped, cwd));
         while self.history.len() > HISTORY_LINES || self.history_cells > HISTORY_CELLS {
             self.history_cells -= self.history.pop_front().unwrap().columns;
         }
@@ -369,6 +379,8 @@ impl Grid {
         let mut wraps = Vec::new();
         let mut extents = Vec::new();
         let mut row = Vec::with_capacity(width);
+        let mut directories = Vec::new();
+        let mut row_cwd = None;
         let old_history = mem::take(&mut self.history);
         let oldest = self.top_line - old_history.len() as u64;
         let anchor = old_history.len() - self.offset;
@@ -389,8 +401,11 @@ impl Grid {
             archived.decode(|mut cell| {
                 let span = usize::from(cell.width).min(width);
                 if row.len() + span > width {
-                    self.archive(&mut row, true);
+                    self.archive(&mut row, true, row_cwd.take());
                     row.clear();
+                }
+                if row.is_empty() {
+                    row_cwd = archived.cwd.clone();
                 }
                 cell.width = span as u8;
                 let style = cell.style;
@@ -403,7 +418,7 @@ impl Grid {
                 }
             });
             if !archived.wrapped {
-                self.archive(&mut row, false);
+                self.archive(&mut row, false, row_cwd.take());
                 row.clear();
             }
         }
@@ -431,6 +446,7 @@ impl Grid {
                 }
                 let span = usize::from(cell.width).min(width);
                 if row.len() + span > width {
+                    directories.push(row_cwd.take());
                     extents.push(row.len());
                     row.resize(width, blank.clone());
                     rows.push(mem::replace(&mut row, Vec::with_capacity(width)));
@@ -441,6 +457,9 @@ impl Grid {
                 }
                 if y == self.saved.1 && (x..x + span).contains(&self.saved.0) {
                     saved = (row.len() + self.saved.0 - x, rows.len());
+                }
+                if row.is_empty() {
+                    row_cwd = self.row_cwds[y].clone();
                 }
                 cell.width = span as u8;
                 let style = cell.style;
@@ -459,12 +478,14 @@ impl Grid {
                 saved = (row.len().min(width - 1), rows.len());
             }
             if !self.wrapped[y] || y + 1 == self.wrapped.len() {
+                directories.push(row_cwd.take());
                 extents.push(row.len());
                 row.resize(width, blank.clone());
                 rows.push(mem::replace(&mut row, Vec::with_capacity(width)));
                 wraps.push(false);
             }
         }
+        self.row_cwds = directories;
         self.rows = rows;
         self.wrapped = wraps;
         self.paint_cols = extents;
@@ -489,6 +510,7 @@ impl Grid {
             h.saturating_sub(self.rows.len()).min(self.history.len())
         };
         if pull > 0 {
+            let mut directories = Vec::with_capacity(h);
             let mut restored = Vec::with_capacity(h);
             let mut extents = Vec::with_capacity(h);
             let mut wraps = Vec::with_capacity(h);
@@ -506,11 +528,14 @@ impl Grid {
                         });
                     }
                 });
+                directories.push(archived.cwd);
                 extents.push(cells.len());
                 wraps.push(archived.wrapped);
                 cells.resize(w, Cell::blank(Style::default()));
                 restored.push(cells);
             }
+            directories.append(&mut self.row_cwds);
+            self.row_cwds = directories;
             restored.append(&mut self.rows);
             wraps.append(&mut self.wrapped);
             extents.append(&mut self.paint_cols);
@@ -525,8 +550,11 @@ impl Grid {
         let skip = (self.y + 1).saturating_sub(h);
         for i in 0..skip {
             let mut row = mem::take(&mut self.rows[i]);
-            self.archive(&mut row, self.wrapped[i]);
+            let cwd = self.row_cwds[i].take();
+            self.archive(&mut row, self.wrapped[i], cwd);
         }
+        self.row_cwds.drain(..skip);
+        self.row_cwds.resize(h, None);
         self.rows.drain(..skip);
         self.paint_cols.drain(..skip);
         self.paint_cols.resize(h, 0);
@@ -630,7 +658,8 @@ impl Grid {
         if full {
             for i in 0..count {
                 let mut row = mem::take(&mut self.rows[i]);
-                self.archive(&mut row, self.wrapped[i]);
+                let cwd = self.row_cwds[i].take();
+                self.archive(&mut row, self.wrapped[i], cwd);
                 row.resize(self.cols, Cell::blank(self.style));
                 self.rows[i] = row;
             }
@@ -640,10 +669,12 @@ impl Grid {
         }
         let range = first..=last;
         if up {
+            self.row_cwds[range.clone()].rotate_left(count);
             self.rows[range.clone()].rotate_left(count);
             self.wrapped[range.clone()].rotate_left(count);
             self.paint_cols[range.clone()].rotate_left(count);
         } else {
+            self.row_cwds[range.clone()].rotate_right(count);
             self.rows[range.clone()].rotate_right(count);
             self.wrapped[range.clone()].rotate_right(count);
             self.paint_cols[range.clone()].rotate_right(count);
@@ -662,6 +693,7 @@ impl Grid {
                 self.x = 0;
                 self.lf(true);
             }
+            self.row_cwds[self.y].clone_from(&self.output_cwd);
             let count = bytes.len().min(self.cols - self.x);
             let end = self.x + count;
             let row = &mut self.rows[self.y];
@@ -680,7 +712,14 @@ impl Grid {
                     text: Glyph::Inline([byte, 0, 0, 0], 1),
                     width: 1,
                     style: Style {
-                        flags: self.style.flags | if self.in_prompt { 32 } else { 0 },
+                        flags: self.style.flags
+                            | if self.in_prompt {
+                                32
+                            } else if self.in_input {
+                                128
+                            } else {
+                                0
+                            },
                         ..self.style
                     },
                 };
@@ -727,12 +766,20 @@ impl Grid {
         if self.x + w > self.cols {
             return;
         }
+        self.row_cwds[self.y].clone_from(&self.output_cwd);
         self.clear(self.y, self.x, self.x + w);
         self.rows[self.y][self.x] = Cell {
             text: Glyph::scalar(c),
             width: w as u8,
             style: Style {
-                flags: self.style.flags | if self.in_prompt { 32 } else { 0 },
+                flags: self.style.flags
+                    | if self.in_prompt {
+                        32
+                    } else if self.in_input {
+                        128
+                    } else {
+                        0
+                    },
                 ..self.style
             },
         };
@@ -1131,19 +1178,25 @@ impl Grid {
         match self.control_bytes.as_slice() {
             b"133;C" | b"133;C;" => {
                 self.in_prompt = false;
+                self.in_input = false;
                 self.command_started = Some(Instant::now());
             }
             b"133;D" | b"133;D;" => {
                 self.in_prompt = false;
+                self.in_input = false;
                 if let Some(start) = self.command_started.take() {
                     self.completed_command = self.completed_command.max(start.elapsed());
                 }
             }
             b"133;A" | b"133;A;" => {
                 self.command_started = None;
-                self.in_prompt = cfg!(windows);
+                self.in_prompt = true;
+                self.in_input = false;
             }
-            b"133;B" | b"133;B;" => self.in_prompt = false,
+            b"133;B" | b"133;B;" => {
+                self.in_prompt = false;
+                self.in_input = true;
+            }
             _ => {}
         }
     }
@@ -1405,8 +1458,8 @@ mod abi {
             if x < powerline_end || (powerline_end != 0 && style.bg != DEFAULT) {
                 style.flags |= 32;
             }
-            if g.links.at(y * g.cols + x).is_some() {
-                style.flags |= 64 | 2;
+            if let Some(underline) = g.links.underline(y * g.cols + x) {
+                style.flags = (style.flags & !2) | 64 | if underline { 2 } else { 0 };
             }
             let pos = start + x as u64;
             while index < hits.len() && hits[index].1 <= pos {

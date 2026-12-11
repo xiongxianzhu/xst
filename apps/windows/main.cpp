@@ -139,9 +139,12 @@ struct Pane {
     enum { Text, Escape, Osc, OscEscape } stream = Text;
     std::string osc;
     bool truncated = false;
-    void receiveTitle(const std::string &bytes) {
+    template<class BeforeDirectoryChange>
+    void receiveTitle(const std::string &bytes, BeforeDirectoryChange beforeChange) {
         if (remote) return;
+        size_t consumed = 0;
         for (unsigned char c : bytes) {
+            ++consumed;
             if (stream == Text) {
                 if (c == 27)
                     stream = Escape;
@@ -173,7 +176,10 @@ struct Pane {
                         if (prefix == 4 || shellLocation) {
                             if (name.size() > 2 && name.front() == L'"' && name.back() == L'"')
                                 name = name.substr(1, name.size() - 2);
-                            if (std::filesystem::path(name).is_absolute()) directory = name;
+                            if (name != directory && std::filesystem::path(name).is_absolute()) {
+                                beforeChange(consumed);
+                                directory = name;
+                            }
                             auto leaf = std::filesystem::path(name).filename().wstring();
                             if (!leaf.empty())
                                 name = leaf;
@@ -1032,10 +1038,18 @@ struct Workspace {
         bool alive = p.session.poll(bytes);
         if (hasOutput) *hasOutput = !bytes.empty();
         if (!bytes.empty()) {
-            if (xst_feed(p.grid, reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()) && !preserveSelection)
-                p.head = p.anchor = 0;
+            size_t first = 0;
+            auto feedThrough = [&](size_t end) {
+                if (end == first) return;
+                auto cwd = utf8(p.directory);
+                xst_output_directory(p.grid, p.remote ? nullptr : cwd.c_str());
+                if (xst_feed(p.grid, reinterpret_cast<const uint8_t *>(bytes.data()+first), end-first) && !preserveSelection)
+                    p.head = p.anchor = 0;
+                first = end;
+            };
+            p.receiveTitle(bytes, feedThrough);
+            feedThrough(bytes.size());
             xst_reply(p.grid, &p, reply);
-            p.receiveTitle(bytes);
             if (!p.remote) xst_prompt_line(p.grid, &p, promptTitle);
         }
         return alive;
@@ -1600,6 +1614,15 @@ static void updateSettingsHotkey(HWND window) {
         RegisterHotKey(window,SettingsHotkey,MOD_CONTROL | MOD_NOREPEAT,VK_OEM_COMMA);
 }
 static int windows = 0;
+static void updateDirectoryHover(HWND window, Workspace *ws, POINT point, bool ctrl) {
+    if (ws->pages.empty()) return;
+    visit(ws->page().root.get(), [&](Node *n) {
+        int px = point.x - n->bounds.left - ws->pad, py = point.y - n->bounds.top - ws->pad;
+        bool over = ctrl && inside(n->bounds,point.x,point.y) && px >= 0 && py >= 0;
+        if (xst_directory_hover(n->pane->grid, over ? py/ws->ch : -1, over ? px/ws->cw : -1))
+            InvalidateRect(window,&n->bounds,FALSE);
+    });
+}
 static const char *directoryAtPoint(Workspace *ws, Node *n, POINT pt) {
     if (!n || !n->pane || n->pane->remote) return nullptr;
     int x = pt.x - n->bounds.left - ws->pad, y = pt.y - n->bounds.top - ws->pad;
@@ -1804,12 +1827,14 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_KILLFOCUS:
         UnregisterHotKey(w,SettingsHotkey);
+        updateDirectoryHover(w, ws, {}, false);
         InvalidateRect(w, nullptr, FALSE);
         return 0;
     case WM_SETCURSOR: {
         if (LOWORD(lp) != HTCLIENT || ws->pages.empty()) break;
         POINT pt;
         if (!GetCursorPos(&pt) || !ScreenToClient(w, &pt)) break;
+        updateDirectoryHover(w, ws, pt, (GetKeyState(VK_CONTROL) & 0x8000) != 0);
         auto hit = ws->divider ? ws->divider : at(ws->page().root.get(), pt.x, pt.y);
         if ((GetKeyState(VK_CONTROL) & 0x8000) && directoryAtPoint(ws,hit,pt)) {
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
@@ -1866,7 +1891,16 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         InvalidateRect(w, nullptr, FALSE);
         return 0;
     }
-    case WM_MOUSEMOVE:
+    case WM_MOUSELEAVE:
+    case WM_MOUSEMOVE: {
+        if (!ws->pages.empty()) {
+            if (m == WM_MOUSEMOVE) {
+                TRACKMOUSEEVENT track{sizeof(TRACKMOUSEEVENT), TME_LEAVE, w, 0};
+                TrackMouseEvent(&track);
+            }
+            updateDirectoryHover(w, ws, {x,y}, m == WM_MOUSEMOVE && (wp & MK_CONTROL));
+        }
+        if (m == WM_MOUSELEAVE) return 0;
         if (ws->divider) {
             Node *n = ws->divider;
             RECT r = n->bounds;
@@ -1888,6 +1922,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             InvalidateRect(w, nullptr, FALSE);
         }
         return 0;
+    }
     case WM_LBUTTONUP:
         ReleaseCapture();
         [[fallthrough]];

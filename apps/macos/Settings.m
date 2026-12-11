@@ -67,6 +67,25 @@ static NSString *const MesloDownload =
 }
 @end
 
+@interface SidebarDivider : NSView
+@property(nonatomic, copy) void (^resizeSidebar)(CGFloat);
+@end
+@implementation SidebarDivider {
+    CGFloat _grabOffset;
+}
+- (void)resetCursorRects {
+    [super resetCursorRects];
+    [self addCursorRect:self.bounds cursor:NSCursor.resizeLeftRightCursor];
+}
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (void)mouseDown:(NSEvent *)event {
+    _grabOffset = event.locationInWindow.x - NSMidX(self.frame);
+}
+- (void)mouseDragged:(NSEvent *)event {
+    self.resizeSidebar(event.locationInWindow.x - _grabOffset);
+}
+@end
+
 @interface SettingsWindow : XSTWindow
 @property(nonatomic, weak) NSTextField *hexField;
 @property(nonatomic, weak) NSSearchField *settingsSearch;
@@ -276,6 +295,9 @@ static NSString *const MesloDownload =
     NSMutableArray<NSBox *> *_groupSurfaces;
     NSMutableIndexSet *_loadedPages;
     NSStackView *_navigation;
+    NSView *_rail;
+    SidebarDivider *_divider;
+    CGFloat _preferredSidebarWidth;
     NSMutableArray<NSView *> *_pages;
     NSView *_canvas;
     NSScrollView *_scroll;
@@ -314,9 +336,9 @@ static NSString *const MesloDownload =
     button.tag = _pages.count;
     button.wantsLayer = YES;
     button.layer.cornerRadius = 6;
-    [button.widthAnchor constraintEqualToConstant:150].active = YES;
     [button.heightAnchor constraintEqualToConstant:36].active = YES;
     [_navigation addArrangedSubview:button];
+    [button.widthAnchor constraintEqualToAnchor:_navigation.widthAnchor].active = YES;
     [_navButtons addObject:button];
     NSView *page = [NSView new];
     page.frame = _canvas.bounds;
@@ -456,7 +478,7 @@ static NSControl *FocusableSetting(NSView *view) {
     _searchIndex = [NSMutableArray array];
     _settingsSearch = [[NSSearchField alloc] initWithFrame:NSMakeRect(12, NSHeight(rail.bounds) - 98, 150, 24)];
     _settingsSearch.focusRingType = NSFocusRingTypeNone;
-    _settingsSearch.autoresizingMask = NSViewMinYMargin;
+    _settingsSearch.autoresizingMask = NSViewMinYMargin | NSViewWidthSizable;
     _settingsSearch.placeholderString = XText(@"搜索设置", @"Search settings");
     [_settingsSearch setAccessibilityLabel:_settingsSearch.placeholderString];
     _settingsSearch.delegate = self;
@@ -559,7 +581,19 @@ static NSControl *FocusableSetting(NSView *view) {
     [_scroll.contentView scrollToPoint:NSZeroPoint];
     [_scroll reflectScrolledClipView:_scroll.contentView];
 }
+- (CGFloat)constrainedSidebarWidth:(CGFloat)width {
+    CGFloat maximum = MAX(144, MIN(300, NSWidth(self.window.contentView.bounds) - 310));
+    return MAX(144, MIN(maximum, round(width)));
+}
 - (void)resizeDocument:(NSNotification *)notification {
+    NSSize size = self.window.contentView.bounds.size;
+    CGFloat width = [self constrainedSidebarWidth:_preferredSidebarWidth];
+    _rail.frame = NSMakeRect(0, 0, width, size.height);
+    _scroll.frame = NSMakeRect(width, 30, size.width - width, size.height - 30);
+    _resultsScroll.frame = NSInsetRect(_scroll.frame, 20, 16);
+    _status.frame = NSMakeRect(width + 18, 3, size.width - width - 36, 30);
+    _divider.frame = NSMakeRect(width - 8, 0, 16, size.height);
+
     NSSize viewport = _scroll.contentSize;
     [_canvas setFrameSize:NSMakeSize(viewport.width, NSHeight(_canvas.frame))];
     [self.window.contentView layoutSubtreeIfNeeded];
@@ -724,10 +758,14 @@ static NSControl *FocusableSetting(NSView *view) {
 - (void)row:(NSString *)label view:(NSView *)v {
     NSTextField *l = [NSTextField labelWithString:label];
     l.font = [NSFont systemFontOfSize:13 weight:NSFontWeightRegular];
-    [l.widthAnchor constraintEqualToConstant:128].active = YES;
-    NSStackView *row = [NSStackView stackViewWithViews:@[ l, v ]];
+    NSLayoutConstraint *labelWidth = [l.widthAnchor constraintEqualToConstant:128];
+    labelWidth.priority = NSLayoutPriorityDefaultHigh;
+    labelWidth.active = label.length > 0;
+    l.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSStackView *row = [NSStackView stackViewWithViews:label.length ? @[l, v] : @[v]];
     row.spacing = 8;
     [_content addArrangedSubview:row];
+    [row.widthAnchor constraintLessThanOrEqualToAnchor:_content.widthAnchor].active = YES;
     [row.heightAnchor constraintGreaterThanOrEqualToConstant:34].active = YES;
     if (label.length && [v isKindOfClass:NSControl.class])
         [v setAccessibilityLabel:label];
@@ -1037,7 +1075,9 @@ static NSControl *FocusableSetting(NSView *view) {
     _fonts = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     [self bind:_fonts key:@"font.family"];
     [self row:XText(@"等宽字体", @"Font family") view:_fonts];
-    [_fonts.widthAnchor constraintEqualToConstant:275].active = YES;
+    NSLayoutConstraint *fontWidth = [_fonts.widthAnchor constraintEqualToConstant:275];
+    fontWidth.priority = NSLayoutPriorityDefaultHigh - 1;
+    fontWidth.active = YES;
     [self selectFont];
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(reloadFonts:)
@@ -1287,6 +1327,8 @@ static NSControl *FocusableSetting(NSView *view) {
     _pages = [NSMutableArray array];
     _navButtons = [NSMutableArray array];
     NSView *rail = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 174, 560)];
+    _rail = rail;
+    _preferredSidebarWidth = NSWidth(rail.frame);
     rail.autoresizingMask = NSViewHeightSizable;
     [w.contentView addSubview:rail];
     _sidebarLogo = [NSImageView new];
@@ -1308,7 +1350,8 @@ static NSControl *FocusableSetting(NSView *view) {
     [rail addSubview:_navigation];
     [NSLayoutConstraint activateConstraints:@[
         [_navigation.topAnchor constraintEqualToAnchor:rail.topAnchor constant:111],
-        [_navigation.leadingAnchor constraintEqualToAnchor:rail.leadingAnchor constant:12]
+        [_navigation.leadingAnchor constraintEqualToAnchor:rail.leadingAnchor constant:12],
+        [_navigation.trailingAnchor constraintEqualToAnchor:rail.trailingAnchor constant:-12]
     ]];
     _scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(174, 30, 602, 530)];
     _scroll.autoresizingMask = NSViewHeightSizable | NSViewWidthSizable;
@@ -1337,6 +1380,15 @@ static NSControl *FocusableSetting(NSView *view) {
     _status.autoresizingMask = NSViewWidthSizable;
     _status.textColor = NSColor.systemRedColor;
     [w.contentView addSubview:_status];
+    _divider = [SidebarDivider new];
+    __weak Settings *weakPanel = self;
+    _divider.resizeSidebar = ^(CGFloat width) {
+        Settings *panel = weakPanel;
+        if (!panel) return;
+        panel->_preferredSidebarWidth = [panel constrainedSidebarWidth:width];
+        [panel resizeDocument:nil];
+    };
+    [w.contentView addSubview:_divider];
     [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:0 context:&SettingsAppearanceContext];
     self.selectedPage = page >= SettingsPageAppearance && page < SettingsPageCount ? page : SettingsPageAppearance;
     return self;

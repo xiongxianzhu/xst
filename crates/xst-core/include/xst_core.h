@@ -7,6 +7,8 @@ extern "C" {
 #endif
 typedef struct Grid Grid;
 enum { XST_DIRECTORY_LINK = 64 };
+bool xst_directory_hover(Grid *, int32_t row, int32_t col);
+void xst_output_directory(Grid *, const char *cwd);
 void xst_directory_links(Grid *, const char *cwd);
 /* Borrowed until the next refresh. NULL outside a directory link. */
 const char *xst_directory_at(const Grid *, uint32_t row, uint32_t col);

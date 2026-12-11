@@ -218,7 +218,7 @@ typedef struct {
         return nil;
     [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
     [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingActiveInKeyWindow |
-        NSTrackingInVisibleRect | NSTrackingCursorUpdate | NSTrackingMouseMoved owner:self userInfo:nil]];
+        NSTrackingInVisibleRect | NSTrackingMouseEnteredAndExited | NSTrackingCursorUpdate | NSTrackingMouseMoved owner:self userInfo:nil]];
     _config = cfg;
     _session = session;
     _cols = 80;
@@ -301,9 +301,20 @@ typedef struct {
     return link ? [NSString stringWithUTF8String:link] : nil;
 }
 - (void)updateDirectoryCursor:(NSEventModifierFlags)flags {
-    BOOL hand = (flags & NSEventModifierFlagCommand) && [self directoryAtWindowPoint:self.window.mouseLocationOutsideOfEventStream];
+    NSPoint point = [self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
+    BOOL command = self.window.keyWindow && (flags & NSEventModifierFlagCommand);
+    if (_cw > 0 && _ch > 0 && xst_directory_hover(_grid,
+            command ? floor((NSHeight(self.bounds)-Pad-point.y)/_ch) : -1,
+            command ? floor((point.x-Pad)/_cw) : -1)) {
+        [_renderer setNeedsDisplay:YES];
+    }
+    BOOL hand = command && [self directoryAtWindowPoint:self.window.mouseLocationOutsideOfEventStream];
     [(hand ? NSCursor.pointingHandCursor : NSCursor.IBeamCursor) set];
 }
+- (void)mouseExited:(NSEvent *)event {
+    if (xst_directory_hover(_grid, -1, -1)) [_renderer setNeedsDisplay:YES];
+}
+- (void)mouseEntered:(NSEvent *)event { [self updateDirectoryCursor:event.modifierFlags]; }
 - (void)cursorUpdate:(NSEvent *)event { [self updateDirectoryCursor:event.modifierFlags]; }
 - (void)mouseMoved:(NSEvent *)event { [self updateDirectoryCursor:event.modifierFlags]; }
 - (void)mouseDown:(NSEvent *)event {
@@ -667,7 +678,10 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
     }
 }
 - (void)focusChanged:(NSNotification *)n {
-    if (!self.window.keyWindow) [self endSelectionDrag];
+    if (!self.window.keyWindow) {
+        [self endSelectionDrag];
+        if (xst_directory_hover(_grid, -1, -1)) [_renderer setNeedsDisplay:YES];
+    }
     [NSObject cancelPreviousPerformRequestsWithTarget:self
                                              selector:@selector(releaseInactiveStorage)
                                                object:nil];
@@ -916,6 +930,8 @@ static void Reply(void *ctx, const uint8_t *p, size_t n) {
 }
 - (void)consume:(NSData *)data {
     NSString *selected = !_selecting && _anchor != _head ? self.selectionText : nil;
+    NSString *cwd = _session.remoteHost || _session.foregroundSSH ? nil : (_session.workingDirectory ?: _session.initialDirectory);
+    xst_output_directory(_grid, cwd.UTF8String);
     BOOL scrolled = xst_feed(_grid, data.bytes, data.length);
     NSTimeInterval duration = xst_take_command_duration(_grid);
     if (duration > 0 && _commandFinished) _commandFinished(duration);
@@ -977,7 +993,7 @@ static NSArray<NSColor *> *ExtendedPalette(void) {
     if (!selected && !match && !n && s.bg == UINT32_MAX && !(s.flags & 6))
         return;
     BOOL bold = (s.flags & 1) != 0;
-    if (!selected && !match && width == 1 && s.bg == UINT32_MAX && !(s.flags & 6) &&
+    if (!selected && !match && width == 1 && s.bg == UINT32_MAX && !(s.flags & (6 | XST_DIRECTORY_LINK)) &&
         n == 1 && *p >= 32 && *p <= 126 && _ascii[bold][*p - 32] && _asciiRight[bold][*p - 32] <= _cw) {
         if (_run->count && (_run->count == ASCIIRunCapacity || _run->foreground != s.fg ||
                             _run->bold != bold || x != _run->first + _run->count))
