@@ -224,6 +224,7 @@ static void settingsUpdateChecks(void) {
 @interface Terminal (ClipboardChecks)
 - (BOOL)bracketedPasteEnabled;
 - (uint64_t)boundaryAtPoint:(NSPoint)point;
+- (BOOL)insertFilePathsFromBoard:(NSPasteboard *)board;
 - (void)pasteFromBoard:(NSPasteboard *)board;
 - (void)copyToBoard:(NSPasteboard *)board;
 @end
@@ -369,6 +370,17 @@ static void shellTest(NSString *path, Config *config, NSURL *dir) {
                       return [readFile(dest) isEqual:@"第一行\n\nlast"];
                   }),
           @"多行剪贴板保留空行");
+    [board clearContents];
+    NSString *odd = [file stringByAppendingString:@". 中文'$(x)\\a"];
+    [board writeObjects:@[[NSURL fileURLWithPath:odd], dir]];
+    NSString *dropResult = [file stringByAppendingString:@".drop"];
+    committed(term, [NSString stringWithFormat:@" printf '%%s\\n' > '%@' ", dropResult]);
+    check([term insertFilePathsFromBoard:board], @"接受多项文件路径拖放");
+    pump(.1);
+    check(!readFile(dropResult), @"拖入路径后等待回车");
+    returnKey(term);
+    NSString *arguments = [NSString stringWithFormat:@"%@\n%@\n", odd, dir.path];
+    check(waitFor(6, ^BOOL { return [readFile(dropResult) isEqual:arguments]; }), @"文件与目录路径作为独立参数传递");
     [board releaseGlobally];
     committed(term, @" sleep 20");
     returnKey(term);

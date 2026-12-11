@@ -29,6 +29,9 @@ struct FileListEntry {
     uint64_t size;
 };
 struct RemoteFileSurface {
+    std::function<void(const std::wstring &, const std::vector<std::wstring> &)> uploadDrop;
+    using ExportReady = std::function<void(bool)>;
+    std::function<void(const std::string &, const std::wstring &, ExportReady)> downloadDrop;
     virtual ~RemoteFileSurface() = default;
     virtual HWND handle() const = 0;
     virtual int selection() const = 0;

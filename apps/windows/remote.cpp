@@ -241,16 +241,18 @@ namespace {
 constexpr UINT FileResultReady = WM_APP + 74;
 constexpr wchar_t FileWindowProperty[] = L"xst.remote.files";
 using Entry = FileListEntry;
-enum class Operation { List, Upload, Download, Rename, Remove, MakeDirectory };
+enum class Operation { List, Upload, Download, Export, Rename, Remove, MakeDirectory };
 struct Request {
     Operation op = Operation::List;
     std::string directory = ".", source, destination;
+    std::vector<std::wstring> droppedPaths{};
 };
 struct Result {
     std::vector<Entry> entries;
     std::string directory;
     std::wstring status;
     bool refreshNeeded = false;
+    bool transferred = false;
 };
 std::string takeString(char *value) {
     std::unique_ptr<char, decltype(&xst_sftp_free_string)> owned(value, xst_sftp_free_string);
@@ -306,8 +308,14 @@ class FileWorker : public std::enable_shared_from_this<FileWorker> {
             error=xst_sftp_mkdir(client,dst);
             break;
         case Operation::Upload:
-            error = xst_sftp_upload(client, src, dst);
+            if (request.droppedPaths.empty()) error = xst_sftp_upload(client, src, dst);
+            else for (const auto &local : request.droppedPaths) {
+                auto name = utf8(fs::path(local).filename().wstring());
+                error = xst_sftp_upload(client, utf8(local).c_str(), join(request.destination,name).c_str());
+                if (error) break;
+            }
             break;
+        case Operation::Export:
         case Operation::Download:
             error = xst_sftp_download(client, src, dst);
             break;
@@ -320,7 +328,12 @@ class FileWorker : public std::enable_shared_from_this<FileWorker> {
         }
         if (error) {
             result.status = L"操作失败：" + display(takeString(error));
-            result.refreshNeeded = request.op!=Operation::MakeDirectory;
+            result.refreshNeeded = request.op!=Operation::MakeDirectory && request.op!=Operation::Export;
+            return result;
+        }
+        result.transferred = true;
+        if (request.op == Operation::Export) {
+            result.status = L"已准备好拖出项目。";
             return result;
         }
         char *resolved = nullptr;
@@ -358,7 +371,7 @@ class FileWorker : public std::enable_shared_from_this<FileWorker> {
                 pending.reset();
             }
             auto result = execute(client, next);
-            if (client && result.directory.empty()) {
+            if (client && result.directory.empty() && !result.transferred) {
                 xst_sftp_close(client);
                 client = nullptr;
             }
@@ -448,6 +461,7 @@ struct FilesView {
     std::string directory;
     bool busy = false;
 
+    RemoteFileSurface::ExportReady exportReady;
     const Entry *selection() const {
         int i = surface->selection();
         return i >= 0 && size_t(i) < entries.size() ? &entries[i] : nullptr;
@@ -478,6 +492,7 @@ struct FilesView {
         busy = false;
         controls();
         surface->setStatus(result->status.c_str());
+        if (auto ready = std::exchange(exportReady, {})) ready(result->transferred);
     }
     void openSelection() {
         if (auto item = selection(); item && !busy && (item->kind == 2 || item->kind == 3))
@@ -582,6 +597,7 @@ LRESULT CALLBACK filesProc(HWND w,UINT m,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR 
         RemoveWindowSubclass(w,filesProc,1);
         RemovePropW(w,FileWindowProperty);
         view->worker->detach();
+        if (auto ready = std::exchange(view->exportReady, {})) ready(false);
         {
             auto result=DefSubclassProc(w,m,wp,lp);
             delete view;
@@ -606,6 +622,19 @@ void showRemoteFiles(HWND owner,const RemoteHost &host,std::function<void()> int
         }
         SetPropW(w,FileWindowProperty,reinterpret_cast<HANDLE>(1));
         auto live=view.release();
+        live->surface->uploadDrop = [live](const std::wstring &directory, const std::vector<std::wstring> &paths) {
+            if (live->busy || paths.empty() || directory.empty()) return;
+            for (const auto &path : paths) {
+                if (fs::path(path).filename().empty()) { live->surface->setStatus(L"请选择有名称的文件或目录。"); return; }
+            }
+            live->submit({Operation::Upload,live->directory,{},utf8(directory),paths},L"正在上传…");
+        };
+        live->surface->downloadDrop = [live](const std::string &remote,const std::wstring &local,RemoteFileSurface::ExportReady ready) {
+            auto name = remote.substr(remote.find_last_of('/') + 1);
+            if (live->busy || !localName(display(name))) { ready(false); return; }
+            live->exportReady = std::move(ready);
+            live->submit({Operation::Export,live->directory,remote,utf8(local)},L"正在准备拖出的项目…");
+        };
         live->submit({},L"正在连接 SFTP…");
         live->surface->show();
     } catch (...) { MessageBoxW(owner,L"无法创建远程文件窗口。",L"远程文件",MB_ICONERROR); }

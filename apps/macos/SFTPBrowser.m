@@ -33,7 +33,7 @@ static NSString *TakeError(char *error) {
 }
 typedef char *(^SFTPAction)(XSftp *);
 
-@interface SFTPBrowser () <NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate>
+@interface SFTPBrowser () <NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate, NSFilePromiseProviderDelegate>
 @end
 @implementation SFTPBrowser {
     NSString *_host, *_identityFile, *_controlPath, *_directory;
@@ -124,6 +124,8 @@ typedef char *(^SFTPAction)(XSftp *);
     _table = [NSTableView new];
     _table.delegate = self;
     _table.dataSource = self;
+    [_table registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    [_table setDraggingSourceOperationMask:NSDragOperationCopy forLocal:NO];
     _table.target = self;
     _table.doubleAction = @selector(openItem:);
     _table.rowHeight = 26;
@@ -340,17 +342,77 @@ typedef char *(^SFTPAction)(XSftp *);
     panel.prompt = XText(@"上传", @"Upload");
     [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
         if (response != NSModalResponseOK) return;
-        NSURL *local = panel.URL;
-        if (!ValidItemName(local.lastPathComponent)) {
-            [self message:XText(@"请选择有名称的文件或文件夹。", @"Choose a named file or directory.") error:YES];
-            return;
-        }
-        NSString *remote = [self->_directory stringByAppendingPathComponent:local.lastPathComponent];
-        [self runAt:self->_directory progress:XText(@"正在上传…", @"Uploading…")
-             success:XText(@"上传完成", @"Upload complete") reload:YES action:^char *(XSftp *s) {
-            return xst_sftp_upload(s, local.fileSystemRepresentation, remote.UTF8String);
-        }];
+        [self uploadURLs:panel.URLs toDirectory:self->_directory];
     }];
+}
+- (BOOL)uploadURLs:(NSArray<NSURL *> *)urls toDirectory:(NSString *)directory {
+    if (_busy || !directory.length || !urls.count) return NO;
+    for (NSURL *url in urls) {
+        if (!url.isFileURL || !ValidItemName(url.lastPathComponent)) return NO;
+    }
+    [self runAt:_directory progress:XText(@"正在上传…", @"Uploading…") success:XText(@"上传完成", @"Upload complete")
+         reload:YES action:^char *(XSftp *s) {
+        for (NSURL *local in urls) {
+            NSString *remote = [directory stringByAppendingPathComponent:local.lastPathComponent];
+            char *error = xst_sftp_upload(s, local.fileSystemRepresentation, remote.UTF8String);
+            if (error) return error;
+        }
+        return NULL;
+    }];
+    return YES;
+}
+- (NSDragOperation)tableView:(NSTableView *)table validateDrop:(id<NSDraggingInfo>)info
+                 proposedRow:(NSInteger)row proposedDropOperation:(NSTableViewDropOperation)operation {
+    if (_busy || !_directory.length || info.draggingSource == table ||
+        ![info.draggingPasteboard canReadObjectForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}])
+        return NSDragOperationNone;
+    if (operation != NSTableViewDropOn || row < 0 || row >= (NSInteger)_items.count || _items[row].kind != SFTPDirectory)
+        [table setDropRow:-1 dropOperation:NSTableViewDropOn];
+    return NSDragOperationCopy;
+}
+- (BOOL)tableView:(NSTableView *)table acceptDrop:(id<NSDraggingInfo>)info row:(NSInteger)row
+    dropOperation:(NSTableViewDropOperation)operation {
+    NSString *target = _directory;
+    if (operation == NSTableViewDropOn && row >= 0 && row < (NSInteger)_items.count && _items[row].kind == SFTPDirectory)
+        target = [target stringByAppendingPathComponent:_items[row].name];
+    return [self uploadURLs:[info.draggingPasteboard readObjectsForClasses:@[NSURL.class]
+                           options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}] toDirectory:target];
+}
+- (id<NSPasteboardWriting>)tableView:(NSTableView *)table pasteboardWriterForRow:(NSInteger)row {
+    RemoteItem *item = _items[row];
+    if (_busy || !_directory.length || (item.kind != SFTPFile && item.kind != SFTPDirectory)) return nil;
+    NSFilePromiseProvider *promise = [[NSFilePromiseProvider alloc] initWithFileType:
+        item.kind == SFTPDirectory ? @"public.folder" : @"public.data" delegate:self];
+    promise.userInfo = @[[_directory stringByAppendingPathComponent:item.name], @(_generation), self];
+    return promise;
+}
+- (NSString *)filePromiseProvider:(NSFilePromiseProvider *)promise fileNameForType:(NSString *)type {
+    return [promise.userInfo[0] lastPathComponent];
+}
+- (void)filePromiseProvider:(NSFilePromiseProvider *)promise writePromiseToURL:(NSURL *)url
+          completionHandler:(void (^)(NSError *))finish {
+    NSString *source = promise.userInfo[0];
+    NSUInteger generation = [promise.userInfo[1] unsignedIntegerValue];
+    if (_busy || generation != _generation || !url.isFileURL) {
+        finish([NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:nil]);
+        return;
+    }
+    _busy = YES;
+    [self updateButtons];
+    [self message:XText(@"正在下载…", @"Downloading…") error:NO];
+    [_progress startAnimation:nil];
+    dispatch_async(_worker, ^{
+        NSString *error = TakeError(xst_sftp_download(self->_session, source.UTF8String, url.fileSystemRepresentation));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation == self->_generation) {
+                self->_busy = NO;
+                [self->_progress stopAnimation:nil];
+                [self updateButtons];
+                [self message:error ?: [NSString stringWithFormat:XText(@"已下载至 %@", @"Downloaded to %@"),url.path] error:error != nil];
+            }
+            finish(error ? [NSError errorWithDomain:@"xst.sftp" code:1 userInfo:@{NSLocalizedDescriptionKey:error}] : nil);
+        });
+    });
 }
 - (void)download:(id)sender {
     if (!_download.enabled) return;

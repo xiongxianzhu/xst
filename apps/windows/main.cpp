@@ -3,6 +3,8 @@
 #include "winui.hpp"
 #include <windows.h>
 #include <windowsx.h>
+#include <shellapi.h>
+#include <shlwapi.h>
 #include <commctrl.h>
 
 #include <iomanip>
@@ -1617,8 +1619,59 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return DefWindowProcW(w, m, wp, lp);
     int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
     switch (m) {
+    case WM_DROPFILES: {
+        HDROP drop = reinterpret_cast<HDROP>(wp);
+        POINT point{};
+        Node *target = DragQueryPoint(drop, &point) && !ws->pages.empty()
+            ? at(ws->page().root.get(), point.x, point.y) : nullptr;
+        if (target && target->pane) {
+            const Pane &pane = *target->pane;
+            bool cmd = !pane.remote && StrStrIW(pane.shell.c_str(), L"cmd.exe");
+            std::wstring paths;
+            UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+            for (UINT i = 0; i < count; ++i) {
+                UINT length = DragQueryFileW(drop, i, nullptr, 0);
+                std::wstring path(length + 1, L'\0');
+                if (!length || DragQueryFileW(drop, i, path.data(), length + 1) != length) { paths.clear(); break; }
+                path.resize(length);
+                if (std::any_of(path.begin(), path.end(), [](wchar_t c) { return c < 32 || c == 127; })) { paths.clear(); break; }
+                if (!paths.empty()) paths += L' ';
+                bool plain = std::all_of(path.begin(), path.end(), [&](wchar_t c) {
+                    return IsCharAlphaNumericW(c) || wcschr(L"/._-:", c) ||
+                           (!pane.remote && c == L'\\');
+                });
+                if (plain) {
+                    paths += path;
+                } else if (pane.remote && !pane.interactiveSftp) {
+                    for (wchar_t c : path) {
+                        if (c < 128 && !IsCharAlphaNumericW(c) && !wcschr(L"/._-:", c)) paths += L'\\';
+                        paths += c;
+                    }
+                } else if (cmd || pane.interactiveSftp) {
+                    if (cmd && path.find_first_of(L"%!") != path.npos) { paths.clear(); break; }
+                    paths += L'\"' + path + L'\"';
+                } else {
+                    paths += L'\'';
+                    for (wchar_t c : path) {
+                        if (!pane.remote && (c == L'\'' || c == 0x2018 || c == 0x2019 || c == 0x201a || c == 0x201b)) paths += L'\'';
+                        paths += c;
+                    }
+                    paths += L'\'';
+                }
+            }
+            if (!paths.empty() && ws->focusPane(pane.id)) {
+                uint32_t cx, cy;
+                auto text = utf8(paths);
+                if (xst_cursor(pane.grid, &cx, &cy) & 4) text = "\033[200~" + text + "\033[201~";
+                ws->input(text);
+            }
+        }
+        DragFinish(drop);
+        return 0;
+    }
     case WM_CREATE: {
         windows++;
+        DragAcceptFiles(w, TRUE);
 
         try {
             ws->toolbar = makeWindowBar(

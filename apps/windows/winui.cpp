@@ -9,12 +9,15 @@
 #include <winrt/Windows.Web.Http.h>
 #include <winrt/Windows.Web.Http.Headers.h>
 #include <array>
+#include <thread>
 #include <cmath>
 #include <commdlg.h>
 #include <commctrl.h>
 #include <shlwapi.h>
 #include <shcore.h>
 #include <winrt/Windows.Storage.Streams.h>
+#include <winrt/Windows.Storage.h>
+#include <winrt/Windows.ApplicationModel.DataTransfer.h>
 #include <winrt/Windows.System.h>
 #undef GetCurrentTime
 #include <winrt/Windows.Foundation.Collections.h>
@@ -885,6 +888,49 @@ public:
 std::unique_ptr<OutputSearchBar> makeOutputSearchBar(HWND host,const std::wstring &initial,std::function<void(std::wstring)> changed) {
     return std::make_unique<TerminalFindBar>(host,initial,std::move(changed));
 }
+namespace Transfer = Windows::ApplicationModel::DataTransfer;
+namespace Storage = Windows::Storage;
+
+// Keep the exported tree alive while the shell owns the drag data.
+struct DragStaging {
+    std::filesystem::path folder;
+    ~DragStaging() {
+        if (!folder.empty()) {
+            std::thread([path=std::move(folder)] { std::error_code ec; std::filesystem::remove_all(path,ec); }).detach();
+        }
+    }
+};
+static fire_and_forget finishFileDrag(X::DragStartingEventArgs args, X::DragOperationDeferral deferral,
+                                    std::shared_ptr<DragStaging> staging, std::wstring path, bool directory, bool ok) {
+    try {
+        if (!ok) args.Cancel(true);
+        else {
+            Storage::IStorageItem item{nullptr};
+            if (directory) item = co_await Storage::StorageFolder::GetFolderFromPathAsync(path);
+            else item = co_await Storage::StorageFile::GetFileFromPathAsync(path);
+            auto data = args.Data();
+            data.Destroyed([staging](auto &&, auto &&) {});
+            data.SetStorageItems(single_threaded_vector<Storage::IStorageItem>({item}), true);
+            data.SetData(L"xst.sftp.source",box_value(true));
+            args.AllowedOperations(Transfer::DataPackageOperation::Copy);
+        }
+    } catch (...) { args.Cancel(true); }
+    deferral.Complete();
+}
+static fire_and_forget acceptFileDrop(X::DragEventArgs args, std::shared_ptr<bool> alive,
+    std::wstring directory, decltype(RemoteFileSurface::uploadDrop) upload, C::TextBlock status) {
+    auto deferral = args.GetDeferral();
+    try {
+        auto items = co_await args.DataView().GetStorageItemsAsync();
+        std::vector<std::wstring> paths;
+        for (const auto &item : items) {
+            if (item.Path().empty()) throw hresult_invalid_argument();
+            paths.emplace_back(item.Path());
+        }
+        if (*alive && upload) upload(directory, paths);
+    } catch (...) { if (*alive) status.Text(L"无法读取拖入的本地路径。"); }
+    deferral.Complete();
+}
 class FileBrowserSurface final : public RemoteFileSurface {
     X::Window dialog;
     HWND hwnd;
@@ -895,6 +941,8 @@ class FileBrowserSurface final : public RemoteFileSurface {
     C::TextBox path;
     C::Button up,refresh;
     std::wstring currentPath;
+    bool transferReady = false;
+    std::shared_ptr<bool> alive = std::make_shared<bool>(true);
     C::CommandBar toolbar;
     std::map<int,C::AppBarButton> commands;
     M::SolidColorBrush ink,secondary,accent;
@@ -989,6 +1037,19 @@ public:
             header.Children().Append(t);
         }
         table.Children().Append(header);C::Grid::SetRow(list,1);table.Children().Append(list);
+        list.AllowDrop(true);
+        list.DragOver([this](auto &&, X::DragEventArgs const &args) {
+            auto data=args.DataView();
+            bool accepts=transferReady && data.Contains(Transfer::StandardDataFormats::StorageItems()) && !data.Contains(L"xst.sftp.source");
+            args.AcceptedOperation(accepts ? Transfer::DataPackageOperation::Copy : Transfer::DataPackageOperation::None);
+            args.Handled(true);
+        });
+        list.Drop([this](auto &&, X::DragEventArgs const &args) {
+            if (!transferReady || args.DataView().Contains(L"xst.sftp.source") ||
+                !args.DataView().Contains(Transfer::StandardDataFormats::StorageItems())) return;
+            args.Handled(true);
+            acceptFileDrop(args, alive, currentPath, uploadDrop, status);
+        });
         list.SelectionMode(C::ListViewSelectionMode::Single);
         X::Automation::AutomationProperties::SetName(list,L"远程文件列表");
         list.SelectionChanged([w=hwnd](auto &&,auto &&){PostMessageW(w,WM_COMMAND,IDC_FILES_LIST,0);});
@@ -1014,6 +1075,7 @@ public:
         dialog.Content(root);dialog.SetTitleBar(caption);applyTheme();
         UINT dpi=GetDpiForWindow(owner);app.ResizeClient({MulDiv(720,dpi,96),MulDiv(494,dpi,96)});
     }
+    ~FileBrowserSurface() { *alive=false; }
     HWND handle() const override {return hwnd;}
     int selection() const override {return list.SelectedIndex();}
     std::wstring typedPath() const override {return std::wstring(path.Text());}
@@ -1021,6 +1083,7 @@ public:
     void show() override {dialog.Activate();}
     void setStatus(const std::wstring &text) override {status.Text(text);}
     void setActions(bool busy,bool ready,bool atRoot,uint8_t kind) override {
+        transferReady = ready;
         up.IsEnabled(ready&&!atRoot);refresh.IsEnabled(!busy);path.IsReadOnly(busy);
         commands.at(IDC_FILES_MKDIR).IsEnabled(ready);
         commands.at(IDC_FILES_UPLOAD).IsEnabled(ready);commands.at(IDC_FILES_FOLDER).IsEnabled(ready);
@@ -1044,6 +1107,28 @@ public:
             C::Grid::SetColumn(bytes,2);row.Children().Append(bytes);
             C::ListViewItem item;item.Content(row);item.HorizontalContentAlignment(X::HorizontalAlignment::Stretch);
             item.Padding({12,0,12,0});X::Automation::AutomationProperties::SetName(item,name);
+            if (entry.kind==1 || entry.kind==2) {
+                item.CanDrag(true);
+                auto remote = utf8(directory) + (directory.ends_with(L'/') ? "" : "/") + entry.name;
+                item.DragStarting([this,remote,name,folder=entry.kind==2](auto &&, X::DragStartingEventArgs const &args) {
+                    if (!transferReady || !downloadDrop) { args.Cancel(true); return; }
+                    auto staging = std::make_shared<DragStaging>();
+                    try {
+                        GUID guid{};
+                        check_hresult(CoCreateGuid(&guid));
+                        wchar_t id[40]{};
+                        StringFromGUID2(guid,id,40);
+                        auto temp = std::filesystem::temp_directory_path() / (std::wstring(L"xst-drag-")+id);
+                        if (!std::filesystem::create_directory(temp)) { args.Cancel(true); return; }
+                        staging->folder=temp;
+                        auto destination=(temp / name.c_str()).wstring();
+                        auto deferral=args.GetDeferral();
+                        downloadDrop(remote,destination,[args,deferral,staging,destination,folder](bool ok) {
+                            finishFileDrag(args,deferral,staging,destination,folder,ok);
+                        });
+                    } catch (...) { args.Cancel(true); status.Text(L"无法准备拖出项目。"); }
+                });
+            }
             list.Items().Append(item);
         }
     }

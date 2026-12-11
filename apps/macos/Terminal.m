@@ -216,6 +216,7 @@ typedef struct {
 - (instancetype)initWithConfig:(Config *)cfg session:(Session *)session {
     if (!(self = [super initWithFrame:NSMakeRect(0, 0, 800, 480)]))
         return nil;
+    [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
     _config = cfg;
     _session = session;
     _cols = 80;
@@ -509,12 +510,44 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
 - (void)paste:(id)sender {
     [self pasteFromBoard:NSPasteboard.generalPasteboard];
 }
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    return [sender.draggingPasteboard canReadObjectForClasses:@[NSURL.class]
+        options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}] ? NSDragOperationCopy : NSDragOperationNone;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    return [self insertFilePathsFromBoard:sender.draggingPasteboard];
+}
+- (BOOL)insertFilePathsFromBoard:(NSPasteboard *)board {
+    NSArray<NSURL *> *urls = [board readObjectsForClasses:@[NSURL.class]
+        options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+    NSMutableArray *paths = [NSMutableArray arrayWithCapacity:urls.count];
+    NSMutableCharacterSet *plain = [NSCharacterSet.alphanumericCharacterSet mutableCopy];
+    [plain addCharactersInString:@"/._-:"];
+    for (NSURL *url in urls) {
+        NSString *path = url.path;
+        if (!url.isFileURL || !path.isAbsolutePath ||
+            [path rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return NO;
+        NSMutableString *escaped = [NSMutableString stringWithCapacity:path.length];
+        [path enumerateSubstringsInRange:NSMakeRange(0, path.length) options:NSStringEnumerationByComposedCharacterSequences
+                              usingBlock:^(NSString *part, NSRange range, NSRange enclosing, BOOL *stop) {
+            if (![plain characterIsMember:[part characterAtIndex:0]]) [escaped appendString:@"\\"];
+            [escaped appendString:part];
+        }];
+        [paths addObject:escaped];
+    }
+    if (!paths.count || ![self.window makeFirstResponder:self]) return NO;
+    [self pasteText:[paths componentsJoinedByString:@" "]];
+    return YES;
+}
 - (BOOL)bracketedPasteEnabled {
     uint32_t x, y;
     return (xst_cursor(_grid, &x, &y) & 4) != 0;
 }
 - (void)pasteFromBoard:(NSPasteboard *)board {
     NSString *text = [board stringForType:NSPasteboardTypeString];
+    [self pasteText:text];
+}
+- (void)pasteText:(NSString *)text {
     if (!text.length)
         return;
     if (_marked.length) {
