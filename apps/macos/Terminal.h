@@ -12,6 +12,7 @@
 - (BOOL)findText:(NSString *)text backward:(BOOL)backward;
 - (void)consume:(NSData *)data;
 - (void)applyConfig;
+- (void)updateDirectoryCursor:(NSEventModifierFlags)flags;
 - (NSString *)remoteTitle;
 @property(nonatomic, readonly) int cols, rows;
 @end

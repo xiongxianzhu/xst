@@ -874,7 +874,6 @@ struct Workspace {
         uint64_t origin;
         uint32_t cursorRow=UINT32_MAX,cursorCol=0;
         int markerCenter2=-1;
-        int precedingBottom=0;
     };
     static void cell(void *ctx, uint32_t col, const uint8_t *bytes, size_t len, uint8_t width, XStyle style) {
         auto &d = *static_cast<Paint *>(ctx);
@@ -889,6 +888,7 @@ struct Workspace {
                  bg = xst_rgb(style.bg, w.background, w.ansi);
         if (style.flags & 4)
             std::swap(fg, bg);
+        if (style.flags & XST_DIRECTORY_LINK) fg = w.ansi[6];
         if (sel) {
             fg = 0xffffff;
             bg = 0x346999;
@@ -917,10 +917,6 @@ struct Workspace {
         if(!promptMarker && uint32_t(d.row)==d.cursorRow && d.markerCenter2>=0 && fmt) {
             auto [capTop,capBottom]=w.inkBounds(fmt,L'H');
             textTop+=std::round((d.markerCenter2-capTop-capBottom)*.5f);
-        }
-        if (fmt && uint32_t(d.row)==d.cursorRow && col+width==d.cursorCol && str.size()==1 && str[0]>L' ') {
-            auto bounds=w.inkBounds(fmt,str[0]);
-            d.precedingBottom=int(textTop-y)+bounds.second;
         }
         if (fmt)
             w.canvas->DrawTextW(str.data(), UINT32(str.size()), fmt,
@@ -968,6 +964,8 @@ struct Workspace {
                 auto rect = D2D1::RectF(r.left, r.top, r.right, r.bottom);
                 canvas->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_ALIASED);
                 Pane &p = *n->pane;
+                auto localDirectory = utf8(p.directory);
+                xst_directory_links(p.grid, p.remote ? nullptr : localDirectory.c_str());
                 Paint state{this, n, 0, xst_viewport_origin(p.grid)};
                 uint32_t x=0,y=0;
                 bool hasMarkedText = p.store && !p.store->marked().empty();
@@ -984,13 +982,8 @@ struct Workspace {
                         canvas->DrawRectangle(D2D1::RectF(left, top, left + cw, top + ch), brush.Get());
                     } else if (shape == L"underline")
                         fill(left, top + ch - 2, cw, 2, cursorColor);
-                    else {
-                        int center2=state.markerCenter2<0 ? 2*caretTop+caretHeight : state.markerCenter2;
-                        int bottom=std::max((center2+caretHeight+1)/2,state.precedingBottom);
-                        bottom=std::clamp(bottom,1,ch);
-                        int first=std::clamp(center2-bottom,0,bottom-1);
-                        fill(left,top+first,2,bottom-first,cursorColor);
-                    }
+                    else
+                        fill(left, top + caretTop, 2, caretHeight, cursorColor);
                 }
                 if (page().active == &p && hasMarkedText) {
                     uint32_t cx, cy;
@@ -1607,6 +1600,11 @@ static void updateSettingsHotkey(HWND window) {
         RegisterHotKey(window,SettingsHotkey,MOD_CONTROL | MOD_NOREPEAT,VK_OEM_COMMA);
 }
 static int windows = 0;
+static const char *directoryAtPoint(Workspace *ws, Node *n, POINT pt) {
+    if (!n || !n->pane || n->pane->remote) return nullptr;
+    int x = pt.x - n->bounds.left - ws->pad, y = pt.y - n->bounds.top - ws->pad;
+    return x >= 0 && y >= 0 ? xst_directory_at(n->pane->grid, y/ws->ch, x/ws->cw) : nullptr;
+}
 static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     auto ws = reinterpret_cast<Workspace *>(GetWindowLongPtr(w, GWLP_USERDATA));
     if (m == WM_NCCREATE) {
@@ -1813,6 +1811,10 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         POINT pt;
         if (!GetCursorPos(&pt) || !ScreenToClient(w, &pt)) break;
         auto hit = ws->divider ? ws->divider : at(ws->page().root.get(), pt.x, pt.y);
+        if ((GetKeyState(VK_CONTROL) & 0x8000) && directoryAtPoint(ws,hit,pt)) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
         if (!hit || hit->pane) break;
         SetCursor(LoadCursorW(nullptr, hit->side ? IDC_SIZEWE : IDC_SIZENS));
         return TRUE;
@@ -1825,6 +1827,17 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (!n)
             break;
         SetFocus(w);
+        if (m == WM_LBUTTONDOWN && (wp & MK_CONTROL) && n->pane && !n->pane->remote) {
+            const char *link = directoryAtPoint(ws,n,{x,y});
+            if (link) {
+                auto path = wide(link, static_cast<int>(strlen(link)));
+                std::error_code ec;
+                if (std::filesystem::is_directory(path, ec)) {
+                    ShellExecuteW(w, L"explore", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    return 0;
+                }
+            }
+        }
         SetCapture(w);
         if (!n->pane) {
             ws->divider = n;
@@ -2069,6 +2082,12 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
         if (!wcscmp(cls,L"xst-editor") && (msg.message==WM_KEYDOWN || msg.message==WM_SYSKEYDOWN)) {
             auto editor=reinterpret_cast<Editor*>(GetWindowLongPtr(root,GWLP_USERDATA));
             if (editor && editor->view && editor->view->captureShortcut(msg.wParam)) continue;
+        }
+        if (!wcscmp(cls,L"xst-terminal") && msg.wParam == VK_CONTROL &&
+            (msg.message == WM_KEYDOWN || msg.message == WM_KEYUP)) {
+            POINT pt;
+            if (GetCursorPos(&pt) && WindowFromPoint(pt) == root)
+                SendMessageW(root, WM_SETCURSOR, reinterpret_cast<WPARAM>(root), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
         }
         bool terminalKey = !wcscmp(cls,L"xst-terminal") &&
                            (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN);

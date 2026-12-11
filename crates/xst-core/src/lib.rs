@@ -1,4 +1,5 @@
 //! Single-owner terminal grid. C callers serialize access on the UI thread.
+mod directory_links;
 mod sftp;
 use std::time::{Duration, Instant};
 use std::{collections::VecDeque, ffi::c_void, mem, slice};
@@ -75,8 +76,8 @@ enum State {
         escaped: bool,
     },
 }
-const HISTORY_LINES: usize = 2000;
-const HISTORY_CELLS: usize = 128 * 1024;
+const HISTORY_LINES: usize = 50_000;
+const HISTORY_CELLS: usize = 4 * 1024 * 1024;
 // History is immutable. Store glyph bytes once and share the style of consecutive cells.
 struct ArchivedRow {
     glyphs: Box<[u8]>,
@@ -111,6 +112,20 @@ impl ArchivedRow {
             columns: cells.len(),
             wrapped,
         }
+    }
+    fn decode(&self, mut push: impl FnMut(Cell)) {
+        self.visit(self.columns, |_, bytes, width, style| {
+            let mut cell = Cell::blank(style);
+            cell.width = width;
+            if bytes.len() <= 4 {
+                let mut inline = [0; 4];
+                inline[..bytes.len()].copy_from_slice(bytes);
+                cell.text = Glyph::Inline(inline, bytes.len() as u8);
+            } else {
+                cell.text = Glyph::Combined(str::from_utf8(bytes).unwrap().to_owned());
+            }
+            push(cell);
+        });
     }
     fn visit(&self, cols: usize, mut visit: impl FnMut(usize, &[u8], u8, Style)) {
         let mut data = self.glyphs.as_ref();
@@ -153,6 +168,7 @@ struct Search {
     stale: bool,
 }
 pub struct Grid {
+    links: directory_links::Links,
     search: Search,
     inactive: Option<Box<Grid>>,
     alternate: bool,
@@ -217,6 +233,7 @@ impl Grid {
         let (cols, h) = (dimension(cols), dimension(rows));
         Self {
             search: Search::default(),
+            links: directory_links::Links::default(),
             inactive: None,
             alternate: false,
             margins: (0, h - 1),
@@ -346,12 +363,57 @@ impl Grid {
     }
     // Preserve logical lines when the normal screen changes width. Full-screen
     // applications own their alternate-screen layout and redraw it themselves.
-    fn reflow_live_rows(&mut self, width: usize) {
+    fn reflow_rows(&mut self, width: usize) {
         let blank = Cell::blank(Style::default());
         let mut rows = Vec::new();
         let mut wraps = Vec::new();
         let mut extents = Vec::new();
         let mut row = Vec::with_capacity(width);
+        let old_history = mem::take(&mut self.history);
+        let oldest = self.top_line - old_history.len() as u64;
+        let anchor = old_history.len() - self.offset;
+        let mut anchor_line = oldest;
+        self.top_line = oldest;
+        self.history_cells = 0;
+        for (index, archived) in old_history.into_iter().enumerate() {
+            if index == anchor {
+                anchor_line = self.top_line + u64::from(row.len() == width);
+            }
+            // Most hard lines already fit. Reuse their compressed backing while dragging.
+            if row.is_empty() && !archived.wrapped && archived.columns <= width {
+                self.top_line += 1;
+                self.history_cells += archived.columns;
+                self.history.push_back(archived);
+                continue;
+            }
+            archived.decode(|mut cell| {
+                let span = usize::from(cell.width).min(width);
+                if row.len() + span > width {
+                    self.archive(&mut row, true);
+                    row.clear();
+                }
+                cell.width = span as u8;
+                let style = cell.style;
+                row.push(cell);
+                if span == 2 {
+                    row.push(Cell {
+                        width: 0,
+                        ..Cell::blank(style)
+                    });
+                }
+            });
+            if !archived.wrapped {
+                self.archive(&mut row, false);
+                row.clear();
+            }
+        }
+        while self.history.len() > HISTORY_LINES || self.history_cells > HISTORY_CELLS {
+            self.history_cells -= self.history.pop_front().unwrap().columns;
+        }
+        if self.offset > 0 {
+            self.offset =
+                (self.top_line.saturating_sub(anchor_line) as usize).min(self.history.len());
+        }
         let mut cursor = (0, 0, false);
         let mut saved = (0, 0);
         for (y, source) in mem::take(&mut self.rows).into_iter().enumerate() {
@@ -415,9 +477,50 @@ impl Grid {
             return;
         }
         self.search.stale = true;
-        let reflow = cfg!(windows) && w != self.cols && !self.alternate;
+        let reflow = w != self.cols && !self.alternate;
         if reflow {
-            self.reflow_live_rows(w);
+            self.reflow_rows(w);
+        }
+        // When the viewport grows, bring the latest archived rows back above
+        // the cursor instead of leaving empty space below the prompt.
+        let pull = if self.alternate {
+            0
+        } else {
+            h.saturating_sub(self.rows.len()).min(self.history.len())
+        };
+        if pull > 0 {
+            let mut restored = Vec::with_capacity(h);
+            let mut extents = Vec::with_capacity(h);
+            let mut wraps = Vec::with_capacity(h);
+            for archived in self.history.drain(self.history.len() - pull..) {
+                self.history_cells -= archived.columns;
+                let mut cells = Vec::with_capacity(w);
+                archived.decode(|cell| {
+                    let wide = cell.width == 2;
+                    let style = cell.style;
+                    cells.push(cell);
+                    if wide {
+                        cells.push(Cell {
+                            width: 0,
+                            ..Cell::blank(style)
+                        });
+                    }
+                });
+                extents.push(cells.len());
+                wraps.push(archived.wrapped);
+                cells.resize(w, Cell::blank(Style::default()));
+                restored.push(cells);
+            }
+            restored.append(&mut self.rows);
+            wraps.append(&mut self.wrapped);
+            extents.append(&mut self.paint_cols);
+            self.rows = restored;
+            self.wrapped = wraps;
+            self.paint_cols = extents;
+            self.top_line -= pull as u64;
+            self.offset = self.offset.saturating_sub(pull);
+            self.y += pull;
+            self.saved.1 += pull;
         }
         let skip = (self.y + 1).saturating_sub(h);
         for i in 0..skip {
@@ -437,6 +540,7 @@ impl Grid {
         }
         self.margins = (0, h - 1);
         self.y -= skip;
+        self.saved.1 = self.saved.1.saturating_sub(skip).min(h - 1);
         for r in &mut self.rows {
             r.resize(w, Cell::blank(Style::default()));
             Self::repair(r);
@@ -449,7 +553,6 @@ impl Grid {
             self.pending_wrap = false;
         }
         if reflow {
-            self.saved.1 = self.saved.1.saturating_sub(skip).min(h - 1);
             self.saved.0 = self.saved.0.min(w - 1);
         }
         self.first_edited = 0;
@@ -1302,6 +1405,9 @@ mod abi {
             if x < powerline_end || (powerline_end != 0 && style.bg != DEFAULT) {
                 style.flags |= 32;
             }
+            if g.links.at(y * g.cols + x).is_some() {
+                style.flags |= 64 | 2;
+            }
             let pos = start + x as u64;
             while index < hits.len() && hits[index].1 <= pos {
                 index += 1;
@@ -1456,7 +1562,6 @@ mod tests {
         assert_ne!(g.rows[0][3].style.flags & 32, 0);
         assert_eq!(g.rows[0][4].style.flags & 32, 0);
     }
-    #[cfg(windows)]
     #[test]
     fn resizing_rewraps_visible_output_and_keeps_hard_breaks() {
         let mut g = Grid::new(12, 6);
@@ -1504,6 +1609,32 @@ mod tests {
         assert_eq!(capture(&g), live);
         g.resize(2, 1);
         assert_eq!(g.selection(0, 2), "A");
+    }
+    #[test]
+    fn search_can_reveal_the_same_old_output_as_full_scrollback() {
+        let mut g = Grid::new(80, 4);
+        g.feed(b"oldest marker\r\n");
+        for _ in 0..5000 {
+            g.feed(b"line of output\r\n");
+        }
+        assert_eq!(g.search_output("oldest marker", 0), (1, 1));
+        assert_eq!(g.offset, g.history.len());
+        assert_eq!(g.selection(0, 13), "oldest marker");
+        g.scroll(i32::MIN);
+        g.scroll(i32::MAX);
+        assert_eq!(g.selection(0, 13), "oldest marker");
+    }
+    #[test]
+    fn history_and_live_text_reflow_together() {
+        let mut g = Grid::new(12, 3);
+        let word = "12345678中文abcdefghijkl";
+        g.feed(format!("{word}\r\nnext\r\nlast").as_bytes());
+        for (width, height) in [(6, 2), (18, 4), (9, 3), (20, 5)] {
+            g.resize(width, height);
+            let (a, b) = g.find_text("中文abcdef", 0, false).unwrap();
+            assert_eq!(g.selection(a as usize, b as usize), "中文abcdef");
+            assert_eq!(g.matches(word).len(), 1);
+        }
     }
     #[test]
     fn history_keeps_view_anchored_until_scrolling_back_to_prompt() {

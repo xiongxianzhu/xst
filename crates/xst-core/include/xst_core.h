@@ -6,6 +6,10 @@
 extern "C" {
 #endif
 typedef struct Grid Grid;
+enum { XST_DIRECTORY_LINK = 64 };
+void xst_directory_links(Grid *, const char *cwd);
+/* Borrowed until the next refresh. NULL outside a directory link. */
+const char *xst_directory_at(const Grid *, uint32_t row, uint32_t col);
 /* One owner serializes all calls to a session on a worker thread. All paths
    are UTF-8. Each operation returns NULL on success or an owned error string.
    Port 0 and NULL identity/control paths use the user's OpenSSH configuration. */

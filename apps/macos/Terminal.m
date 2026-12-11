@@ -217,6 +217,8 @@ typedef struct {
     if (!(self = [super initWithFrame:NSMakeRect(0, 0, 800, 480)]))
         return nil;
     [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingActiveInKeyWindow |
+        NSTrackingInVisibleRect | NSTrackingCursorUpdate | NSTrackingMouseMoved owner:self userInfo:nil]];
     _config = cfg;
     _session = session;
     _cols = 80;
@@ -290,8 +292,36 @@ typedef struct {
     NSInteger col = MAX(0, MIN(_cols, round((p.x - Pad) / _cw)));
     return xst_viewport_origin(_grid) + row * (_cols + 1) + col;
 }
+- (NSString *)directoryAtWindowPoint:(NSPoint)location {
+    NSPoint point = [self convertPoint:location fromView:nil];
+    NSInteger row = floor((NSHeight(self.bounds) - Pad - point.y) / _ch);
+    NSInteger col = floor((point.x - Pad) / _cw);
+    if (row < 0 || col < 0 || row >= _rows || col >= _cols || _session.remoteHost) return nil;
+    const char *link = xst_directory_at(_grid, (uint32_t)row, (uint32_t)col);
+    return link ? [NSString stringWithUTF8String:link] : nil;
+}
+- (void)updateDirectoryCursor:(NSEventModifierFlags)flags {
+    BOOL hand = (flags & NSEventModifierFlagCommand) && [self directoryAtWindowPoint:self.window.mouseLocationOutsideOfEventStream];
+    [(hand ? NSCursor.pointingHandCursor : NSCursor.IBeamCursor) set];
+}
+- (void)cursorUpdate:(NSEvent *)event { [self updateDirectoryCursor:event.modifierFlags]; }
+- (void)mouseMoved:(NSEvent *)event { [self updateDirectoryCursor:event.modifierFlags]; }
 - (void)mouseDown:(NSEvent *)event {
     [self.window makeFirstResponder:self];
+    if (event.modifierFlags & NSEventModifierFlagCommand) {
+        NSString *path = [self directoryAtWindowPoint:event.locationInWindow];
+        BOOL directory = NO;
+        if (path && !_session.foregroundSSH && [NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&directory] && directory) {
+            NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+            NSURL *finder = [workspace URLForApplicationWithBundleIdentifier:@"com.apple.finder"];
+            if (!finder) { NSBeep(); return; }
+            [workspace openURLs:@[[NSURL fileURLWithPath:path isDirectory:YES]] withApplicationAtURL:finder
+                  configuration:NSWorkspaceOpenConfiguration.configuration completionHandler:^(NSRunningApplication *app, NSError *error) {
+                if (error) dispatch_async(dispatch_get_main_queue(), ^{ [self.window presentError:error]; });
+            }];
+            return;
+        }
+    }
     BOOL extend = (event.modifierFlags & NSEventModifierFlagShift) != 0;
     if (extend && !_anchor && !_head) _anchor = xst_viewport_origin(_grid);
     _dragPoint = [self convertPoint:event.locationInWindow fromView:nil];
@@ -853,8 +883,11 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
 }
 - (void)setFrameSize:(NSSize)size {
     [super setFrameSize:size];
-    if (_grid && _cw > 0)
+    if (_grid && _cw > 0) {
         [self updateSize];
+        if (self.inLiveResize || [NSRunLoop.currentRunLoop.currentMode isEqual:NSEventTrackingRunLoopMode])
+            [_renderer displayIfNeeded];
+    }
 }
 - (void)updateSize {
     // A detached tab has no backing scale. Resizing the live grid at a fallback
@@ -971,6 +1004,7 @@ static NSArray<NSColor *> *ExtendedPalette(void) {
         CGContextFillRect(c, rect);
     }
     NSColor *ink = selected ? NSColor.selectedTextColor : match ? NSColor.blackColor : (inverse ? bg : fg);
+    if (!selected && !match && (s.flags & XST_DIRECTORY_LINK)) ink = [self color:6 fallback:_fg];
     if (n == 1 && *p >= 32 && *p < 127 && _ascii[s.flags & 1][*p - 32]) {
         CGPoint position = CGPointMake(rect.origin.x, _baseline);
         CGContextSetFillColorWithColor(c, ink.CGColor);
@@ -1064,6 +1098,8 @@ static void BlitBand(id<MTLBlitCommandEncoder> blit, id<MTLBuffer> buffer, id<MT
     uint32_t visibleRows = rowHeight && h >= top ? (uint32_t)MIN((size_t)_rows, (h - top) / rowHeight) : 0;
     BOOL reuse = !_force && !_paintedSelection && _anchor == _head &&
                  Pad * scale == top && _ch * scale == rowHeight;
+    NSString *directory = _session.remoteHost || _session.foregroundSSH ? nil : (_session.workingDirectory ?: _session.initialDirectory);
+    xst_directory_links(_grid, directory.UTF8String);
     XScrollCopy copy = xst_begin_frame(_grid, visibleRows, reuse);
     if (!reuse && _firstSlot) {
         _force = YES;

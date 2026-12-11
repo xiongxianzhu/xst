@@ -56,6 +56,13 @@
 @property(nonatomic, strong) NSTitlebarAccessoryViewController *releaseAccessory;
 @end
 @implementation TerminalWindow
+- (void)sendEvent:(NSEvent *)event {
+    [super sendEvent:event];
+    if (event.type != NSEventTypeFlagsChanged || !self.keyWindow) return;
+    NSView *content = self.contentView;
+    NSView *hit = [content hitTest:[content.superview convertPoint:self.mouseLocationOutsideOfEventStream fromView:nil]];
+    if ([hit isKindOfClass:Terminal.class]) [(Terminal *)hit updateDirectoryCursor:event.modifierFlags];
+}
 @end
 #import "App.h"
 @interface App () <NSMenuDelegate>
