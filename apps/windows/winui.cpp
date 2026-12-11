@@ -198,6 +198,7 @@ class GlassBar final : public WindowBar {
     std::wstring backdropPath;
     M::SolidColorBrush tabInk{nullptr};
     M::AcrylicBrush selectedGlass;
+    M::LinearGradientBrush reflection;
     C::TabViewItem editingTab{nullptr};
     C::TextBox titleEditor{nullptr};
     hstring previousTitle;
@@ -409,7 +410,8 @@ class GlassBar final : public WindowBar {
         if (!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) {
             auto clear=M::SolidColorBrush(UiColor{0,0,0,0});
             for (auto key:{L"TabViewItemHeaderBackgroundSelected",L"TabViewItemHeaderBackgroundPointerOver",
-                           L"TabViewItemHeaderBackgroundPressed"})
+                           L"TabViewItemHeaderBackgroundPressed",L"TabViewBorderBrush",L"TabViewItemBorderBrush",
+                           L"TabViewSelectedItemBorderBrush",L"TabViewItemSeparator"})
                 tabs.Resources().Insert(box_value(hstring(key)),clear);
         }
         tabs.TabWidthMode(C::TabViewWidthMode::Equal);
@@ -525,11 +527,25 @@ class GlassBar final : public WindowBar {
         if(!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) {
             auto bg=schemeColor(values,night,L"background"),fg=schemeColor(values,night,L"foreground");
             auto accent=schemeColor(values,night,L"accent");
-            auto glassTint=mix(mix(bg,fg,night?.12:.07),accent,.16);
+            auto glassTint=mix(mix(bg,fg,night?.13:.10),accent,.065);
+            // One acrylic layer. The highlight is a translucent fill, never a stroke.
+            reflection.StartPoint({0,0});
+            reflection.EndPoint({.16f,1});
+            auto stops=reflection.GradientStops();
+            stops.Clear();
+            auto stop=[&](double offset,UiColor color) {
+                M::GradientStop point;
+                point.Offset(offset);
+                point.Color(color);
+                stops.Append(point);
+            };
+            stop(0,night?UiColor{38,235,246,255}:UiColor{128,255,255,255});
+            stop(.48,UiColor{0,255,255,255});
+            stop(1,night?UiColor{8,210,230,255}:UiColor{16,64,94,124});
             selectedGlass.TintColor(glassTint);
             selectedGlass.FallbackColor(glassTint);
-            selectedGlass.TintOpacity(.32);
-            selectedGlass.TintLuminosityOpacity(.49);
+            selectedGlass.TintOpacity(.54);
+            selectedGlass.TintLuminosityOpacity(.64);
             M::AcrylicBrush menuGlass;
             auto menuTint=mix(bg,fg,night?.065:.035);
             menuGlass.TintColor(menuTint);menuGlass.TintOpacity(.78);menuGlass.TintLuminosityOpacity(.66);
@@ -579,20 +595,35 @@ class GlassBar final : public WindowBar {
                 item.VerticalContentAlignment(X::VerticalAlignment::Stretch);
                 item.Header(makeTitle());
                 C::Border pill;
-                pill.Margin({0,1,0,1});
+                pill.Margin({2,2,2,2});
+                C::Border shine;
+                shine.Background(reflection);
+                pill.Child(shine);
+                if (Windows::UI::ViewManagement::UISettings().AnimationsEnabled()) {
+                    X::ScalarTransition fade;
+                    fade.Duration(std::chrono::milliseconds(120));
+                    pill.OpacityTransition(fade);
+                }
                 pill.IsHitTestVisible(false);
                 pill.Background(selectedGlass);
                 pill.SizeChanged([](auto const &sender,auto const &args) {
                     double radius=std::min(args.NewSize().Width,args.NewSize().Height)*.5;
-                    sender.template as<C::Border>().CornerRadius({radius,radius,radius,radius});
+                    auto layer=sender.template as<C::Border>();
+                    layer.CornerRadius({radius,radius,radius,radius});
+                    layer.Child().template as<C::Border>().CornerRadius(layer.CornerRadius());
                 });
                 pill.Opacity(0);
-                item.PointerEntered([pill](auto &&,auto &&){pill.Opacity(1);});
-                item.PointerExited([pill](auto const &sender,auto &&){pill.Opacity(sender.template as<C::TabViewItem>().IsSelected()?.78:0);});
-                item.RegisterPropertyChangedCallback(C::Primitives::SelectorItem::IsSelectedProperty(),[pill](auto const &sender,auto &&){
-                    pill.Opacity(sender.template as<C::TabViewItem>().IsSelected()?.78:0);
+                auto paint=[pill](C::TabViewItem tab,bool hover) {
+                    pill.Opacity(tab.IsSelected() ? (hover ? 1. : .90) : (hover ? .44 : 0.));
+                    tab.Header().as<C::TextBox>().FontWeight(Windows::UI::Text::FontWeight{
+                        static_cast<uint16_t>(tab.IsSelected()?600:400)});
+                };
+                item.PointerEntered([paint](auto const &sender,auto &&){paint(sender.template as<C::TabViewItem>(),true);});
+                item.PointerExited([paint](auto const &sender,auto &&){paint(sender.template as<C::TabViewItem>(),false);});
+                item.RegisterPropertyChangedCallback(C::Primitives::SelectorItem::IsSelectedProperty(),[paint](auto const &sender,auto &&){
+                    paint(sender.template as<C::TabViewItem>(),false);
                 });
-                item.Loaded([pill](auto const &sender,auto &&) {
+                item.Loaded([pill,paint](auto const &sender,auto &&) {
                     auto tab=sender.template as<C::TabViewItem>();
                     auto tree=M::VisualTreeHelper::GetChild(tab,0).template as<X::FrameworkElement>();
                     roundTabButton(tree,L"CloseButton",26);
@@ -604,7 +635,7 @@ class GlassBar final : public WindowBar {
                             C::Grid::SetColumnSpan(pill,std::max(1u,outer.ColumnDefinitions().Size()));
                             C::Grid::SetRowSpan(pill,std::max(1u,outer.RowDefinitions().Size()));
                             outer.Children().InsertAt(0,pill);
-                            pill.Opacity(tab.IsSelected()?.78:0);
+                            paint(tab,false);
                         }
                     }
                     auto header=tree.FindName(L"ContentPresenter").template try_as<C::ContentPresenter>();
@@ -655,26 +686,13 @@ static void material(C::Grid root, bool dark) {
     }
     root.Background(M::SolidColorBrush(dark ? Color{255, 30, 30, 32} : Color{255, 245, 245, 247}));
 }
-static C::Border glassCard(bool dark) {
+// The window already supplies desktop acrylic. Cards only soften its tint.
+static C::Border contentCard(M::SolidColorBrush fill) {
     C::Border card;
-    card.CornerRadius({14, 14, 14, 14});
-    card.Padding({18, 16, 18, 16});
-    if (Windows::UI::ViewManagement::AccessibilitySettings().HighContrast())
-        return card;
-    M::AcrylicBrush glass;
-    auto tint = dark ? Windows::UI::Color{255, 34, 35, 39} : Windows::UI::Color{255, 250, 253, 255};
-    glass.TintColor(tint);
-    glass.TintOpacity(.30);
-    glass.TintLuminosityOpacity(.36);
-    glass.FallbackColor(tint);
-    card.Background(glass);
-    card.ActualThemeChanged([glass](auto const &element, auto &&) {
-        auto tint = element.ActualTheme() == X::ElementTheme::Dark
-            ? Windows::UI::Color{255, 34, 35, 39} : Windows::UI::Color{255, 250, 253, 255};
-        glass.TintColor(tint);
-        glass.FallbackColor(tint);
-    });
-
+    card.CornerRadius({12,12,12,12});
+    card.Padding({16,16,16,16});
+    if (!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast())
+        card.Background(fill);
     return card;
 }
 // Let XAML render while DWM keeps the surface off-screen. Cold windows otherwise
@@ -1439,7 +1457,7 @@ bool runSshPrompt(const wchar_t *host,const wchar_t *prompt,bool confirm,bool lo
     C::ScrollViewer scroll;
     scroll.Margin({16,2,16,0});
     C::Grid::SetRow(scroll,1);root.Children().Append(scroll);
-    auto card=glassCard(dark);
+    auto card=contentCard(M::SolidColorBrush(dark?UiColor{160,40,44,50}:UiColor{168,255,255,255}));
     C::StackPanel form;form.Spacing(8);
     C::TextBlock label;label.Text(L"远程主机");label.FontSize(12);label.Opacity(.76);
     C::TextBlock target;target.Text(host);target.FontSize(19);target.TextWrapping(X::TextWrapping::Wrap);
@@ -1685,7 +1703,7 @@ class GlassSettings final : public SettingsView {
     std::map<std::wstring, X::UIElement> visibleSettings;
     C::TextBox name{nullptr};
     Values persisted;
-    M::AcrylicBrush sectionGlass;
+    M::SolidColorBrush sectionFill;
     std::map<std::wstring,M::SolidColorBrush> schemeBrushes;
     void brushRole(const wchar_t *key,UiColor color) {
         auto it=schemeBrushes.find(key);
@@ -1706,8 +1724,8 @@ class GlassSettings final : public SettingsView {
              accent=schemeColor(persisted,dark,L"accent");
         auto panel=mix(bg,fg,dark?.055:.045);
         if(!highContrast) {
-            sectionGlass.TintColor(panel);sectionGlass.FallbackColor(panel);
-            sectionGlass.TintOpacity(.68);sectionGlass.TintLuminosityOpacity(.60);
+            panel.A=204;
+            sectionFill.Color(panel);
             brushRole(L"TextFillColorPrimaryBrush",fg);
             brushRole(L"TextFillColorSecondaryBrush",mix(fg,bg,.24));
             brushRole(L"AccentTextFillColorPrimaryBrush",accent);
@@ -1738,7 +1756,9 @@ class GlassSettings final : public SettingsView {
             if(highContrast) material(root,dark); else root.Background(M::SolidColorBrush(bg));
             return;
         }
-        root.Background(dialogGlassTint(bg,dark));
+        auto veil=mix(bg,dark?UiColor{255,32,42,56}:UiColor{255,222,236,250},dark?.10:.24);
+        veil.A=dark?184:172;
+        root.Background(M::SolidColorBrush(veil));
     }
     void commit() {
         if (rename) return;
@@ -1777,11 +1797,13 @@ class GlassSettings final : public SettingsView {
         return t;
     }
     void group(const wchar_t *label) {
-        groups.Children().Append(text(label, 14));
+        auto title=text(label,16);
+        title.FontWeight(Windows::UI::Text::FontWeight{600});
+        title.Margin({0,groups.Children().Size()?12.:0.,0,0});
+        groups.Children().Append(title);
         fields = C::StackPanel();
-        fields.Spacing(9);
-        auto card = glassCard(dark);
-        if (!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) card.Background(sectionGlass);
+        fields.Spacing(12);
+        auto card = contentCard(sectionFill);
         card.Child(fields);
         groups.Children().Append(card);
     }
@@ -2608,8 +2630,7 @@ class GlassSettings final : public SettingsView {
             groups.Children().Append(reset);
         }
         if (i == 0) {
-            auto preview = glassCard(dark);
-            if (!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) preview.Background(sectionGlass);
+            auto preview = contentCard(sectionFill);
             auto sample = text(L"❯ xst    Aa 0123    中文", 18);
             fontSample = sample;
             sample.FontFamily(M::FontFamily(draft[L"font"]));
@@ -2925,7 +2946,9 @@ class GlassSettings final : public SettingsView {
                 icon.VerticalAlignment(X::VerticalAlignment::Center);
                 icon.IsHitTestVisible(false);
                 line.Children().Append(icon);
-                line.Children().Append(text(sections[i], 13));
+                auto caption=text(sections[i],14);
+                caption.VerticalAlignment(X::VerticalAlignment::Center);
+                line.Children().Append(caption);
                 C::ListViewItem entry;
                 entry.Content(line);
                 entry.Loaded([](auto const &sender, auto &&) {
@@ -2941,7 +2964,7 @@ class GlassSettings final : public SettingsView {
                 if (i >= 0) { settingsQuery.Text(L""); page(i); }
             }));
             C::StackPanel sidebar;
-            sidebar.Spacing(14);
+            sidebar.Spacing(16);
             brand = C::StackPanel();brand.Orientation(C::Orientation::Horizontal);brand.Spacing(4);
             brand.Children().Append(brandMark(draft.at(L"appIcon"), 36, draft.at(L"appIcon") == L"classic"));
             auto wordmark=text(L"xst",22);wordmark.VerticalAlignment(X::VerticalAlignment::Center);brand.Children().Append(wordmark);sidebar.Children().Append(brand);
@@ -2950,7 +2973,7 @@ class GlassSettings final : public SettingsView {
             C::ScrollViewer navScroll;
             navScroll.Content(sidebar);
             C::Border sidebarSurface;
-            sidebarSurface.Padding({10,14,8,8});
+            sidebarSurface.Padding({12,12,8,8});
             sidebarSurface.Child(navScroll);
             C::Grid::SetRowSpan(sidebarSurface,2);
             layout.Children().Append(sidebarSurface);
@@ -2958,10 +2981,10 @@ class GlassSettings final : public SettingsView {
         }
         C::StackPanel body;
         body.Spacing(12);
-        heading.FontSize(23);
+        heading.FontSize(20);
         if (ren)
             body.Children().Append(heading);
-        groups.Spacing(10);
+        groups.Spacing(8);
         body.Children().Append(groups);
         if (!ren) body.Margin({0,0,20,0});
         auto scroll=settingsScroll;
