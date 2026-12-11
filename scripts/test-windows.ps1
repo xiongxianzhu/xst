@@ -1,4 +1,4 @@
-param([string]$OutputDirectory = (Join-Path $PSScriptRoot '../build/windows'))
+﻿param([string]$OutputDirectory = (Join-Path $PSScriptRoot '../build/windows'))
 $ErrorActionPreference = 'Stop'
 & "$PSScriptRoot/windows.ps1" build -OutputDirectory $OutputDirectory
 Add-Type -TypeDefinition @'
@@ -7,7 +7,7 @@ using System.Runtime.InteropServices;
 public static class XstTestWindow {
     [DllImport("user32",CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr w,int m,IntPtr a,IntPtr b);
     [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr window);
-    [DllImport("user32")] public static extern bool GetLayeredWindowAttributes(IntPtr w,out uint color,out byte alpha,out uint flags);
+    [DllImport("user32",SetLastError=true)] public static extern bool GetLayeredWindowAttributes(IntPtr w,out uint color,out byte alpha,out uint flags);
     [StructLayout(LayoutKind.Sequential)] struct IconId { public uint size; public IntPtr window; public uint id; public Guid guid; }
     [DllImport("shell32")] static extern int Shell_NotifyIconGetRect(ref IconId id,out Rect bounds);
     public static bool HasTrayIcon(IntPtr window) {
@@ -137,7 +137,7 @@ $env:XST_CONFIG_DIR = $runDir
 $env:TERMINFO = $runDir
 [IO.File]::WriteAllText((Join-Path $runDir 'settings.ini'), "appearance=system`r`nlight-ansi=legacy-palette`r`nshell=powershell.exe -NoLogo -NoProfile`r`nkey.tab=Ctrl+Shift+Y`r`n")
 try {
-    $app = Start-Process -FilePath "$OutputDirectory/xst.exe" -WorkingDirectory $runDir -WindowStyle Hidden -PassThru
+    $app = Start-Process -FilePath "$OutputDirectory/xst.exe" -WorkingDirectory $runDir -PassThru
 } finally {
     $env:XST_CONFIG_DIR = $previousConfig
     $env:TERMINFO = $previousTerminfo
@@ -163,17 +163,23 @@ function Record-Shell([string]$name) {
     throw "Shell 未回写 $name"
 }
 try {
-    for ($i=0;$i -lt 100;$i++) {
+    # The HWND already exists during WM_CREATE, before WinUI and opacity are ready.
+    $handle=[IntPtr]::Zero
+    $ready=$false
+    [uint32]$defaultColor=0; [byte]$defaultAlpha=0; [uint32]$defaultFlags=0
+    for ($i=0;$i -lt 300;$i++) {
         $app.Refresh()
+        if ($app.HasExited) { throw "终端启动失败，退出码 $($app.ExitCode)" }
         $handle=[XstTestWindow]::Find($app.Id)
-        if ($handle -ne [IntPtr]::Zero) { break }
+        if ($handle -ne [IntPtr]::Zero -and [XstTestWindow]::IsWindowVisible($handle)) {
+            $ready=[XstTestWindow]::GetLayeredWindowAttributes($handle,[ref]$defaultColor,[ref]$defaultAlpha,[ref]$defaultFlags)
+            if ($ready -and ($defaultFlags -band 2) -and $defaultAlpha -eq 242) { break }
+        }
         Start-Sleep -Milliseconds 100
     }
-    Start-Sleep -Milliseconds 600
-    if (!$handle) { throw '未找到终端窗口' }
-    [uint32]$defaultColor=0; [byte]$defaultAlpha=0; [uint32]$defaultFlags=0
-    if (![XstTestWindow]::GetLayeredWindowAttributes($handle,[ref]$defaultColor,[ref]$defaultAlpha,[ref]$defaultFlags) -or
-        $defaultAlpha -ne 242) { throw '未配置窗口透明度时应为 95%' }
+    if (!$ready -or !($defaultFlags -band 2) -or $defaultAlpha -ne 242) {
+        throw "未配置窗口透明度时应为 95% (hwnd=$handle, flags=$defaultFlags, alpha=$defaultAlpha)"
+    }
     Add-Type -AssemblyName @('UIAutomationClient','UIAutomationTypes')
     [XstTestWindow]::ShowWindow($handle,5) | Out-Null
     $terminalUi=[Windows.Automation.AutomationElement]::FromHandle($handle)
