@@ -11,7 +11,7 @@ xst 用 Rust stable（Edition 2024）编写共享内核，第一版内核仅依�
 | 终端协议 | Rust 增量状态机 | 按字节解析 UTF-8、C0、ESC、CSI 和 OSC。跨读取边界保存状态，为控制字符串设置长度上限，遇到未知序列消费到终止符后继续解析 |
 | 屏幕模型 | Rust 行缓冲、有限回滚、脏行标记 | 维护主屏与备用屏、光标、样式、滚动区域和宽字符续格。按固定版本 Unicode 数据生成属性表，结合字素簇和约定的宽度策略处理中文、组合字符与 emoji |
 | 会话与绘制 | Rust 会话状态、可见行快照 | 内核产出单元格、样式和光标。平台根据网格定位字形，处理输入法预编辑、字体回退和显示缩放。跨语言边界批量传递行，明确快照生命周期 |
-| macOS | AppKit、Core Text、Metal、Unix PTY | 用薄 Objective-C 适配层对接系统 SDK，接入 NSTextInputClient，按字体、字号和缩放缓存字形。[Core Text](https://developer.apple.com/documentation/coretext) |
+| macOS | AppKit、Core Text、Core Animation、Unix PTY | 用薄 Objective-C 适配层对接系统 SDK，接入 NSTextInputClient，按字体、字号和缩放缓存字形。[Core Text](https://developer.apple.com/documentation/coretext) |
 | Windows 10 1809 及以上 x64 | C++/WinRT、WinUI 3、TSF、DirectWrite、Direct2D、ConPTY | Windows App SDK 2.7 的 XAML Islands 承载标签与设置，Composition 绘制玻璃高光；ConPTY 输入输出分开读写。Direct2D 承担硬件加速绘制。[ConPTY 会话](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session) |
 
 Unix 适配层负责创建 PTY、建立控制终端、设置窗口大小并回收子进程。Windows 适配层封装相同操作。Rust 侧持有会话句柄，断开、退出和关闭窗口走统一的资源回收路径。共享内核用 Cargo 构建。Rust 暴露窄 C ABI，原生前端通过不透明句柄创建会话、提交输入和读取快照。macOS 用 Xcode/Clang 构建 Objective-C 前端，Windows 用 MSVC 构建 C++ 前端。
@@ -40,7 +40,7 @@ Cargo workspace 在仓库根目录；共享终端状态机及 C ABI 在 `crates/
 | 平台 | 初始验证环境 | 必测交互 | 首发交付设想 |
 | --- | --- | --- | --- |
 | Windows | Windows 10 1809 及以上 x64、Direct2D、PowerShell | 微软拼音、125%/150% 缩放、Ctrl+C 中断、退出后释放 ConPTY | 带运行库的 ZIP，再制作签名安装包 |
-| macOS | Apple Silicon、Metal、zsh | 中文输入法候选窗随光标移动、Command 快捷键、Retina 跨屏缩放 | 签名公证的 .app，以 DMG 分发 |
+| macOS | Apple Silicon、Retina 显示器、zsh | 中文输入法候选窗随光标移动、Command 快捷键、Retina 跨屏缩放 | 签名公证的 .app，以 DMG 分发 |
 
 ## 性能预算
 
@@ -102,6 +102,37 @@ Cargo workspace 在仓库根目录；共享终端状态机及 C ABI 在 `crates/
 
 三轮轮换应用顺序，每次核验目标进程与六个 shell，稳定两秒后用 `proc_pid_rusage` 取七次中位数。该阶段设置已经关闭，仅采集 GUI 主进程。旧进程的 RSS 会随共享页驻留状态变化；上表是后续稳定采样，和刚关闭面板时的阶段快照分别报告。
 
+### macOS 运行内存复测
+
+2026-12-11 在 Apple M1、macOS 27.2.1 上比较同一工作区优化前后的 Release 构建。一个 840 × 510 pt 的 Retina 窗口，使用 Menlo 14 pt、94% 不透明度和独立 fish 会话，无壁纸。每次启动使用临时配置。写入 50,000 行后，shell 发送光标位置查询，收到终端回复才开始等待稳定采样。
+
+表中单位为十进制 MB。前台空闲和输出后均取 6 次采样中位数，再取各轮中位数。峰值取各轮最高的内核生命周期记录。物理占用和 RSS 均来自 `proc_pid_rusage`，范围为 xst 主进程，shell 和设置助手单独计量。
+
+| 单会话场景 | 优化前物理占用 | 优化后物理占用 |
+| --- | ---: | ---: |
+| 空闲，96 列 × 23 行 | 44.12 | 22.36 |
+| 50,000 行带编号的彩色中英日志 | 53.89 | 24.33 |
+| 上述三轮中的最高峰值 | 61.36 | 25.49 |
+| 50,000 行含不同伪随机标识符的日志，两轮 | 59.75 | 25.56 |
+| 上述两轮中的最高峰值 | 61.95 | 26.80 |
+
+在相同的彩色日志测试中，输出后 RSS 从 107.07 降到 83.38 MB。RSS 包含进程映射的共享驻留页。
+
+另用 AppKit 驱动同一窗口的四个真实 PTY，每个分屏 46 列 × 11 行。采样时核验窗口可见、已激活、四个渲染视图均已挂载，新版还核验每个分屏有绘制内容。每个分屏各输出 50,000 行普通日志，优化前一次测得 92.34 MB，优化后两轮中位数为 28.23 MB，最高峰值为 30.28 MB。写入期间桌面焦点可能变化，这组数据仅用于比较输出后的内存。
+
+四个分屏连续执行五波不同标识符日志，每个分屏每波 50,000 行，合计 100 万行。全程前台的一次运行中，各波输出后为 31.62–32.23 MB，生命周期峰值为 33.52 MB。另一次运行恢复前台后曾采到 42.27 MB。独立设置助手打开外观页时物理占用为 35.28 MB，关闭后退出。这些负载会超过 30 MB。
+
+内核为可见网格按写入范围分配单元格。每 128 行回滚记录共享样式、目录和重复的字节前后缀，保留原有 50,000 行及 4,194,304 个历史单元格上限。已写满的数据块回收多余容量，字节种类较少时使用无损位编码。在独立内核基准中，对这类压缩随机日志执行一次全历史搜索，平均增加约 1.2 毫秒。搜索对长逻辑行分段匹配，并用差值记录命中位置。macOS 对连续 PTY 输出分批交付，每个会话最多有一批 32 KiB 输出等待主线程处理。
+
+在已安装 fish 且已运行过 xst 的 macOS 图形会话中可运行以下命令。
+
+```bash
+python3 scripts/bench-macos-memory.py --xst-only --rounds 3
+python3 scripts/bench-macos-memory.py --xst-only --workload distinct --rounds 2
+```
+
+第二条命令为每行生成不同的伪随机标识符。脚本输出 MiB，乘以 1.048576 可换算为表中的 MB。
+
 ## 外观与交互
 
 远程标签通过系统 OpenSSH 建立交互式 SSH 会话；两端的文件窗口在后台串行使用共享 Rust SFTP v3 客户端。macOS 在每个 SSH 会话的私有目录中创建控制套接字，文件传输复用该会话；Windows 使用系统 OpenSSH 的独立子进程。文件名以协议字段传输，上传完成后才发布到所选目标路径。[SFTP 实现](../crates/xst-core/src/sftp/mod.rs) · [C 接口](../crates/xst-core/include/xst_core.h)
@@ -110,7 +141,7 @@ Cargo workspace 在仓库根目录；共享终端状态机及 C ABI 在 `crates/
 
 macOS 标题栏与正文共用透明窗口，主题底色和背景图在同一图层组内合成。背景不透明度默认 94%，可调范围为 0% 到 100%。文字、光标与搜索栏独立绘制。设置通过应用菜单或 ⌘, 打开。
 
-设置支持系统等宽字体与用户字体、字号、光标形状与颜色、独立明暗调色板。ANSI 16 色可编辑，程序显式请求的 RGB 内容使用原色。Core Text 将变化的行直接绘制到当前可见分屏的 Metal 共享缓冲区，再用 blit 指令提交到窗口纹理。命令队列跨分屏共享，每个分屏最多有一次提交在途，离开窗口时释放绘制缓冲区。启动、更新源和配置路径见 [README](../README.md)。
+设置支持系统等宽字体与用户字体、字号、光标形状与颜色、独立明暗调色板。ANSI 16 色可编辑，程序显式请求的 RGB 内容使用原色。Core Text 按显示缩放和窗口色彩空间绘制脏行。每行的位图只延伸到最后一个有文字、背景色或选区的单元格，空行无需位图。Core Animation 在滚屏时移动已有图层，终端隐藏后释放行位图。启动、更新源和配置路径见 [README](../README.md)。
 
 ## 从空目录到公开预览
 

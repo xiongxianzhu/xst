@@ -32,7 +32,7 @@ xst 是采用自研 Rust 内核的终端。共享内核位于 Cargo workspace，
 | 改动 | 入口与边界 |
 | --- | --- |
 | ANSI 解析、字符宽度、折行、历史与选区 | [Rust 内核](crates/xst-core/src/lib.rs)。修改导出的 `xst_*` 接口时，同步更新 [C 头文件](crates/xst-core/include/xst_core.h) 和 Objective-C 调用方。回调中的字节只在同步调用期间有效。 |
-| shell、输入与显示 | `Session.m` 管理 Unix PTY 和子进程；`Terminal.m` 处理 AppKit 输入法、网格尺寸、Core Text 绘制与 Metal 显示。网格由 UI 线程串行访问。 |
+| shell、输入与显示 | `Session.m` 管理 Unix PTY 和子进程；`Terminal.m` 处理 AppKit 输入法、网格尺寸、Core Text 绘制与 Core Animation 行图层显示。网格由 UI 线程串行访问。 |
 | 标签、分屏、菜单和快捷键 | `Workspace.m` 管理会话布局和输入焦点；`App.m` 管理窗口与主菜单。键位定义在 `Shortcuts.m`，设置与帮助使用同一份定义。 |
 | 设置与外观 | `Config.m` 管理默认值、校验和配置文件。设置界面在 `Settings.m`，由独立的 `xst-settings.app` 按需加载。主进程与设置助手通过 `SettingsProcess.m` 通信。 |
 
@@ -40,7 +40,7 @@ xst 是采用自研 Rust 内核的终端。共享内核位于 Cargo workspace，
 
 ## 环境与构建
 
-在仓库根目录运行命令。内核使用支持 Edition 2024 的 Rust 工具链。构建和运行 macOS 客户端还需 Xcode Command Line Tools、macOS SDK 和 Metal 设备；应用的最低系统版本为 macOS 15。
+在仓库根目录运行命令。内核使用支持 Edition 2024 的 Rust 工具链。构建和运行 macOS 客户端还需 Xcode Command Line Tools 和 macOS SDK；应用的最低系统版本为 macOS 15。
 
 | 用途 | 命令 | 产物或行为 |
 | --- | --- | --- |

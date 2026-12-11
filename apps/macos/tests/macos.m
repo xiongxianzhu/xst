@@ -228,6 +228,32 @@ static void settingsUpdateChecks(void) {
 - (void)pasteFromBoard:(NSPasteboard *)board;
 - (void)copyToBoard:(NSPasteboard *)board;
 @end
+static CALayer *firstPaintedRow(Terminal *term) {
+    for (CALayer *layer in [term valueForKey:@"rowLayers"])
+        if (layer.contents) return layer;
+    return nil;
+}
+// Sample the actual row image at its displayed position, including after ring rotation.
+static CALayer *paintedRowAt(Terminal *term, NSInteger index) {
+    NSView *surface = [term valueForKey:@"renderer"];
+    CGFloat ch = [[term valueForKey:@"ch"] doubleValue];
+    NSPoint point = [surface convertPointToLayer:NSMakePoint(13, NSHeight(surface.bounds) - 12 - (index + .5) * ch)];
+    for (CALayer *layer in [term valueForKey:@"rowLayers"])
+        if (layer.contents && CGRectContainsPoint(layer.frame, point)) return layer;
+    return nil;
+}
+static BOOL redOrBlueRow(CALayer *layer, BOOL red) {
+    CGImageRef image = (__bridge CGImageRef)layer.contents;
+    if (!image) return NO;
+    uint8_t pixel[4] = {};
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef c = CGBitmapContextCreate(pixel, 1, 1, 8, 4, space,
+        (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    CGContextDrawImage(c, CGRectMake(0, 0, 1, 1), image);
+    CGContextRelease(c);
+    return pixel[3] == 255 && pixel[red ? 0 : 2] > 240 && pixel[red ? 2 : 0] < 16;
+}
 static void compositionStabilityTest(Config *config) {
     Terminal *term = [[Terminal alloc] initWithConfig:config session:[Session new]];
     NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 320, 160)
@@ -241,12 +267,13 @@ static void compositionStabilityTest(Config *config) {
     [term consume:[@"$ " dataUsingEncoding:NSUTF8StringEncoding]];
     for (NSAppearanceName mode in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
         win.appearance = [NSAppearance appearanceNamed:mode];
-        check(waitFor(2, ^BOOL { return win.keyWindow && [term valueForKey:@"pixels"] != nil; }),
+        check(waitFor(2, ^BOOL { return win.keyWindow && firstPaintedRow(term) != nil; }),
               @"预编辑测试窗口完成绘制");
         NSView *surface = [term valueForKey:@"renderer"];
+        [surface displayIfNeeded];
         NSRect paneFrame = surface.frame;
         check(NSEqualRects(paneFrame, term.bounds), @"输入画布与分屏对齐");
-        id pixels = [term valueForKey:@"pixels"];
+        id pixels = firstPaintedRow(term).contents;
         NSRect anchor = [term firstRectForCharacterRange:NSMakeRange(0, 0) actualRange:NULL];
         NSView *overlay = nil;
         for (NSString *text in @[@"n", @"ni", @"ni'hao", @"你好", @"拟好", @"你"]) {
@@ -257,13 +284,37 @@ static void compositionStabilityTest(Config *config) {
             NSView *current = [term valueForKey:@"markedView"];
             check(current.window == win && (!overlay || overlay == current), @"组词和切换候选复用同一预编辑视图");
             check(NSEqualPoints(anchor.origin, candidate.origin) && NSEqualRects(paneFrame, surface.frame) &&
-                  pixels == [term valueForKey:@"pixels"], @"拼音、候选和退格不移动锚点或重建终端画布");
+                  pixels == firstPaintedRow(term).contents, @"拼音、候选和退格不移动锚点或重建终端画布");
             overlay = current;
         }
         [term unmarkText];
         check(!overlay.superview && NSEqualRects(paneFrame, surface.frame) &&
               win.firstResponder == term && !term.hasMarkedText, @"取消组词恢复光标及输入焦点");
     }
+    [term consume:[@"\033[H\033[2J\033[48;2;255;0;0m \033[0m\r\n\033[48;2;0;0;255m \033[0m"
+        dataUsingEncoding:NSUTF8StringEncoding]];
+    check(waitFor(2, ^BOOL { return redOrBlueRow(paintedRowAt(term, 0), YES) && redOrBlueRow(paintedRowAt(term, 1), NO); }),
+          @"终端首行和次行实际呈现红、蓝背景");
+    for (NSColorSpace *space in @[NSColorSpace.sRGBColorSpace, NSColorSpace.displayP3ColorSpace]) {
+        win.colorSpace = space;
+        // Setting a profile on one screen does not emit AppKit's display-move callback.
+        [term viewDidChangeBackingProperties];
+        check(waitFor(2, ^BOOL {
+            CALayer *layer = paintedRowAt(term, 1);
+            CGImageRef image = (__bridge CGImageRef)layer.contents;
+            return image && CFEqual(CGImageGetColorSpace(image), space.CGColorSpace) && redOrBlueRow(layer, NO);
+        }), @"窗口切换 sRGB / Display P3 后行位图使用新的色彩空间，蓝色校色正确");
+    }
+    CALayer *blue = paintedRowAt(term, 1);
+    id bluePixels = blue.contents;
+    NSUInteger painted = 0;
+    for (CALayer *layer in [term valueForKey:@"rowLayers"]) if (layer.contents) painted++;
+    check(painted == 2 && NSWidth(blue.bounds) <= [[term valueForKey:@"cw"] doubleValue] + 1,
+          @"每行位图只覆盖可见字符，空行无位图");
+    NSString *scroll = [NSString stringWithFormat:@"\033[%d;1H\r\n", term.rows];
+    [term consume:[scroll dataUsingEncoding:NSUTF8StringEncoding]];
+    check(waitFor(2, ^BOOL { return paintedRowAt(term, 0) == blue && blue.contents == bluePixels &&
+        redOrBlueRow(blue, NO) && !paintedRowAt(term, 1); }), @"滚屏复用原图层并正确移动像素，露出的空行清除");
     [win close];
 }
 static void shellTest(NSString *path, Config *config, NSURL *dir) {
@@ -891,7 +942,7 @@ static void settingsSearchTest(Settings *panel) {
     [NSApp activateIgnoringOtherApps:YES];
     [window makeKeyAndOrderFront:nil];
     NSSearchField *field = [panel valueForKey:@"settingsSearch"];
-    NSTableView *results = [panel valueForKey:@"resultsTable"];
+    check(![panel valueForKey:@"resultsTable"], @"首次输入查询时才创建搜索结果列表");
     NSScrollView *content = [panel valueForKey:@"scroll"];
     NSEvent *find = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
         modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:window.windowNumber context:nil
@@ -905,6 +956,7 @@ static void settingsSearchTest(Settings *panel) {
         pump(.1);
     };
     query(@"shortcuts.newTab:");
+    NSTableView *results = [panel valueForKey:@"resultsTable"];
     check(content.hidden && results.numberOfRows == 1, @"首次搜索可按完整配置键查找未加载的快捷键页");
     [(NSTextView *)field.currentEditor doCommandBySelector:@selector(insertNewline:)];
     NSView *shortcut = [panel valueForKey:@"keyButtons"][@"newTab:"];
@@ -1241,7 +1293,7 @@ static void closeRootSplitTest(NSWindow *win, Config *cfg) {
         check(waitFor(3, ^BOOL {
             return !bottom.window && left.window == win && right.window == win &&
                    NSHeight(left.visibleRect) > topHeight && NSHeight(right.visibleRect) > topHeight &&
-                   [left valueForKey:@"pixels"] && [right valueForKey:@"pixels"] &&
+                   firstPaintedRow(left) && firstPaintedRow(right) &&
                    win.firstResponder == left && [left valueForKey:@"caret"];
         }), @"关闭底部分屏后左右终端填满窗口并恢复绘制和光标");
         verifyShellInput(win);
@@ -1427,6 +1479,15 @@ static void dockTest(Config *cfg) {
     tabMouse(second, NSEventTypeLeftMouseDown, top, 2);
     pump(.3);
     check(NSEqualRects(original, second.frame), @"标题栏双击恢复");
+    NSMenu *windowList = [NSApp.mainMenu itemWithTitle:@"Window"].submenu;
+    [windowList.delegate menuNeedsUpdate:windowList];
+    NSMenuItem *firstItem = nil;
+    for (NSMenuItem *item in windowList.itemArray)
+        if (item.target == first) firstItem = item;
+    check(firstItem && !firstItem.representedObject &&
+          [NSApp sendAction:firstItem.action to:firstItem.target from:firstItem] &&
+          waitFor(2, ^BOOL { return NSApp.keyWindow == first; }),
+          @"窗口菜单通过弱目标激活对应窗口");
     [second close];
     check(![(FixtureApplication *)NSApp requestedExit], @"其他窗口还有标签时继续运行");
     [first close];
@@ -1527,11 +1588,11 @@ static void clipboardSelectionTest(Config *cfg) {
     [term copyToBoard:board];
     check([[board stringForType:NSPasteboardTypeString] isEqual:@"中文"], @"双击宽字符右半格选择并复制词块");
     [term consume:[@"\033[0m\033[2J\033[Hx" dataUsingEncoding:NSUTF8StringEncoding]];
-    CGSize drawableSize = [(MTKView *)renderer drawableSize];
+    NSRect backingBounds = [renderer convertRectToBacking:renderer.bounds];
     for (int i = 0; i < 20; ++i) {
         [term consume:[@"\r\n\033[44m ~ \033[0m " dataUsingEncoding:NSUTF8StringEncoding]];
-        check(NSEqualRects(renderer.frame, term.bounds) && CGSizeEqualToSize([(MTKView *)renderer drawableSize], drawableSize),
-              @"彩色提示符连续换行和滚屏时保持显示纹理尺寸");
+        check(NSEqualRects(renderer.frame, term.bounds) && NSEqualRects([renderer convertRectToBacking:renderer.bounds], backingBounds),
+              @"彩色提示符连续换行和滚屏时保持画布尺寸");
     }
     NSInteger colsBefore = term.cols, rowsBefore = term.rows;
     NSString *edge = [NSString stringWithFormat:@"\0337\033[%ld;%ldH中\0338", (long)term.rows, (long)term.cols - 1];

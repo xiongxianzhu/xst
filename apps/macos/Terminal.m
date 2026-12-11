@@ -5,14 +5,6 @@
 #import <CoreText/CoreText.h>
 
 static const CGFloat Pad = 12;
-static id<MTLCommandQueue> SharedQueue(void) {
-    static id<MTLCommandQueue> queue;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
-    });
-    return queue;
-}
 static void Text(CGContextRef c, NSString *s, NSFont *font, NSColor *color, CGPoint pt, CGRect cell,
                  NSCache<NSString *, id> *cache) {
     if (!s.length) return;
@@ -71,19 +63,20 @@ static void XDrawCursorGlyph(Grid *grid, uint32_t x, uint32_t y, CGContextRef c,
     xst_cell(grid, x, y, &paint, CursorGlyph);
     CGContextRestoreGState(c);
 }
-// A shell session can outlive its visible Metal layer by hours.
+// A shell session can outlive its visible text layers by hours.
 @interface Terminal (Rendering)
 - (void)paintTerminal;
 - (void)scrollWheelDidEndTracking;
 - (void)drawCursorGlyph:(CGContextRef)c;
 - (void)drawMarkedTextInContext:(CGContextRef)c;
 @end
-@interface TerminalSurface : MTKView
+@interface TerminalSurface : NSView
 @property(nonatomic, weak) Terminal *terminal;
 @end
 @implementation TerminalSurface
 - (BOOL)isOpaque { return NO; }
-- (void)drawRect:(NSRect)dirty {
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer {
     [self.terminal paintTerminal];
 }
 - (NSView *)hitTest:(NSPoint)point {
@@ -192,11 +185,8 @@ typedef struct {
     HistoryScroller *_scroller;
     uint32_t _firstSlot;
     BOOL _paintedSelection;
-    BOOL _backingVolatile, _hasFocus, _force, _inFlight, _drawAgain, _suspended;
-    id<MTLBuffer> _pixels;
-    size_t _width, _height, _stride;
-    CGContextRef _surface;
-    id<MTLCommandQueue> _queue;
+    BOOL _hasFocus, _force, _suspended;
+    NSMutableArray<CALayer *> *_rowLayers;
     TerminalSurface *_renderer;
     TerminalCaret *_caret;
     MarkedTextView *_markedView;
@@ -231,17 +221,13 @@ typedef struct {
 - (void)attachRenderer {
     if (_renderer || !self.window || self.window.miniaturized || NSApp.hidden)
         return;
-    _queue = SharedQueue();
-    _renderer = [[TerminalSurface alloc] initWithFrame:self.bounds device:_queue.device];
-    // A prompt redraw or selection must never resize a presented Metal drawable.
+    _renderer = [[TerminalSurface alloc] initWithFrame:self.bounds];
     _renderer.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     _renderer.terminal = self;
-    _renderer.paused = YES;
-    _renderer.enableSetNeedsDisplay = YES;
-    _renderer.framebufferOnly = NO;
-    _renderer.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
-    _renderer.layer.opaque = NO;
-    ((CAMetalLayer *)_renderer.layer).maximumDrawableCount = 2;
+    _renderer.wantsLayer = YES;
+    _renderer.layer.masksToBounds = YES;
+    _renderer.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
+    _rowLayers = [NSMutableArray array];
     [self addSubview:_renderer];
     _force = YES;
     [_renderer setNeedsDisplay:YES];
@@ -251,9 +237,10 @@ typedef struct {
     _markedView = nil;
     [_caret removeFromSuperlayer];
     _caret = nil;
-    [self releaseSurface];
+    _rowLayers = nil;
+    _glyphLines[0] = nil;
+    _glyphLines[1] = nil;
     _renderer.terminal = nil;
-    [_renderer releaseDrawables];
     [_renderer removeFromSuperview];
     _renderer = nil;
 }
@@ -651,30 +638,11 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
     [self resetBlink];
 }
 - (void)inputWindowMoved:(NSNotification *)note { [self updateInputAnchor]; }
-- (void)makeBackingPurgeable {
-    if (!_inFlight && !_drawAgain && _pixels && !_backingVolatile) {
-        [_pixels setPurgeableState:MTLPurgeableStateVolatile];
-        _backingVolatile = YES;
-    }
-}
-- (void)releaseSurface {
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(makeBackingPurgeable) object:nil];
-    _backingVolatile = NO;
-    if (_surface) {
-        CGContextRelease(_surface);
-        _surface = NULL;
-    }
-    _pixels = nil;
-    _force = YES;
-}
 - (void)releaseInactiveStorage {
     if (!self.window || self.window.miniaturized || NSApp.hidden ||
         !(self.window.occlusionState & NSWindowOcclusionStateVisible)) {
         _suspended = YES;
         [self detachRenderer];
-    } else if (!self.window.keyWindow) {
-        // The presented frame remains on screen. Rebuild the CPU side on the next change.
-        [self releaseSurface];
     }
 }
 - (void)focusChanged:(NSNotification *)n {
@@ -690,8 +658,7 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
         _suspended = NO;
         [self attachRenderer];
         [_renderer setNeedsDisplay:YES];
-    }
-    if (!self.window.keyWindow || !(self.window.occlusionState & NSWindowOcclusionStateVisible)) {
+    } else {
         [self performSelector:@selector(releaseInactiveStorage) withObject:nil afterDelay:0.4];
     }
     [self resetBlink];
@@ -1065,132 +1032,93 @@ static NSArray<NSColor *> *ExtendedPalette(void) {
 static void Cell(void *ctx, uint32_t x, const uint8_t *p, size_t n, uint8_t w, XStyle s) {
     [(__bridge Terminal *)ctx cell:x bytes:p length:n width:w style:s];
 }
-- (BOOL)prepareSurface:(size_t)width height:(size_t)height {
-    if (_surface && _width == width && _height == height) {
-        if (!_backingVolatile) return YES;
-        _backingVolatile = NO;
-        if ([_pixels setPurgeableState:MTLPurgeableStateNonVolatile] != MTLPurgeableStateEmpty) return YES;
-        // Recreate the bitmap context and redraw from the grid after a real purge.
-    }
-    [self releaseSurface];
-    _width = width;
-    _height = height;
-    _stride = (4 * width + 255) & ~(size_t)255;
-    _pixels = [_queue.device newBufferWithLength:_stride * height options:MTLResourceStorageModeShared];
-    if (!_pixels)
-        return NO;
-    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    _surface =
-        CGBitmapContextCreate(_pixels.contents, width, height, 8, _stride, space,
-                              (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-    CGColorSpaceRelease(space);
-    return _surface != NULL;
+// Limit the bitmap to visible ink, including backgrounds, matches and selections of blank cells.
+typedef struct {
+    uint32_t columns;
+    uint64_t start, selectionStart, selectionEnd;
+} RowExtent;
+static void MeasureCell(void *ctx, uint32_t x, const uint8_t *p, size_t n, uint8_t width, XStyle style) {
+    RowExtent *extent = ctx;
+    uint64_t pos = extent->start + x;
+    if ((n && !(n == 1 && *p == ' ')) || style.bg != UINT32_MAX ||
+        (style.flags & (2 | 4 | XST_SEARCH_CURRENT | XST_SEARCH_MATCH)) ||
+        (extent->selectionStart != extent->selectionEnd && pos < extent->selectionEnd &&
+         pos + width > extent->selectionStart))
+        extent->columns = x + width;
 }
-static void BlitBand(id<MTLBlitCommandEncoder> blit, id<MTLBuffer> buffer, id<MTLTexture> texture,
-                     size_t stride, size_t sourceY, size_t destinationY, size_t height) {
-    if (!height) return;
-    [blit copyFromBuffer:buffer sourceOffset:sourceY * stride sourceBytesPerRow:stride
-     sourceBytesPerImage:stride * height sourceSize:MTLSizeMake(texture.width, height, 1)
-               toTexture:texture destinationSlice:0 destinationLevel:0
-       destinationOrigin:MTLOriginMake(0, destinationY, 0)];
+- (BOOL)paintRow:(uint32_t)row layer:(CALayer *)layer scale:(CGFloat)scale colorSpace:(CGColorSpaceRef)space {
+    RowExtent extent = {0, _paintOrigin + row * (_cols + 1), MIN(_anchor, _head), MAX(_anchor, _head)};
+    xst_row(_grid, row, true, &extent, MeasureCell);
+    if (!extent.columns) {
+        layer.contents = nil;
+        layer.bounds = CGRectZero;
+        return YES;
+    }
+
+    size_t width = (size_t)ceil(extent.columns * _cw * scale), height = (size_t)ceil(_ch * scale);
+    CGContextRef c = CGBitmapContextCreate(NULL, width, height, 8, 0, space,
+        (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    if (!c) return NO;
+    CGContextClearRect(c, CGRectMake(0, 0, width, height));
+    CGContextScaleCTM(c, scale, scale);
+    _rowContext = c;
+    _paintingRow = row;
+    xst_row(_grid, row, true, (__bridge void *)self, Cell);
+    [self flushASCII];
+    _rowContext = NULL;
+    CGImageRef image = CGBitmapContextCreateImage(c);
+    CGContextRelease(c);
+    if (!image) return NO;
+    layer.contents = CFBridgingRelease(image);
+    layer.bounds = CGRectMake(0, 0, width / scale, height / scale);
+    return YES;
 }
 - (void)paintTerminal {
-    if (!_grid || !_queue || _suspended || !self.window || self.window.miniaturized || NSApp.hidden ||
-        !_rows || _renderer.drawableSize.width < 1 || _renderer.drawableSize.height < 1)
-        return;
-    if (_inFlight) {
-        _drawAgain = YES;
-        return;
-    }
-    id<CAMetalDrawable> drawable = _renderer.currentDrawable;
-    if (!drawable)
-        return;
-    size_t w = drawable.texture.width, h = drawable.texture.height;
-    if (![self prepareSurface:w height:h])
-        return;
-    CGFloat scale = self.window.backingScaleFactor ?: 1, height = h / scale;
-    size_t top = (size_t)llround(Pad * scale);
-    size_t rowHeight = (size_t)llround(_ch * scale);
-    uint32_t visibleRows = rowHeight && h >= top ? (uint32_t)MIN((size_t)_rows, (h - top) / rowHeight) : 0;
-    BOOL reuse = !_force && !_paintedSelection && _anchor == _head &&
-                 Pad * scale == top && _ch * scale == rowHeight;
+    if (!_grid || !_renderer || _suspended || !self.window || self.window.miniaturized || NSApp.hidden) return;
     NSString *directory = _session.remoteHost || _session.foregroundSSH ? nil : (_session.workingDirectory ?: _session.initialDirectory);
     xst_directory_links(_grid, directory.UTF8String);
-    XScrollCopy copy = xst_begin_frame(_grid, visibleRows, reuse);
+    CGFloat scale = self.window.backingScaleFactor ?: 1;
+    BOOL reuse = !_force && !_paintedSelection && _anchor == _head && _rowLayers.count == (NSUInteger)_rows;
+    XScrollCopy copy = xst_begin_frame(_grid, _rows, reuse);
     if (!reuse && _firstSlot) {
-        _force = YES;
         _firstSlot = 0;
+        _force = YES;
     }
-    if (copy.count) {
-        _firstSlot = (_firstSlot + visibleRows + copy.source - copy.destination) % visibleRows;
-    }
+    if (copy.count) _firstSlot = (_firstSlot + _rows + copy.source - copy.destination) % _rows;
     _paintedSelection = _anchor != _head;
-    CGContextRef c = _surface;
-    CGContextSaveGState(c);
-    CGContextScaleCTM(c, scale, scale);
-    if (_force)
-        CGContextClearRect(c, CGRectMake(0, 0, w / scale, height));
+    _paintOrigin = xst_viewport_origin(_grid);
     ASCIIRun run;
     run.count = 0;
     _run = &run;
-    _rowContext = c;
-    _paintOrigin = xst_viewport_origin(_grid);
-    for (int row = 0; row < _rows; row++) {
-        if (!_force && !xst_row_dirty(_grid, row))
-            continue;
-        NSUInteger slot = (NSUInteger)row < visibleRows ? (_firstSlot + row) % visibleRows : (NSUInteger)row;
-        CGFloat base = height - Pad - (slot + 1) * _ch;
-        if (base + _ch <= 0) break;
-        CGContextSaveGState(c);
-        CGContextClearRect(c, CGRectMake(0, base, w / scale, _ch));
-        CGContextTranslateCTM(c, Pad, base);
-        _paintingRow = row;
-        xst_row(_grid, row, true, (__bridge void *)self, Cell);
-        [self flushASCII];
-        CGContextRestoreGState(c);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    while (_rowLayers.count > (NSUInteger)_rows) {
+        [_rowLayers.lastObject removeFromSuperlayer];
+        [_rowLayers removeLastObject];
     }
-    _rowContext = NULL;
+    while (_rowLayers.count < (NSUInteger)_rows) {
+        CALayer *layer = [CALayer layer];
+        layer.contentsFormat = kCAContentsFormatRGBA8Uint;
+        [_renderer.layer insertSublayer:layer atIndex:0];
+        [_rowLayers addObject:layer];
+    }
+    // Match the window's backing color space to avoid converting every row again at commit.
+    NSColorSpace *space = self.window.colorSpace ?: self.window.screen.colorSpace;
+    if (!space || space.colorSpaceModel != NSColorSpaceModelRGB) space = NSColorSpace.sRGBColorSpace;
+    BOOL complete = YES;
+    for (uint32_t row = 0; row < (uint32_t)_rows; row++) {
+        CALayer *layer = _rowLayers[(_firstSlot + row) % _rows];
+        if ((_force || xst_row_dirty(_grid, row)) && ![self paintRow:row layer:layer scale:scale colorSpace:space.CGColorSpace])
+            complete = NO;
+        if (!layer.contents) continue;
+        NSRect rect = NSMakeRect(Pad, NSHeight(_renderer.bounds) - Pad - (row + 1) * _ch,
+                                 CGRectGetWidth(layer.bounds), CGRectGetHeight(layer.bounds));
+        CGRect frame = [_renderer convertRectToLayer:rect];
+        if (!CGRectEqualToRect(layer.frame, frame)) layer.frame = frame;
+    }
+    [CATransaction commit];
     _run = NULL;
-    _force = NO;
-    CGContextRestoreGState(c);
-    CGContextFlush(c);
-    id<MTLCommandBuffer> cmd = [_queue commandBuffer];
-    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-    if (_firstSlot == 0) {
-        BlitBand(blit, _pixels, drawable.texture, _stride, 0, 0, h);
-    } else {
-        // Keep top/bottom padding fixed; present the two contiguous bands of the ring in screen order.
-        size_t split = _firstSlot * rowHeight;
-        size_t tail = (visibleRows - _firstSlot) * rowHeight;
-        size_t bottomPad = top + split + tail;
-        BlitBand(blit, _pixels, drawable.texture, _stride, 0, 0, top);
-        BlitBand(blit, _pixels, drawable.texture, _stride, top + split, top, tail);
-        BlitBand(blit, _pixels, drawable.texture, _stride, top, top + tail, split);
-        BlitBand(blit, _pixels, drawable.texture, _stride, bottomPad, bottomPad, h - bottomPad);
-    }
-    [blit endEncoding];
-    _inFlight = YES;
-    __weak Terminal *weak = self;
-    [cmd addCompletedHandler:^(id<MTLCommandBuffer> finished) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            Terminal *t = weak;
-            if (!t)
-                return;
-            t->_inFlight = NO;
-            if (finished.status == MTLCommandBufferStatusError)
-                t->_force = YES;
-            if (t->_drawAgain) {
-                t->_drawAgain = NO;
-                [t->_renderer setNeedsDisplay:YES];
-            }
-        });
-    }];
-    [cmd presentDrawable:drawable];
-    [cmd commit];
-    if (_pixels.length >= 1024 * 1024) {
-        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(makeBackingPurgeable) object:nil];
-        [self performSelector:@selector(makeBackingPurgeable) withObject:nil afterDelay:1.0 inModes:@[NSRunLoopCommonModes]];
-    }
+    _force = !complete;
 }
 - (void)keyDown:(NSEvent *)e {
     [self returnToPrompt];
@@ -1309,7 +1237,6 @@ static void BlitBand(id<MTLBlitCommandEncoder> blit, id<MTLBuffer> buffer, id<MT
 - (void)dealloc {
     if (_blink)
         dispatch_source_cancel(_blink);
-    [self releaseSurface];
     xst_free(_grid);
 }
 @end

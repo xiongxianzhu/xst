@@ -381,6 +381,7 @@ static NSString *const MesloDownload =
 - (void)updateSearch:(id)sender {
     NSString *query = [_settingsSearch.stringValue stringByTrimmingCharactersInSet:
                        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (query.length && !_resultsScroll) [self installSearchResults];
     _scroll.hidden = query.length > 0;
     _resultsScroll.hidden = !query.length;
     _noResults.hidden = YES;
@@ -487,6 +488,8 @@ static NSControl *FocusableSetting(NSView *view) {
     _settingsSearch.action = @selector(updateSearch:);
     ((SettingsWindow *)self.window).settingsSearch = _settingsSearch;
     [rail addSubview:_settingsSearch];
+}
+- (void)installSearchResults {
     _resultsTable = [SettingsResultsTable new];
     _resultsTable.headerView = nil;
     _resultsTable.dataSource = self;
@@ -840,11 +843,12 @@ static NSControl *FocusableSetting(NSView *view) {
 - (void)updateSample {
     NSDictionary *v = _config.values, *t = _config.colors, *f = v[@"font"];
     CGFloat size = [f[@"size"] doubleValue];
-    NSFont *face = [NSFontManager.sharedFontManager fontWithFamily:f[@"family"]
-                                                            traits:NSFixedPitchFontMask
-                                                            weight:5
-                                                              size:size]
-                       ?: [NSFont monospacedSystemFontOfSize:size weight:NSFontWeightRegular];
+    NSFont *face = nil;
+    if (![f[@"family"] isEqual:@"System Mono"]) {
+        face = [NSFontManager.sharedFontManager fontWithFamily:f[@"family"]
+            traits:NSFixedPitchFontMask weight:5 size:size];
+    }
+    if (!face) face = [NSFont monospacedSystemFontOfSize:size weight:NSFontWeightRegular];
     NSString *prompt = @"❯ ";
     NSString *line = [NSString stringWithFormat:@"%@ls\n文档/   src/   README.md\n%@", prompt, prompt];
     NSColor *accent = XColor(t[@"accent"]);

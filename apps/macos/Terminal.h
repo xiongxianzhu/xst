@@ -1,4 +1,4 @@
-#import <MetalKit/MetalKit.h>
+#import <Cocoa/Cocoa.h>
 #import "Session.h"
 #import "Config.h"
 @interface Terminal : NSView <NSTextInputClient>

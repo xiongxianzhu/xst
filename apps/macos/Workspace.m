@@ -1122,8 +1122,8 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     [self.window makeFirstResponder:_current.active];
     return YES;
 }
-// Coalesce session teardown bursts. Give AppKit and pending Metal completions
-// one turn to drop their buffers before asking malloc to return free pages.
+// Coalesce session teardown bursts. Give AppKit time
+// to release detached views before asking malloc to return free pages.
 static void ReclaimClosedSessions(void) {
     static BOOL scheduled;
     if (scheduled) return;
@@ -1187,7 +1187,7 @@ static void ReclaimClosedSessions(void) {
     Terminal *target = tab.active == pane ? Leaves(sibling).firstObject : tab.active;
     NSWindow *window = tab == _current ? self.window : nil;
     if (tab.root == parent) {
-        // Keep the surviving terminal views and their Metal surfaces attached as the split expands.
+        // Keep the surviving terminal views and their rendering layers attached as the split expands.
         tab.active = target;
         window.initialFirstResponder = target;
         [window makeFirstResponder:target];

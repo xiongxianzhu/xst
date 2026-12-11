@@ -54,8 +54,13 @@
 @property(nonatomic, strong) Workspace *workspace;
 @property(nonatomic, strong) WindowTint *tint;
 @property(nonatomic, strong) NSTitlebarAccessoryViewController *releaseAccessory;
+- (void)selectFromWindowMenu:(id)sender;
 @end
 @implementation TerminalWindow
+- (void)selectFromWindowMenu:(id)sender {
+    [self deminiaturize:nil];
+    [self makeKeyAndOrderFront:nil];
+}
 - (void)sendEvent:(NSEvent *)event {
     [super sendEvent:event];
     if (event.type != NSEventTypeFlagsChanged || !self.keyWindow) return;
@@ -228,7 +233,7 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     }
     // AppKit's stock Window menu uses the system language. Populate window
     // titles here so live language changes keep xst's commands consistent.
-    while (menu.itemArray.lastObject.representedObject || menu.itemArray.lastObject.tag == 101)
+    while (menu.itemArray.lastObject.action == @selector(selectFromWindowMenu:) || menu.itemArray.lastObject.tag == 101)
         [menu removeItemAtIndex:menu.numberOfItems - 1];
     if (!_windows.count)
         return;
@@ -237,17 +242,12 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     [menu addItem:separator];
     for (TerminalWindow *win in _windows) {
         NSMenuItem *item = [menu addItemWithTitle:win.title
-                                           action:@selector(selectWindow:)
+                                           action:@selector(selectFromWindowMenu:)
                                     keyEquivalent:@""];
-        item.representedObject = win;
-        item.target = self;
+        // The menu can outlive a closed window. NSMenuItem's target is weak.
+        item.target = win;
         item.state = win.isMainWindow ? NSControlStateValueOn : NSControlStateValueOff;
     }
-}
-- (void)selectWindow:(NSMenuItem *)item {
-    NSWindow *win = item.representedObject;
-    [win deminiaturize:nil];
-    [win makeKeyAndOrderFront:nil];
 }
 - (void)updateStatusItem {
     if (![_config.values[@"menuBarExtra"] boolValue]) {
@@ -279,7 +279,8 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
 - (void)apply {
     NSString *style = _config.values[@"appIcon"];
     if (![_appliedIcon isEqual:style]) {
-        NSImage *icon = XAppIcon(style, 512);
+        // AppKit rasterizes the replacement at the requested point size.
+        NSImage *icon = XAppIcon(style, 128);
         if (icon) {
             NSApp.applicationIconImage = icon;
             _appliedIcon = [style copy];
@@ -393,7 +394,9 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     // Start the PTY at its actual size while AppKit finishes activating the window.
     [win.contentView layoutSubtreeIfNeeded];
     [workspace newTab:nil];
-    [self apply];
+    [tint updateBackground];
+    [self refreshReleaseButtons];
+    [self menus];
     [win makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 }

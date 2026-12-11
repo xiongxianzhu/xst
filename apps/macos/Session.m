@@ -9,6 +9,7 @@
 #import <sys/wait.h>
 #import <fcntl.h>
 #import <poll.h>
+#import <time.h>
 #import <signal.h>
 #import <stdatomic.h>
 
@@ -34,6 +35,14 @@ NSString *XTerminalTypeInDatabase(NSString *directory) {
     if (!stat(path, &info) && S_ISREG(info.st_mode) && info.st_size > 0 && !access(path, R_OK))
         return @"xterm-xst";
     return @"xterm-256color";
+}
+static dispatch_queue_t PTYReadQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("xst.pty.read", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
 }
 @implementation Session {
     int _master;
@@ -132,40 +141,48 @@ NSString *XTerminalTypeInDatabase(NSString *directory) {
         return error;
     }
     fcntl(fd, F_SETFD, FD_CLOEXEC);
-    _reader = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0,
-                                     dispatch_queue_create("xst.pty.read", DISPATCH_QUEUE_SERIAL));
+    _reader = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, PTYReadQueue());
     __weak Session *weak = self;
+    __weak dispatch_source_t sourceRef = _reader;
     dispatch_source_set_event_handler(_reader, ^{
+        // A macOS PTY can wake for individual 1 KiB packets. Combine bursts
+        // on the reader thread so the main thread parses and updates once.
         char buf[32768];
-        NSMutableData *chunk = [NSMutableData data];
+        size_t length = 0;
         BOOL ended = NO;
-        while (chunk.length < 256 * 1024) {
-            ssize_t n = read(fd, buf, sizeof(buf));
+        uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        while (length < sizeof(buf)) {
+            ssize_t n = read(fd, buf + length, sizeof(buf) - length);
             if (n > 0) {
-                [chunk appendBytes:buf length:n];
+                length += (size_t)n;
                 continue;
             }
-            if (n < 0 && errno == EINTR)
-                continue;
-            ended = n == 0 || errno != EAGAIN;
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == EAGAIN) {
+                if (length >= 1024 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start < 1000000) {
+                    struct pollfd watch = {fd, POLLIN, 0};
+                    if (poll(&watch, 1, 1) > 0) continue;
+                }
+            } else ended = YES;
             break;
         }
-        if (!chunk.length && !ended)
-            return;
-        // At most one pending batch. Backpressure never drops shell bytes.
-        dispatch_sync(dispatch_get_main_queue(), ^{
+        if (!length && !ended) return;
+        NSData *chunk = length ? [NSData dataWithBytes:buf length:length] : nil;
+        dispatch_source_t source = sourceRef;
+        if (!source) return;
+        // One outstanding batch per PTY. Other sources keep draining while
+        // AppKit consumes this one, including when it closes the session.
+        dispatch_suspend(source);
+        dispatch_async(dispatch_get_main_queue(), ^{
             Session *s = weak;
-            if (!s || atomic_load(&s->_closed))
-                return;
-            if (chunk.length) {
-                if (s.output)
-                    s.output(chunk);
+            if (s && !atomic_load(&s->_closed)) {
+                if (chunk && s.output) s.output(chunk);
+                if (ended) {
+                    [s stop];
+                    if (s.ended) s.ended();
+                }
             }
-            if (ended) {
-                [s stop];
-                if (s.ended)
-                    s.ended();
-            }
+            dispatch_resume(source);
         });
     });
     dispatch_source_set_cancel_handler(_reader, ^{

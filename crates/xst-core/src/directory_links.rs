@@ -124,7 +124,8 @@ impl Grid {
                     && let Some(base) = {
                         let y = left / self.cols;
                         if y < self.offset {
-                            self.history[self.history.len() - self.offset + y]
+                            self.history
+                                .row(self.history.len() - self.offset + y)
                                 .cwd
                                 .as_deref()
                         } else {
