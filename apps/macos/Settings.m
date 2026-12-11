@@ -67,28 +67,6 @@ static NSString *const MesloDownload =
 }
 @end
 
-@interface SettingsSearchField : NSSearchField
-@end
-@implementation SettingsSearchField
-- (BOOL)becomeFirstResponder {
-    BOOL accepted = [super becomeFirstResponder];
-    self.needsDisplay = YES;
-    return accepted;
-}
-- (void)textDidEndEditing:(NSNotification *)note {
-    [super textDidEndEditing:note];
-    self.needsDisplay = YES;
-}
-- (void)drawRect:(NSRect)dirty {
-    [super drawRect:dirty];
-    if (!self.window.keyWindow || !self.currentEditor || self.window.firstResponder != self.currentEditor) return;
-    [[NSColor.controlAccentColor colorWithAlphaComponent:.09] setFill];
-    NSRect frame = NSInsetRect(self.bounds, 1, 1);
-    CGFloat radius = NSHeight(frame) / 2;
-    [[NSBezierPath bezierPathWithRoundedRect:frame xRadius:radius yRadius:radius] fill];
-}
-@end
-
 @interface SettingsWindow : XSTWindow
 @property(nonatomic, weak) NSTextField *hexField;
 @property(nonatomic, weak) NSSearchField *settingsSearch;
@@ -140,31 +118,56 @@ static NSString *const MesloDownload =
 
 @interface IconChoiceButton : NSButton
 @end
-@implementation IconChoiceButton
+@implementation IconChoiceButton {
+    NSTrackingArea *_pointerArea;
+}
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
-- (void)drawFocusRingMask {
-    [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:9 yRadius:9] fill];
+- (BOOL)becomeFirstResponder {
+    self.needsDisplay = YES;
+    return [super becomeFirstResponder];
+}
+- (BOOL)resignFirstResponder {
+    self.needsDisplay = YES;
+    return [super resignFirstResponder];
+}
+- (void)mouseEntered:(NSEvent *)event { self.needsDisplay = YES; }
+- (void)mouseExited:(NSEvent *)event { self.needsDisplay = YES; }
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (!_pointerArea) {
+        _pointerArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited |
+            NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil];
+        [self addTrackingArea:_pointerArea];
+    }
 }
 - (void)drawRect:(NSRect)dirty {
     BOOL selected = self.state == NSControlStateValueOn;
-    NSColor *tint = selected ? NSColor.controlAccentColor : NSColor.labelColor;
-    [[tint colorWithAlphaComponent:self.highlighted ? .23 : (selected ? .15 : .055)] setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:9 yRadius:9] fill];
-    CGFloat center = NSMidX(self.bounds);
-    [self.image drawInRect:NSMakeRect(center - 32, 5, 64, 64) fromRect:NSZeroRect
-                 operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
-    NSDictionary *attrs = @{NSFontAttributeName: self.font, NSForegroundColorAttributeName: NSColor.labelColor};
-    NSSize size = [self.title sizeWithAttributes:attrs];
-    [self.title drawAtPoint:NSMakePoint(round(center - size.width / 2), NSHeight(self.bounds) - size.height - 7)
-             withAttributes:attrs];
+    NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:10 yRadius:10];
     if (selected) {
-        NSImage *check = [NSImage imageWithSystemSymbolName:@"checkmark" accessibilityDescription:nil];
-        check = [check imageWithSymbolConfiguration:[NSImageSymbolConfiguration
-                                                        configurationWithPaletteColors:@[NSColor.controlAccentColor]]];
-        [check drawInRect:NSMakeRect(NSWidth(self.bounds) - 19, 6, 13, 13) fromRect:NSZeroRect
-                operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+        BOOL dark = [[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
+        [(dark ? [NSColor colorWithSRGBRed:65/255.0 green:70/255.0 blue:78/255.0 alpha:1] : NSColor.whiteColor) setFill];
+        [shape fill];
     }
+    BOOL focused = self.window.keyWindow && self.window.firstResponder == self;
+    if (focused || self.highlighted || (self.window.keyWindow && NSPointInRect([self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil], self.visibleRect))) {
+        [[NSColor.labelColor colorWithAlphaComponent:focused ? .16 : (self.highlighted ? .11 : .055)] setFill];
+        [shape fill];
+    }
+    CGFloat center = NSMidX(self.bounds);
+    NSRect icon = NSMakeRect(center - 20, 9, 40, 40);
+    CGContextRef context = NSGraphicsContext.currentContext.CGContext;
+    if (self.image.isTemplate) CGContextBeginTransparencyLayer(context, NULL);
+    [self.image drawInRect:icon fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+    if (self.image.isTemplate) {
+        [NSColor.labelColor setFill];
+        NSRectFillUsingOperation(icon, NSCompositingOperationSourceIn);
+        CGContextEndTransparencyLayer(context);
+    }
+    NSDictionary *attrs = @{NSFontAttributeName:[NSFont systemFontOfSize:13 weight:selected ? NSFontWeightSemibold : NSFontWeightRegular],
+                            NSForegroundColorAttributeName:NSColor.labelColor};
+    NSSize size = [self.title sizeWithAttributes:attrs];
+    [self.title drawAtPoint:NSMakePoint(round(center - size.width / 2), 53) withAttributes:attrs];
 }
 @end
 
@@ -451,7 +454,7 @@ static NSControl *FocusableSetting(NSView *view) {
 }
 - (void)installSearchInRail:(NSView *)rail {
     _searchIndex = [NSMutableArray array];
-    _settingsSearch = [[SettingsSearchField alloc] initWithFrame:NSMakeRect(12, NSHeight(rail.bounds) - 98, 150, 24)];
+    _settingsSearch = [[NSSearchField alloc] initWithFrame:NSMakeRect(12, NSHeight(rail.bounds) - 98, 150, 24)];
     _settingsSearch.focusRingType = NSFocusRingTypeNone;
     _settingsSearch.autoresizingMask = NSViewMinYMargin;
     _settingsSearch.placeholderString = XText(@"搜索设置", @"Search settings");
@@ -998,31 +1001,34 @@ static NSControl *FocusableSetting(NSView *view) {
 - (void)buildAppIconChoices {
     [self group:XText(@"应用图标", @"App icon")];
     NSStackView *choices = [NSStackView new];
-    choices.spacing = 10;
+    choices.spacing = 4;
+    choices.distribution = NSStackViewDistributionFillEqually;
+    choices.edgeInsets = NSEdgeInsetsMake(4, 4, 4, 4);
+    choices.wantsLayer = YES;
+    choices.layer.cornerRadius = 13;
+    choices.layer.backgroundColor = [NSColor colorWithSRGBRed:.35 green:.39 blue:.43 alpha:.08].CGColor;
     [choices setAccessibilityRole:NSAccessibilityRadioGroupRole];
     [choices setAccessibilityLabel:XText(@"应用图标", @"App icon")];
-    NSString *defaultName = XText(@"幻彩光标猫（默认）", @"Prism Cursor Cat (Default)");
-    NSFont *font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
-    CGFloat width = ceil([defaultName sizeWithAttributes:@{NSFontAttributeName: font}].width) + 20;
     for (NSString *style in @[@"cursor-cat", @"classic"]) {
-        NSString *name = [style isEqual:@"cursor-cat"] ? defaultName : XText(@"经典", @"Classic");
+        NSString *name = [style isEqual:@"cursor-cat"] ? XText(@"幻彩光标猫", @"Prism Cursor Cat") : XText(@"经典", @"Classic");
         IconChoiceButton *button = [IconChoiceButton buttonWithTitle:name target:self action:@selector(selectAppIcon:)];
         [button setButtonType:NSButtonTypeRadio];
         button.identifier = style;
         button.bordered = NO;
-        button.focusRingType = NSFocusRingTypeExterior;
-        button.font = font;
-        button.image = XAppIcon(style, 64);
+        button.focusRingType = NSFocusRingTypeNone;
+        BOOL classic = [style isEqual:@"classic"];
+        button.image = [NSBundle.mainBundle imageForResource:classic ? @"ClassicPreview" : @"CursorCatPreview"];
+        if (classic) button.image.template = YES;
         [button setAccessibilityElement:YES];
         [button setAccessibilityRole:NSAccessibilityRadioButtonRole];
         [button setAccessibilityLabel:name];
-        [button.widthAnchor constraintEqualToConstant:width].active = YES;
-        [button.heightAnchor constraintEqualToConstant:92].active = YES;
+        [button.heightAnchor constraintEqualToConstant:78].active = YES;
         [choices addArrangedSubview:button];
         [self indexSetting:name view:button keys:@[@"appIcon", style]];
     }
     _iconChoices = choices.arrangedSubviews;
     [_content addArrangedSubview:choices];
+    [choices.widthAnchor constraintEqualToAnchor:_content.widthAnchor].active = YES;
 }
 - (void)buildAppearance {
     [self addSample];

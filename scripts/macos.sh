@@ -76,6 +76,8 @@ mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
 cp "$contents/Info.plist" "$helper/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier com.quwei.xst.settings' -c 'Set :CFBundleExecutable xst-settings' -c 'Set :CFBundleName xst Settings' -c 'Delete :CFBundleIconFile' -c 'Add :LSUIElement bool true' "$helper/Contents/Info.plist"
 cp "$contents"/Resources/{DockPrompt,DockCursorCat,MenuPromptTemplate*,MenuCursorCatTemplate*}.png "$helper/Contents/Resources/"
+cp assets/xst.png "$helper/Contents/Resources/ClassicPreview.png"
+cp assets/icons/cursor-cat/xst.png "$helper/Contents/Resources/CursorCatPreview.png"
 xcrun clang -arch "$arch" -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0 -Iapps/macos \
   apps/macos/settings-helper/main.m apps/macos/{Settings,RemoteHostsView,Config,Language,Shortcuts,Session,Wallpaper,XSTWindow}.m \
   -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa -framework CoreText -framework QuartzCore -o "$helper/Contents/MacOS/xst-settings"

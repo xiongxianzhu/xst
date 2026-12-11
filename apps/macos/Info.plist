@@ -5,8 +5,8 @@
 <key>CFBundleName</key><string>xst</string>
 <key>CFBundleExecutable</key><string>xst</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.45</string>
-<key>CFBundleVersion</key><string>46</string>
+<key>CFBundleShortVersionString</key><string>0.1.46</string>
+<key>CFBundleVersion</key><string>47</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>XSTReleaseRepository</key><string>xiongxianzhu/xst</string>
 <key>CFBundleIconFile</key><string>TerminalPrompt.icns</string>
