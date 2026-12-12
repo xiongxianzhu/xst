@@ -29,6 +29,7 @@
 #include "remote_theme.hpp"
 #include "xst_core.h"
 #include "../common/colors.h"
+#include "../common/pane_drop.h"
 using Microsoft::WRL::ComPtr;
 static ComPtr<ID2D1Factory> d2d;
 static ComPtr<IDWriteFactory> dw;
@@ -41,6 +42,7 @@ static HINSTANCE instance;
 constexpr UINT Refresh = WM_APP + 1;
 static HWND newWindow();
 static void showEditor(HWND owner, bool rename, int initialSection = 0);
+static void notifyTraySettingsChanged();
 
 static void setTerminalOpacity(HWND hwnd, int percent) {
     percent = std::clamp(percent, 20, 100);
@@ -224,6 +226,8 @@ struct Pane {
 };
 struct Node {
     RECT bounds{};
+    std::wstring caption;
+    int contentTop = 0;
     std::unique_ptr<Pane> pane;
     std::vector<std::unique_ptr<Pane>> underneath;
     std::unique_ptr<Node> a, b;
@@ -262,6 +266,93 @@ static Node *at(Node *node, int x, int y) {
     }
     return node;
 }
+static bool paneMotionEnabled() {
+    BOOL animate = FALSE;
+    HIGHCONTRASTW hc{sizeof hc};
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animate,0);
+    SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof hc,&hc,0);
+    return animate && !(hc.dwFlags & HCF_HIGHCONTRASTON);
+}
+static float paneProgress(ULONGLONG now, ULONGLONG started, int duration) {
+    if (!started || now-started>=static_cast<ULONGLONG>(duration)) return 1.f;
+    float t=1.f-float(now-started)/duration;
+    return 1.f-t*t*t;
+}
+// Reuse the window's frame timer. The visual never resizes a PTY or changes hit regions.
+struct PanePreview {
+    uint64_t target = 0;
+    RECT from{}, to{};
+    float startOpacity = 0;
+    ULONGLONG started = 0;
+
+    RECT frame(ULONGLONG now, float &opacity) const {
+        double remaining = 1.-paneProgress(now,started,PanePreviewMs);
+        auto mix = [remaining](LONG a,LONG b) { return std::lround(b+(a-b)*remaining); };
+        opacity = float(.18 + (startOpacity-.18)*remaining);
+        return {mix(from.left,to.left), mix(from.top,to.top),
+                mix(from.right,to.right), mix(from.bottom,to.bottom)};
+    }
+    void show(HWND window, uint64_t id, RECT rect) {
+        if (target == id && EqualRect(&to,&rect)) return;
+        auto now = GetTickCount64();
+        InvalidateRect(window,&to,FALSE);
+        if (id == target) from = frame(now,startOpacity);
+        else { from = rect; startOpacity = .07f; }
+        target = id;
+        to = rect;
+        started = paneMotionEnabled() ? now : 0;
+        InvalidateRect(window,&to,FALSE);
+    }
+};
+struct PaneLift {
+    RECT source{};
+    POINT grab{}, pointer{};
+    ULONGLONG started = 0;
+    ComPtr<ID2D1Bitmap> image;
+    ComPtr<ID2D1Layer> layer;
+    ComPtr<ID2D1RoundedRectangleGeometry> mask;
+    bool captured = false;
+
+    void draw(ID2D1HwndRenderTarget *rt, ID2D1SolidColorBrush *ink, RECT area, int pad, unsigned bg) {
+        auto w=source.right-source.left, h=source.bottom-source.top;
+        float radius=std::min<float>(pad*1.2f,std::min(w,h)*.5f);
+        if (!captured) {
+            captured=true;
+            auto crop=D2D1::RectU(source.left,source.top,source.right,source.bottom);
+            auto shape=D2D1::RoundedRect(D2D1::RectF(0,0,float(w),float(h)),radius,radius);
+            if (FAILED(rt->CreateBitmap(D2D1::SizeU(w,h),D2D1::BitmapProperties(rt->GetPixelFormat()),&image)) ||
+                FAILED(image->CopyFromRenderTarget(nullptr,rt,&crop)) ||
+                FAILED(rt->CreateLayer(nullptr,&layer)) || FAILED(d2d->CreateRoundedRectangleGeometry(shape,&mask))) {
+                image.Reset();
+                started=0;
+            }
+        }
+        if (!image) return;
+        float t=paneProgress(GetTickCount64(),started,PaneLiftMs);
+        if (t==1.f) started=0;
+        float scale=1.f-(1.f-float(XST_PANE_LIFT_SCALE))*t;
+        float x=pointer.x-(grab.x-source.left)*scale;
+        float y=pointer.y-(grab.y-source.top)*scale-pad*.75f*t;
+        // Keep the whole snapshot visible even for a full-height source.
+        float inset=std::min<float>(pad*.55f*t,std::min(w,h)*(1.f-scale)*.5f);
+        x=std::clamp(x,area.left+inset,std::max(area.left+inset,area.right-w*scale-inset));
+        y=std::clamp(y,area.top+inset,std::max(area.top+inset,area.bottom-h*scale-inset));
+        ink->SetColor(D2D1::ColorF(bg,.97f));
+        rt->FillRectangle(D2D1::RectF(source.left,source.top,source.right,source.bottom),ink);
+        rt->PushAxisAlignedClip(D2D1::RectF(area.left,area.top,area.right,area.bottom),D2D1_ANTIALIAS_MODE_ALIASED);
+        rt->SetTransform(D2D1::Matrix3x2F::Scale(scale,scale)*D2D1::Matrix3x2F::Translation(x,y));
+        ink->SetColor(D2D1::ColorF(0u,.020f*t));
+        for (int i=1;i<=10;++i) {
+            float d=i*pad*.12f, shift=pad*.38f;
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(-d,shift-d,w+d,h+shift+d),radius+d,radius+d),ink);
+        }
+        rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(),mask.Get()),layer.Get());
+        rt->DrawBitmap(image.Get());
+        rt->PopLayer();
+        rt->SetTransform(D2D1::Matrix3x2F::Identity());
+        rt->PopAxisAlignedClip();
+    }
+};
 struct Workspace {
     HWND hwnd{};
     std::unique_ptr<WindowBar> toolbar;
@@ -285,10 +376,19 @@ struct Workspace {
     int thumbGrabOffset = 0;
     Node *divider = nullptr;
     int dividerGrabOffset = 0;
+    uint64_t movingPane = 0;
+    PanePreview panePreview;
+    PaneLift lift;
+    RECT findBounds{};
+    unsigned accent = 0x339cff;
     wchar_t surrogate = 0;
     uint32_t ansi[16]{};
 
     std::unique_ptr<OutputSearchBar> findBar;
+    std::unique_ptr<PaneTitleEditor> paneEditor;
+    uint64_t editingPane = 0;
+    UINT_PTR editorToken = 0;
+    ComPtr<IDWriteTextFormat> captionFont;
     std::wstring searchText;
     bool searchPending = false;
     ULONGLONG searchUpdated = 0;
@@ -381,11 +481,19 @@ struct Workspace {
         return node;
     }
     void layoutFind() {
+        findBounds = {};
         if (!findBar) return;
         RECT r;GetClientRect(hwnd,&r);
         int margin=dip(hwnd,5);
         int width=std::min<int>(dip(hwnd,340),std::max(1L,r.right-2*margin));
-        findBar->place(r.right-width-margin,bar+margin,width,dip(hwnd,36));
+        int top=bar+margin;
+        if (!pages.empty()) visit(page().root.get(),[&](Node *n) {
+            if (n->bounds.top==bar && n->bounds.right>r.right-width-margin && (!page().root->pane || !n->caption.empty()))
+                top=std::max(top,n->contentTop+dip(hwnd,2));
+        });
+        int height=dip(hwnd,OutputSearchBar::barHeight);
+        findBounds={r.right-width-margin,top,r.right-margin,top+height};
+        findBar->place(findBounds.left,top,width,height);
     }
     void updateFind(int step = 0) {
         if (!findBar || pages.empty()) return;
@@ -448,6 +556,7 @@ struct Workspace {
     }
     void writeNode(std::ostream &out, const Node &node) {
         if (node.pane) {
+            if (!node.caption.empty()) out << "title " << std::quoted(utf8(node.caption)) << '\n';
             if (!node.underneath.empty()) {
                 out << "layers " << node.underneath.size() << '\n';
                 for (const auto &under : node.underneath) writePane(out, *under);
@@ -488,8 +597,15 @@ struct Workspace {
     std::unique_ptr<Node> readNode(std::istream &in, Page &tab, int depth, size_t &count) {
         std::string kind;
         if (depth > 64 || ++count > 511 || !(in >> kind)) return {};
+        std::string caption;
+        if (kind=="title") {
+            if (!(in >> std::quoted(caption) >> kind) || caption.size()>512 ||
+                caption.find_first_of("\r\n")!=std::string::npos || kind=="right" || kind=="down") return {};
+        }
         if (kind == "pane" || kind == "remote" || kind == "remote-password" || kind == "layers") {
             auto node = std::make_unique<Node>();
+            node->caption=wide(caption.data(),int(caption.size()));
+            if (node->caption.size()>128) return {};
             bool active = false;
             if (kind == "layers") {
                 size_t covered;
@@ -562,8 +678,9 @@ struct Workspace {
         n->bounds = r;
         if (n->pane) {
             Pane &p = *n->pane;
+            n->contentTop=r.top+(n->caption.empty() ? pad : dip(hwnd,28));
             int cols = std::clamp<int>((r.right - r.left - 2 * pad) / cw, 1, 1000);
-            int rows = std::clamp<int>((r.bottom - r.top - 2 * pad) / ch, 1, 500);
+            int rows = std::clamp<int>((r.bottom - n->contentTop - pad) / ch, 1, 500);
             auto fit = [&](Pane &pane) {
                 if (cols == pane.cols && rows == pane.rows) return;
                 // Interpret queued output using the grid dimensions it was written for.
@@ -601,6 +718,10 @@ struct Workspace {
         r.top = std::min<LONG>(bar, r.bottom);
         if (!pages.empty())
             layoutNode(page().root.get(), r);
+        if (paneEditor) {
+            if (pages.empty() || editingPane!=page().active->id) finishPaneTitle(true,false);
+            else paneEditor->place(editorBounds(find(page().root,page().active)->get()));
+        }
         layoutFind();
         if (findBar) updateFind();
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -617,6 +738,7 @@ struct Workspace {
     void activate(size_t i) {
         if (i >= pages.size())
             return;
+        cancelPaneMove();
         index = i;
         page().completed = false;
         divider = nullptr;
@@ -664,11 +786,8 @@ struct Workspace {
         }
         return false;
     }
-    void split(bool side, bool before = false) {
-        auto child = makePane();
-        if (!child)
-            return;
-        auto leaf = find(page().root, page().active);
+    void insertBeside(Pane *target, std::unique_ptr<Node> child, bool side, bool before) {
+        auto leaf = find(page().root, target);
         auto tree = std::make_unique<Node>();
         tree->side = side;
         tree->a = std::move(*leaf);
@@ -676,29 +795,132 @@ struct Workspace {
         page().active = tree->b->pane.get();
         if (before) std::swap(tree->a, tree->b);
         *leaf = std::move(tree);
+    }
+    void split(bool side, bool before = false) {
+        cancelPaneMove();
+        auto child = makePane();
+        if (!child)
+            return;
+        insertBeside(page().active, std::move(child), side, before);
         tabText(index);
         layout();
         SetFocus(hwnd);
         focusInput();
     }
-    Pane *prune(std::unique_ptr<Node> &root, Pane *p) {
+    Pane *prune(std::unique_ptr<Node> &root, Pane *p, std::unique_ptr<Node> *detached = nullptr) {
         if (root->pane)
             return nullptr;
         if (root->a->pane.get() == p || root->b->pane.get() == p) {
-            auto survivor = root->a->pane.get() == p ? std::move(root->b) : std::move(root->a);
+            bool first = root->a->pane.get() == p;
+            if (detached) *detached = std::move(first ? root->a : root->b);
+            auto survivor = first ? std::move(root->b) : std::move(root->a);
             root = std::move(survivor);
             Node *nearest = root.get();
             while (!nearest->pane)
                 nearest = nearest->a.get();
             return nearest->pane.get();
         }
-        if (auto next = prune(root->a, p))
+        if (auto next = prune(root->a, p, detached))
             return next;
-        return prune(root->b, p);
+        return prune(root->b, p, detached);
+    }
+    RECT editorBounds(Node *n) {
+        auto r=n->bounds;
+        int mid=(r.left+r.right)/2;
+        int half=std::max(1,std::min<int>(dip(hwnd,110),(r.right-r.left)/2-pad));
+        return {mid-half,r.top,mid+half,r.top+dip(hwnd,28)};
+    }
+    void finishPaneTitle(bool save,bool focus) {
+        if (!paneEditor) return;
+        auto editor=std::move(paneEditor);
+        auto name=editor->value();
+        ++editorToken;
+        editor.reset();
+        if (save) {
+            auto start=name.find_first_not_of(L" \t\r\n");
+            name=start==name.npos ? L"" : name.substr(start,name.find_last_not_of(L" \t\r\n")-start+1);
+            for (auto &tab:pages) visit(tab.root.get(),[&](Node *n){
+                if (n->pane->id==editingPane) n->caption=name;
+            });
+        }
+        editingPane=0;
+        if (!pages.empty()) {
+            layout();
+            if (focus) { SetFocus(hwnd); focusInput(); }
+        }
+    }
+    void editPaneTitle() {
+        if (pages.empty() || paneEditor) return;
+        cancelPaneMove();
+        closeFind();
+        auto n=find(page().root,page().active)->get();
+        editingPane=n->pane->id;
+        paneEditor=makePaneTitleEditor(hwnd,++editorToken,n->caption,dark);
+        paneEditor->place(editorBounds(n));
+        paneEditor->focus();
+    }
+    RECT paneGrip(Node *n) {
+        if (!n || !n->pane || (page().root->pane && n->caption.empty())) return {};
+        auto r=n->bounds;
+        if (!n->caption.empty()) return editorBounds(n);
+        int mid=(r.left+r.right)/2;
+        int half=std::min<int>(dip(hwnd,32),(r.right-r.left)/2-pad);
+        if (half<pad || r.bottom-r.top<2*pad) return {};
+        return {mid-half,r.top,mid+half,r.top+pad};
+    }
+    void cancelPaneMove() {
+        if (!movingPane) return;
+        movingPane=0;
+        lift={};
+        panePreview={};
+        if (GetCapture()==hwnd) ReleaseCapture();
+        InvalidateRect(hwnd,nullptr,FALSE);
+    }
+    void movePaneAt(int x,int y,bool drop) {
+        if (pages.empty()) return cancelPaneMove();
+        auto &tab=page();
+        Node *target=at(tab.root.get(),x,y);
+        if (tab.active->id!=movingPane) return cancelPaneMove();
+        if (!drop && (x!=lift.pointer.x || y!=lift.pointer.y)) {
+            lift.pointer={x,y};
+            InvalidateRect(hwnd,nullptr,FALSE);
+        }
+        if (!target || !target->pane || target->pane.get()==tab.active ||
+            (findBar && inside(findBounds,x,y))) {
+            if (drop) return cancelPaneMove();
+            if (panePreview.target) {
+                InvalidateRect(hwnd,&panePreview.to,FALSE);
+                panePreview={};
+            }
+            return;
+        }
+        RECT r=target->bounds;
+        double scale=GetDpiForWindow(hwnd)/96.;
+        auto zone=paneDropZone((x-r.left)/scale,(y-r.top)/scale,(r.right-r.left)/scale,(r.bottom-r.top)/scale);
+        if (!drop) {
+            if (zone==PaneLeft) r.right=(r.left+r.right)/2;
+            if (zone==PaneRight) r.left=(r.left+r.right)/2;
+            if (zone==PaneTop) r.bottom=(r.top+r.bottom)/2;
+            if (zone==PaneBottom) r.top=(r.top+r.bottom)/2;
+            panePreview.show(hwnd,target->pane->id,r);
+            return;
+        }
+        cancelPaneMove();
+        // Keep the complete leaf, including any shell underneath an in-place SSH session.
+        Pane *dest=target->pane.get();
+        if (zone==PaneSwap) {
+            std::swap(*find(tab.root,tab.active),*find(tab.root,dest));
+        } else {
+            std::unique_ptr<Node> moved;
+            prune(tab.root,tab.active,&moved);
+            insertBeside(dest,std::move(moved),zone==PaneLeft || zone==PaneRight,zone==PaneLeft || zone==PaneTop);
+        }
+        activate(index);
     }
     void removeTab(size_t i) {
         if (i >= pages.size())
             return;
+        cancelPaneMove();
         divider = nullptr;
         selecting = false;
         pages.erase(pages.begin() + i);
@@ -710,6 +932,7 @@ struct Workspace {
         activate(i < index ? index - 1 : std::min(index, pages.size() - 1));
     }
     void closePane(size_t i, Pane *p) {
+        cancelPaneMove();
         Page &t = pages[i];
         divider = nullptr;
         selecting = false;
@@ -727,6 +950,7 @@ struct Workspace {
         }
     }
     void apply() {
+        cancelPaneMove();
         applyWindowIcons(hwnd);
         UINT dpi = GetDpiForWindow(hwnd);
         em = std::clamp(_wtof(config[L"size"].c_str()), 6., 72.) * dpi / 72.;
@@ -808,7 +1032,20 @@ struct Workspace {
         };
         background=role(L"background",dark?0x181818:0xffffff);
         foreground=role(L"foreground",dark?0xffffff:0x1a1c1f);
-        if (config[L"cursor-accent"]==L"true") cursorColor=role(L"accent",0x339cff);
+        accent=role(L"accent",0x339cff);
+        if (config[L"cursor-accent"]==L"true") cursorColor=accent;
+        if (SUCCEEDED(dw->CreateTextFormat(interfaceFontFamily(),nullptr,DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,12.f*dpi/96,L"",
+                captionFont.ReleaseAndGetAddressOf()))) {
+            captionFont->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            captionFont->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            captionFont->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            ComPtr<IDWriteInlineObject> ellipsis;
+            if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(captionFont.Get(),&ellipsis))) {
+                DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER,0,0};
+                captionFont->SetTrimming(&trim,ellipsis.Get());
+            }
+        }
         wallpaper.Reset();
         brush.Reset();
         canvas.Reset();
@@ -870,7 +1107,7 @@ struct Workspace {
             fg = 0x171717;
             bg = style.flags & XST_SEARCH_CURRENT ? 0xffa033 : 0xffda57;
         }
-        float x = d.n->bounds.left + w.pad + col * w.cw, y = d.n->bounds.top + w.pad + d.row * w.ch;
+        float x = d.n->bounds.left + w.pad + col * w.cw, y = d.n->contentTop + d.row * w.ch;
         if (sel || highlighted || style.bg != UINT32_MAX || (style.flags & 4))
             w.fill(x, y, width * w.cw, w.ch, bg);
         if (!len)
@@ -895,18 +1132,18 @@ struct Workspace {
     std::optional<ScrollThumb> scrollThumb(Node *n) const {
         uint32_t offset = 0;
         auto history = xst_scroll_position(n->pane->grid, &offset);
-        int track = n->bounds.bottom - n->bounds.top - 2 * pad;
+        int track = n->bounds.bottom - n->contentTop - pad;
         if (!history || track < 2) return {};
         int height = std::clamp(MulDiv(track, n->pane->rows, history + n->pane->rows),
                                 std::min(2 * pad, track - 1), track - 1);
         int travel = track - height;
-        int top = n->bounds.top + pad + MulDiv(travel, history - offset, history);
+        int top = n->contentTop + MulDiv(travel, history - offset, history);
         return ScrollThumb{top, height, travel, history, offset};
     }
     void dragThumb(Node *n, int y) {
         auto thumb = scrollThumb(n);
         if (!thumb) return;
-        int pos = std::clamp<int>(y - n->bounds.top - pad - thumbGrabOffset, 0, thumb->travel);
+        int pos = std::clamp<int>(y - n->contentTop - thumbGrabOffset, 0, thumb->travel);
         int target = MulDiv(thumb->travel - pos, thumb->history, thumb->travel);
         if (xst_scroll(n->pane->grid, target - int(thumb->offset)))
             InvalidateRect(hwnd, &n->bounds, FALSE);
@@ -961,7 +1198,7 @@ struct Workspace {
                     xst_row(p.grid, state.row, true, &state, cell);
                 if (showCaret) {
                     auto &shape = config[L"cursor"];
-                    float left = r.left + pad + x * cw, top = r.top + pad + y * ch;
+                    float left = r.left + pad + x * cw, top = n->contentTop + y * ch;
                     if (shape == L"block") {
                         brush->SetColor(D2D1::ColorF(cursorColor));
                         canvas->DrawRectangle(D2D1::RectF(left, top, left + cw, top + ch), brush.Get());
@@ -976,7 +1213,7 @@ struct Workspace {
                     uint32_t cx, cy;
                     xst_cursor(p.grid, &cx, &cy);
                     auto &marked = p.store->marked();
-                    float left = r.left + pad + cx * cw, top = r.top + pad + cy * ch;
+                    float left = r.left + pad + cx * cw, top = n->contentTop + cy * ch;
                     brush->SetColor(D2D1::ColorF(foreground));
                     canvas->DrawTextW(marked.data(), UINT32(marked.size()), regular.Get(),
                                       D2D1::RectF(left, top, r.right, top + ch), brush.Get());
@@ -988,14 +1225,37 @@ struct Workspace {
                     brush->SetColor(D2D1::ColorF(foreground, scrollDragPane == p.id ? .85f : .55f));
                     canvas->FillRoundedRectangle(D2D1::RoundedRect(bounds, width / 2, width / 2), brush.Get());
                 }
+                RECT grip=paneGrip(n);
+                if (!n->caption.empty() && captionFont) {
+                    brush->SetColor(D2D1::ColorF(foreground,page().active==&p ? 1.f : .8f));
+                    canvas->DrawTextW(n->caption.data(),UINT32(n->caption.size()),captionFont.Get(),
+                        D2D1::RectF(grip.left,grip.top,grip.right,grip.bottom),brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                } else if (!IsRectEmpty(&grip)) {
+                    float cx=(grip.left+grip.right)*.5f,cy=grip.top+pad*.5f;
+                    float radius=pad*.14f;
+                    brush->SetColor(D2D1::ColorF(foreground,movingPane==p.id ? .95f : .62f));
+                    for (int i=-1;i<=1;++i)
+                        canvas->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx+i*pad*.6f,cy),radius,radius),brush.Get());
+                }
                 canvas->PopAxisAlignedClip();
             });
         if (!pages.empty()) {
             // A single physical pixel, tinted by the palette over the actual pane background.
             brush->SetColor(D2D1::ColorF(foreground, dark ? .065f : .08f));
             paintDividers(page().root.get(), D2D1::RectF(0, float(bar), size.width, size.height));
+            if (panePreview.target) {
+                float opacity;
+                auto now=GetTickCount64();
+                auto r=panePreview.frame(now,opacity);
+                if (now-panePreview.started>=PanePreviewMs) panePreview.started=0;
+                brush->SetColor(D2D1::ColorF(accent,opacity));
+                canvas->FillRectangle(D2D1::RectF(r.left,r.top,r.right,r.bottom),brush.Get());
+            }
+            // Keep the tint behind the floating pane so its text and colors stay intact.
+            if (movingPane) lift.draw(canvas.Get(),brush.Get(),page().root->bounds,pad,background);
         }
         if (FAILED(canvas->EndDraw())) {
+            cancelPaneMove();
             wallpaper.Reset();
             brush.Reset();
             canvas.Reset();
@@ -1075,6 +1335,7 @@ struct Workspace {
                     ended = &p;
                     return;
                 }
+                if (i==index) cancelPaneMove();
                 n->pane = std::move(n->underneath.back());
                 n->underneath.pop_back();
                 if (active) {
@@ -1154,6 +1415,9 @@ struct Workspace {
             return;
         }
         switch (id) {
+        case RenamePane:
+            editPaneTitle();
+            break;
         case PreviousPane:
         case NextPane: {
             std::vector<Pane *> leaves;
@@ -1220,14 +1484,14 @@ struct Workspace {
     }
     uint32_t hit(Node *n, int x, int y) {
         auto &p = *n->pane;
-        return std::clamp<int>((y - n->bounds.top - pad) / ch, 0, p.rows - 1) * (p.cols + 1) +
+        return std::clamp<int>((y - n->contentTop) / ch, 0, p.rows - 1) * (p.cols + 1) +
                std::clamp<int>((x - n->bounds.left - pad) / cw, 0, p.cols);
     }
     void scrollDragSelection() {
         if (!selecting || !selectionMoved || pages.empty() || GetCapture() != hwnd) return;
         Node *n = find(page().root, page().active)->get();
         int edge = std::min<int>(ch, (n->bounds.bottom - n->bounds.top) / 4);
-        int up = n->bounds.top + edge - dragPoint.y;
+        int up = n->contentTop - pad + edge - dragPoint.y;
         int down = dragPoint.y - (n->bounds.bottom - edge);
         if (up <= 0 && down <= 0) return;
         auto now = GetTickCount64();
@@ -1249,7 +1513,7 @@ struct Workspace {
         if (im) {
             COMPOSITIONFORM form{
                 CFS_POINT,
-                {LONG((*n)->bounds.left + pad + x * cw), LONG((*n)->bounds.top + pad + y * ch)},
+                {LONG((*n)->bounds.left + pad + x * cw), LONG((*n)->contentTop + y * ch)},
                 {}};
             ImmSetCompositionWindow(im, &form);
             CANDIDATEFORM candidate{0, CFS_CANDIDATEPOS, {form.ptCurrentPos.x, form.ptCurrentPos.y + ch}, {}};
@@ -1263,7 +1527,7 @@ struct Workspace {
         auto n = find(page().root, page().active)->get();
         uint32_t x, y;
         xst_cursor(page().active->grid, &x, &y);
-        LONG left = n->bounds.left + pad + x * cw, top = n->bounds.top + pad + y * ch;
+        LONG left = n->bounds.left + pad + x * cw, top = n->contentTop + y * ch;
         page().active->store->location({left, top, left + cw, top + ch});
     }
 };
@@ -1334,6 +1598,7 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                     }
                     auto v = config;
                     for (const auto &[key,value] : values) v[key] = value;
+                    normalizeTraySettings(v);
                     if (std::any_of(values.begin(),values.end(),[](const auto &entry){ return entry.first.starts_with(L"key."); })
                         && !validShortcuts(v)) return L"快捷键无效或与其他操作重复。";
                     if (!saveSettings(v))
@@ -1342,8 +1607,11 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                     for (auto role:{L"background",L"foreground",L"accent"})
                         themeChanged |= values.contains(std::wstring(v.at(L"appearance"))+L"-"+role);
                     bool iconChanged = config.at(L"appIcon") != v.at(L"appIcon");
+                    bool trayChanged = config.at(L"tray-icon")!=v.at(L"tray-icon") ||
+                                       config.at(L"close-behavior")!=v.at(L"close-behavior");
                     config = std::move(v);
                     EnumThreadWindows(GetCurrentThreadId(), refreshWindow, iconChanged || themeChanged);
+                    if (trayChanged) notifyTraySettingsChanged();
                     return {};
                 });
             RECT r;
@@ -1408,6 +1676,14 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(w, m, wp, lp);
 }
 static void showEditor(HWND owner, bool rename, int initialSection) {
+    if (!IsWindowEnabled(owner)) {
+        auto popup=GetLastActivePopup(owner);
+        if (popup!=owner) {
+            if (IsIconic(popup)) ShowWindow(popup,SW_RESTORE);
+            SetForegroundWindow(popup);
+        }
+        return;
+    }
     auto *e = new Editor;
     e->owner = owner;
     e->rename = rename;
@@ -1492,6 +1768,18 @@ static bool keepLastTerminal(HWND window) {
     return last;
 }
 static constexpr UINT RestoreTrayGroup = WM_APP + 10, QuitTrayGroup = WM_APP + 11;
+static constexpr UINT TraySettingsChanged = WM_APP + 12;
+static void notifyTraySettingsChanged() {
+    // Processes launched separately share the preference, including those
+    // without a tray host while the icon is turned off.
+    std::set<DWORD> seen{GetCurrentProcessId()};
+    for (HWND w=nullptr;(w=FindWindowExW(nullptr,w,L"xst-terminal",nullptr));) {
+        DWORD pid=0;
+        GetWindowThreadProcessId(w,&pid);
+        if (GetPropW(w,trayGroup().c_str()) && seen.insert(pid).second)
+            PostMessageW(w,TraySettingsChanged,0,0);
+    }
+}
 static NOTIFYICONDATAW trayData() {
     NOTIFYICONDATAW data{sizeof(data)};
     data.hWnd = trayHost;
@@ -1510,6 +1798,7 @@ static bool createTrayIcon(HWND terminal) {
     return true;
 }
 static bool joinTray(HWND terminal) {
+    if (ownsTrayIcon) return true;
     DWORD result = WaitForSingleObject(trayElection,0);
     if (result == WAIT_TIMEOUT) return true;
     if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED) return false;
@@ -1560,24 +1849,31 @@ static void restoreTerminals() {
     if (last) SetForegroundWindow(last);
     else if (auto w=trayTerminal(); w && ownsTrayIcon) { if(IsIconic(w)) ShowWindow(w,SW_RESTORE); SetForegroundWindow(w); }
 }
+void closeTerminalWindows() {
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM) -> BOOL {
+        wchar_t cls[64]{};
+        GetClassNameW(window,cls,64);
+        if (!wcscmp(cls,L"xst-terminal")) PostMessageW(window,WM_CLOSE,1,0);
+        return TRUE;
+    },0);
+}
 static LRESULT CALLBACK trayProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     static const UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     if (m==RestoreTrayGroup) { restoreTerminals(); return 0; }
     if (m==QuitTrayGroup) {
-        EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM) -> BOOL {
-            wchar_t cls[64]{};
-            GetClassNameW(window,cls,64);
-            if (!wcscmp(cls,L"xst-terminal")) PostMessageW(window,WM_CLOSE,1,0);
-            return TRUE;
-        },0);
+        closeTerminalWindows();
         return 0;
     }
     if (m==WM_TIMER && wp==1 && !ownsTrayIcon) {
-        if (auto target=trayTerminal(); target && !joinTray(target)) restoreTerminals();
+        if (auto target=trayTerminal(); target && !joinTray(target) && !hiddenTerminals.empty()) restoreTerminals();
         return 0;
     }
     if (m == taskbarCreated && ownsTrayIcon) {
-        if (auto target=trayTerminal(); target && !createTrayIcon(target)) {restoreTerminals(); clearTray();}
+        if (auto target=trayTerminal(); target && !createTrayIcon(target)) {
+            ownsTrayIcon=false;
+            ReleaseMutex(trayElection);
+            if (!hiddenTerminals.empty()) restoreTerminals();
+        }
         return 0;
     }
     if (m == TrayCallback && ownsTrayIcon) {
@@ -1613,29 +1909,41 @@ static LRESULT CALLBACK trayProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcW(w,m,wp,lp);
 }
-static bool hideTerminal(HWND window) {
+static bool ensureTray(HWND window) {
     if (!trayHost) {
         trayHost = CreateWindowExW(WS_EX_TOOLWINDOW,L"xst-tray",trayGroup().c_str(),WS_POPUP,0,0,0,0,nullptr,nullptr,instance,nullptr);
         if (!trayHost) return false;
         trayElection=CreateMutexW(nullptr,FALSE,(std::wstring(L"Local\\xst.tray.owner.1")+trayGroup().substr(wcslen(L"xst.tray.group.1"))).c_str());
-        if (!trayElection || !SetTimer(trayHost,1,500,nullptr) || !joinTray(window)) { clearTray(); return false; }
+        if (!trayElection || !SetTimer(trayHost,1,500,nullptr)) { clearTray(); return false; }
     }
+    // Keep the timer alive if Explorer is still starting.
+    return joinTray(window);
+}
+static void syncTray(HWND window) {
+    if (config.at(L"tray-icon")!=L"true") {
+        if (!hiddenTerminals.empty()) restoreTerminals();
+        clearTray();
+        return;
+    }
+    if (ownsTrayIcon) {
+        auto data=trayData();
+        data.uFlags=NIF_ICON;
+        data.hIcon=reinterpret_cast<HICON>(SendMessageW(window,WM_GETICON,ICON_SMALL,0));
+        Shell_NotifyIconW(NIM_MODIFY,&data);
+    } else ensureTray(window);
+}
+static bool hideTerminal(HWND window) {
+    if (!ensureTray(window)) return false;
     if (std::find(hiddenTerminals.begin(),hiddenTerminals.end(),window) == hiddenTerminals.end())
         hiddenTerminals.push_back(window);
     ShowWindow(window,SW_HIDE);
     return true;
 }
-static constexpr int SettingsHotkey = 1;
-static void updateSettingsHotkey(HWND window) {
-    UnregisterHotKey(window,SettingsHotkey);
-    if (GetFocus() == window && !_wcsicmp(config.at(L"key.settings").c_str(),L"Ctrl+,"))
-        RegisterHotKey(window,SettingsHotkey,MOD_CONTROL | MOD_NOREPEAT,VK_OEM_COMMA);
-}
 static int windows = 0;
 static void updateDirectoryHover(HWND window, Workspace *ws, POINT point, bool ctrl) {
     if (ws->pages.empty()) return;
     visit(ws->page().root.get(), [&](Node *n) {
-        int px = point.x - n->bounds.left - ws->pad, py = point.y - n->bounds.top - ws->pad;
+        int px = point.x - n->bounds.left - ws->pad, py = point.y - n->contentTop;
         bool over = ctrl && inside(n->bounds,point.x,point.y) && px >= 0 && py >= 0;
         if (xst_directory_hover(n->pane->grid, over ? py/ws->ch : -1, over ? px/ws->cw : -1))
             InvalidateRect(window,&n->bounds,FALSE);
@@ -1643,10 +1951,15 @@ static void updateDirectoryHover(HWND window, Workspace *ws, POINT point, bool c
 }
 static const char *directoryAtPoint(Workspace *ws, Node *n, POINT pt) {
     if (!n || !n->pane || n->pane->remote) return nullptr;
-    int x = pt.x - n->bounds.left - ws->pad, y = pt.y - n->bounds.top - ws->pad;
+    int x = pt.x - n->bounds.left - ws->pad, y = pt.y - n->contentTop;
     return x >= 0 && y >= 0 ? xst_directory_at(n->pane->grid, y/ws->ch, x/ws->cw) : nullptr;
 }
 static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_GETMINMAXINFO) {
+        auto limits = reinterpret_cast<MINMAXINFO *>(lp);
+        limits->ptMinTrackSize = {dip(w,540), dip(w,320)};
+        return 0;
+    }
     auto ws = reinterpret_cast<Workspace *>(GetWindowLongPtr(w, GWLP_USERDATA));
     if (m == WM_NCCREATE) {
         ws = new Workspace;
@@ -1658,6 +1971,9 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return DefWindowProcW(w, m, wp, lp);
     int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
     switch (m) {
+    case FinishPaneTitle:
+        if (wp==ws->editorToken) ws->finishPaneTitle(lp!=IDCANCEL,lp!=0);
+        return 0;
     case WM_DROPFILES: {
         HDROP drop = reinterpret_cast<HDROP>(wp);
         POINT point{};
@@ -1738,14 +2054,20 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         SetTimer(w, 2, 5000, nullptr);
         return 0;
     }
+    case TraySettingsChanged: {
+        auto updated=loadSettings();
+        config[L"tray-icon"]=updated.at(L"tray-icon");
+        config[L"close-behavior"]=updated.at(L"close-behavior");
+        syncTray(w);
+        return 0;
+    }
     case Refresh:
-        updateSettingsHotkey(w);
-        [[fallthrough]];
     case WM_SETTINGCHANGE:
     case WM_THEMECHANGED:
         if (ws->toolbar) {
             ws->apply();
             ws->tabText(ws->index);
+            syncTray(w);
         }
         return 0;
     case WM_DPICHANGED: {
@@ -1755,6 +2077,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_SIZE:
+        ws->cancelPaneMove();
         if (wp != SIZE_MINIMIZED && ws->toolbar)
             ws->layout();
         return 0;
@@ -1781,8 +2104,17 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (!lp) {
             switch (LOWORD(wp)) {
             case MenuCloseWindow: PostMessageW(w, WM_CLOSE, 0, 0); return 0;
-            case MenuCloseTab: ws->removeTab(ws->index); return 0;
-            case MenuMinimize: ShowWindow(w, SW_MINIMIZE); return 0;
+            case 100+CloseTab: ws->removeTab(ws->index); return 0;
+            case 100+MinimizeWindow: ShowWindow(w, SW_MINIMIZE); return 0;
+            case 100+QuitApp:
+                if (confirmAction(w,L"退出 xst？",L"本次运行的所有窗口和终端会话都将关闭。",L"退出",interfaceFontFamily()))
+                    closeTerminalWindows();
+                return 0;
+            case 100+NextMatch:
+            case 100+PreviousMatch:
+                if (ws->findBar) ws->updateFind(LOWORD(wp)==100+NextMatch ? 1 : -1);
+                else ws->showFind();
+                return 0;
             case MenuMaximize: ShowWindow(w, IsZoomed(w) ? SW_RESTORE : SW_MAXIMIZE); return 0;
             case 100+LargerFont:
             case 100+SmallerFont: {
@@ -1820,6 +2152,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             return 0;
         }
         UINT interval = GetCaretBlinkTime();
+        if (ws->lift.started || ws->panePreview.started) InvalidateRect(w,nullptr,FALSE);
         bool lit = config[L"cursor-blink"] != L"true" || !interval || interval == INFINITE ||
                    !(GetTickCount64() / interval % 2);
         if (lit != ws->cursorLit) {
@@ -1832,11 +2165,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         ws->positionInput();
         return 0;
     }
-    case WM_HOTKEY:
-        if (wp == SettingsHotkey && GetFocus() == w) ws->action(Settings);
-        return 0;
     case WM_SETFOCUS:
-        updateSettingsHotkey(w);
         if (!ws->pages.empty() && ws->page().completed) {
             ws->page().completed = false;
             ws->tabText(ws->index);
@@ -1845,7 +2174,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         InvalidateRect(w, nullptr, FALSE);
         return 0;
     case WM_KILLFOCUS:
-        UnregisterHotKey(w,SettingsHotkey);
+        ws->cancelPaneMove();
         updateDirectoryHover(w, ws, {}, false);
         InvalidateRect(w, nullptr, FALSE);
         return 0;
@@ -1855,6 +2184,10 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (!GetCursorPos(&pt) || !ScreenToClient(w, &pt)) break;
         updateDirectoryHover(w, ws, pt, (GetKeyState(VK_CONTROL) & 0x8000) != 0);
         auto hit = ws->divider ? ws->divider : at(ws->page().root.get(), pt.x, pt.y);
+        if (ws->movingPane || inside(ws->paneGrip(hit),pt.x,pt.y)) {
+            SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));
+            return TRUE;
+        }
         if ((GetKeyState(VK_CONTROL) & 0x8000) && directoryAtPoint(ws,hit,pt)) {
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
             return TRUE;
@@ -1867,6 +2200,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDBLCLK: {
         if (ws->pages.empty())
             break;
+        ws->finishPaneTitle(true,false);
         Node *n = at(ws->page().root.get(), x, y);
         if (!n)
             break;
@@ -1892,6 +2226,21 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             ws->page().active = &p;
             ws->focusInput();
             ws->tabText(ws->index);
+            if (inside(ws->paneGrip(n),x,y)) {
+                if (m==WM_LBUTTONDBLCLK) {
+                    ReleaseCapture();
+                    ws->editPaneTitle();
+                    return 0;
+                }
+                if (ws->page().root->pane) {ReleaseCapture();return 0;}
+                ws->movingPane=p.id;
+                ws->lift.source=n->bounds;
+                ws->lift.grab=ws->lift.pointer={x,y};
+                ws->lift.started=paneMotionEnabled()?GetTickCount64():0;
+                SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));
+                InvalidateRect(w,nullptr,FALSE);
+                return 0;
+            }
             if (auto thumb = ws->scrollThumb(n); thumb && x >= n->bounds.right - ws->pad) {
                 ws->scrollDragPane = p.id;
                 bool onThumb = y >= thumb->top && y < thumb->top + thumb->height;
@@ -1921,6 +2270,10 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSELEAVE:
     case WM_MOUSEMOVE: {
+        if (ws->movingPane) {
+            if (m==WM_MOUSEMOVE) ws->movePaneAt(x,y,false);
+            return 0;
+        }
         if (!ws->pages.empty()) {
             if (m == WM_MOUSEMOVE) {
                 TRACKMOUSEEVENT track{sizeof(TRACKMOUSEEVENT), TME_LEAVE, w, 0};
@@ -1958,16 +2311,24 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_LBUTTONUP:
+        if (ws->movingPane) {
+            ws->movePaneAt(x,y,true);
+            return 0;
+        }
         if (ws->selecting && !ws->pages.empty() && ws->page().active->remote)
             ws->action(Copy);
         ReleaseCapture();
         [[fallthrough]];
     case WM_CAPTURECHANGED:
+        ws->cancelPaneMove();
         if (ws->scrollDragPane) InvalidateRect(w, nullptr, FALSE);
         ws->scrollDragPane = 0;
         ws->selecting = false;
         ws->divider = nullptr;
         return 0;
+    case WM_CANCELMODE:
+        ws->cancelPaneMove();
+        break;
     case WM_MOUSEWHEEL:
         if (!ws->pages.empty()) {
             POINT pt{x, y};
@@ -2081,8 +2442,10 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
 static HWND newWindow() {
     HWND w = CreateWindowExW(0, L"xst-terminal", L"xst", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
                              CW_USEDEFAULT, 960, 600, nullptr, nullptr, instance, nullptr);
-    if (w)
+    if (w) {
         ShowWindow(w, SW_SHOW);
+        syncTray(w);
+    }
     return w;
 }
 static const wchar_t *terminalType(const wchar_t *database) {
@@ -2166,30 +2529,29 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
         bool terminalKey = !wcscmp(cls,L"xst-terminal") &&
                            (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN);
         auto ws = terminalKey ? reinterpret_cast<Workspace *>(GetWindowLongPtr(root,GWLP_USERDATA)) : nullptr;
-        bool editingTitle = ws && ws->toolbar && ws->toolbar->editingTitle() && msg.hwnd != root;
-        if (ws && !editingTitle && !(ws->findBar && ws->findBar->focused())) {
+        if (ws && ws->movingPane && msg.wParam==VK_ESCAPE) {
+            ws->cancelPaneMove();
+            continue;
+        }
+        bool editingTitle = ws && (ws->paneEditor || (ws->toolbar && ws->toolbar->editingTitle())) && msg.hwnd != root;
+        if (ws && !ws->pages.empty()) {
             // Resolve application bindings before the XAML island or TSF can consume punctuation.
-            auto name = keyName(msg.wParam);
-            bool handled = false;
-            if (!name.empty()) {
-                for (int i = 0; i < ActionCount; ++i) {
-                    if (_wcsicmp(name.c_str(), config.at(std::wstring(L"key.") + actions[i].id).c_str())) continue;
-                    if (i != Settings || !(msg.lParam & (1L << 30)))
-                        SendMessageW(root, WM_COMMAND, 100 + i, 0);
-                    handled = true;
-                    break;
-                }
-            }
-            if (handled) continue;
-            if ((name==L"Ctrl+=" || name==L"Ctrl+Shift+=") &&
-                !_wcsicmp(config.at(L"key.larger-font").c_str(),L"Ctrl++")) {
-                SendMessageW(root,WM_COMMAND,100+LargerFont,0);
+            auto &pane=*ws->page().active;
+            auto key=msg.wParam;
+            if (key==VK_PROCESSKEY && GetKeyState(VK_CONTROL)<0 &&
+                imeComma(ImmGetVirtualKey(msg.hwnd),msg.lParam))
+                key=VK_OEM_COMMA;
+            int id=shortcutAction(config,keyName(key),pane.anchor!=pane.head);
+            bool inSearch=ws->findBar && ws->findBar->focused();
+            // Resolve settings on the first keydown for every terminal focus
+            // target, without a second, focus-dependent global hotkey path.
+            if (id==Settings || (id>=0 && !editingTitle &&
+                (!inSearch || id==NextMatch || id==PreviousMatch || id==FindOutput))) {
+                bool once=id==Settings || id==Close || id==CloseTab || id==QuitApp ||
+                          id==Tab || id==Window || id==Horizontal || id==Vertical || id==Paste;
+                if (!once || !(msg.lParam & (1L << 30)))
+                    SendMessageW(root,WM_COMMAND,100+id,0);
                 continue;
-            }
-            if (msg.hwnd==root && !ws->pages.empty() && ws->page().active->remote) {
-                auto &pane=*ws->page().active;
-                if (name==L"Ctrl+V") {ws->action(Paste);continue;}
-                if (name==L"Ctrl+C" && pane.anchor!=pane.head) {ws->action(Copy);continue;}
             }
         }
         if (!wcscmp(cls,L"xst-sidebar-grip")) { DispatchMessageW(&msg); continue; }

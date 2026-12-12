@@ -1,3 +1,5 @@
+#import "InterfaceFont.h"
+#import "CapsuleField.h"
 #import "AppInfo.h"
 #import "XSTWindow.h"
 #import "Wallpaper.h"
@@ -6,6 +8,7 @@
 #import "Shortcuts.h"
 #import "Language.h"
 #import "Settings.h"
+#import "Motion.h"
 #import "RemoteHostsView.h"
 #import "Session.h"
 
@@ -14,58 +17,6 @@ static char SettingsAppearanceContext;
 static NSString *const RecommendedFamily = @"MesloLGS Nerd Font Mono";
 static NSString *const MesloDownload =
     @"https://github.com/ryanoasis/nerd-fonts/releases/latest/download/Meslo.zip";
-
-@interface HexFieldCell : NSTextFieldCell
-@end
-@implementation HexFieldCell {
-    BOOL _positioningEditor;
-}
-- (NSRect)textFrame:(NSRect)rect {
-    CGFloat h = MIN(NSHeight(rect), ceil(self.font.ascender - self.font.descender + 2));
-    return NSMakeRect(NSMinX(rect) + 8, floor(NSMidY(rect) - h / 2), MAX(0, NSWidth(rect) - 16), h);
-}
-- (NSRect)drawingRectForBounds:(NSRect)bounds {
-    return [super drawingRectForBounds:_positioningEditor ? bounds : [self textFrame:bounds]];
-}
-- (void)selectWithFrame:(NSRect)frame inView:(NSView *)view editor:(NSText *)editor delegate:(id)delegate
-                  start:(NSInteger)start length:(NSInteger)length {
-    _positioningEditor = YES;
-    [super selectWithFrame:[self textFrame:frame] inView:view editor:editor delegate:delegate start:start length:length];
-    _positioningEditor = NO;
-}
-- (void)editWithFrame:(NSRect)frame inView:(NSView *)view editor:(NSText *)editor delegate:(id)delegate
-                event:(NSEvent *)event {
-    _positioningEditor = YES;
-    [super editWithFrame:[self textFrame:frame] inView:view editor:editor delegate:delegate event:event];
-    _positioningEditor = NO;
-}
-@end
-@interface HexField : NSTextField
-@end
-@implementation HexField
-+ (Class)cellClass { return HexFieldCell.class; }
-- (BOOL)becomeFirstResponder {
-    BOOL accepted = [super becomeFirstResponder];
-    self.needsDisplay = YES;
-    return accepted;
-}
-- (void)textDidEndEditing:(NSNotification *)note {
-    [super textDidEndEditing:note];
-    self.needsDisplay = YES;
-}
-- (void)drawRect:(NSRect)dirty {
-    NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, .5, .5)
-                                                         xRadius:4 yRadius:4];
-    [NSColor.textBackgroundColor setFill];
-    [shape fill];
-    if (self.window.keyWindow && self.currentEditor && self.window.firstResponder == self.currentEditor) {
-        [NSColor.controlAccentColor setStroke];
-        shape.lineWidth = 1;
-        [shape stroke];
-    }
-    [super drawRect:dirty];
-}
-@end
 
 @interface SidebarDivider : NSView
 @property(nonatomic, copy) void (^resizeSidebar)(CGFloat);
@@ -183,7 +134,7 @@ static NSString *const MesloDownload =
         NSRectFillUsingOperation(icon, NSCompositingOperationSourceIn);
         CGContextEndTransparencyLayer(context);
     }
-    NSDictionary *attrs = @{NSFontAttributeName:[NSFont systemFontOfSize:13 weight:selected ? NSFontWeightSemibold : NSFontWeightRegular],
+    NSDictionary *attrs = @{NSFontAttributeName:XInterfaceFont(13, selected ? NSFontWeightSemibold : NSFontWeightRegular),
                             NSForegroundColorAttributeName:NSColor.labelColor};
     NSSize size = [self.title sizeWithAttributes:attrs];
     [self.title drawAtPoint:NSMakePoint(round(center - size.width / 2), 53) withAttributes:attrs];
@@ -359,7 +310,7 @@ static NSString *const MesloDownload =
         [_section.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-32]
     ]];
     NSTextField *heading = [NSTextField labelWithString:name];
-    heading.font = [NSFont systemFontOfSize:23 weight:NSFontWeightSemibold];
+    heading.font = XInterfaceFont(23, NSFontWeightSemibold);
     [_section addArrangedSubview:heading];
     [_section setCustomSpacing:24 afterView:heading];
 }
@@ -382,6 +333,7 @@ static NSString *const MesloDownload =
     NSString *query = [_settingsSearch.stringValue stringByTrimmingCharactersInSet:
                        NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (query.length && !_resultsScroll) [self installSearchResults];
+    BOOL opening = query.length && _resultsScroll.hidden;
     _scroll.hidden = query.length > 0;
     _resultsScroll.hidden = !query.length;
     _noResults.hidden = YES;
@@ -408,6 +360,7 @@ static NSString *const MesloDownload =
         [_resultsTable selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
         [_resultsTable scrollRowToVisible:0];
     }
+    if (opening) XRevealContent(_resultsScroll, .12);
 }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
     return _matches.count;
@@ -420,7 +373,7 @@ static NSString *const MesloDownload =
         cell.identifier = column.identifier;
         NSTextField *text = [NSTextField labelWithString:@""];
         text.lineBreakMode = NSLineBreakByTruncatingTail;
-        text.font = [NSFont systemFontOfSize:name ? 13 : 12];
+        text.font = XInterfaceFont(name ? 13 : 12, NSFontWeightRegular);
         text.textColor = name ? NSColor.labelColor : NSColor.secondaryLabelColor;
         text.translatesAutoresizingMaskIntoConstraints = NO;
         [cell addSubview:text];
@@ -477,9 +430,9 @@ static NSControl *FocusableSetting(NSView *view) {
 }
 - (void)installSearchInRail:(NSView *)rail {
     _searchIndex = [NSMutableArray array];
-    _settingsSearch = [[NSSearchField alloc] initWithFrame:NSMakeRect(12, NSHeight(rail.bounds) - 98, 150, 24)];
-    _settingsSearch.focusRingType = NSFocusRingTypeNone;
-    _settingsSearch.autoresizingMask = NSViewMinYMargin | NSViewWidthSizable;
+    XSTSearchWell *well = [[XSTSearchWell alloc] initWithFrame:NSMakeRect(12, NSHeight(rail.bounds) - 98, 150, 24)];
+    well.autoresizingMask = NSViewMinYMargin | NSViewWidthSizable;
+    _settingsSearch = well.field;
     _settingsSearch.placeholderString = XText(@"搜索设置", @"Search settings");
     [_settingsSearch setAccessibilityLabel:_settingsSearch.placeholderString];
     _settingsSearch.delegate = self;
@@ -487,7 +440,7 @@ static NSControl *FocusableSetting(NSView *view) {
     _settingsSearch.target = self;
     _settingsSearch.action = @selector(updateSearch:);
     ((SettingsWindow *)self.window).settingsSearch = _settingsSearch;
-    [rail addSubview:_settingsSearch];
+    [rail addSubview:well];
 }
 - (void)installSearchResults {
     _resultsTable = [SettingsResultsTable new];
@@ -557,6 +510,7 @@ static NSControl *FocusableSetting(NSView *view) {
 - (void)setSelectedPage:(NSUInteger)index {
     if (index >= _pages.count)
         return;
+    BOOL switching = self.window.isVisible && index != _selectedPage;
     if (_settingsSearch.stringValue.length) {
         _settingsSearch.stringValue = @"";
         [self updateSearch:nil];
@@ -574,7 +528,7 @@ static NSControl *FocusableSetting(NSView *view) {
         BOOL selected = i == index;
         _pages[i].hidden = !selected;
         NSButton *b = _navButtons[i];
-        b.font = [NSFont systemFontOfSize:13 weight:selected ? NSFontWeightSemibold : NSFontWeightRegular];
+        b.font = XInterfaceFont(13, selected ? NSFontWeightSemibold : NSFontWeightRegular);
         ((SidebarButton *)b).current = selected;
         [b setNeedsDisplay:YES];
         b.contentTintColor = selected ? NSColor.labelColor : NSColor.secondaryLabelColor;
@@ -583,6 +537,7 @@ static NSControl *FocusableSetting(NSView *view) {
     [self resizeDocument:nil];
     [_scroll.contentView scrollToPoint:NSZeroPoint];
     [_scroll reflectScrolledClipView:_scroll.contentView];
+    if (switching) XRevealContent(_scroll, .15);
 }
 - (CGFloat)constrainedSidebarWidth:(CGFloat)width {
     CGFloat maximum = MAX(144, MIN(300, NSWidth(self.window.contentView.bounds) - 310));
@@ -701,7 +656,7 @@ static NSControl *FocusableSetting(NSView *view) {
                                                                      cmd[0]]];
             _keyButtons[act] = button;
             NSTextField *label = [NSTextField labelWithString:cmd[0]];
-            label.font = [NSFont systemFontOfSize:14];
+            label.font = XInterfaceFont(14, NSFontWeightRegular);
             NSStackView *row = [NSStackView stackViewWithViews:@[ label, [NSView new], button ]];
             [_content addArrangedSubview:row];
             [row.widthAnchor constraintEqualToAnchor:_content.widthAnchor].active = YES;
@@ -732,7 +687,7 @@ static NSControl *FocusableSetting(NSView *view) {
     if (previous)
         [_section setCustomSpacing:24 afterView:previous];
     NSTextField *label = [NSTextField labelWithString:name];
-    label.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+    label.font = XInterfaceFont(12, NSFontWeightSemibold);
     label.textColor = NSColor.secondaryLabelColor;
     [_section addArrangedSubview:label];
     [_section setCustomSpacing:9 afterView:label];
@@ -760,7 +715,7 @@ static NSControl *FocusableSetting(NSView *view) {
 }
 - (void)row:(NSString *)label view:(NSView *)v {
     NSTextField *l = [NSTextField labelWithString:label];
-    l.font = [NSFont systemFontOfSize:13 weight:NSFontWeightRegular];
+    l.font = XInterfaceFont(13, NSFontWeightRegular);
     NSLayoutConstraint *labelWidth = [l.widthAnchor constraintEqualToConstant:128];
     labelWidth.priority = NSLayoutPriorityDefaultHigh;
     labelWidth.active = label.length > 0;
@@ -770,6 +725,7 @@ static NSControl *FocusableSetting(NSView *view) {
     [_content addArrangedSubview:row];
     [row.widthAnchor constraintLessThanOrEqualToAnchor:_content.widthAnchor].active = YES;
     [row.heightAnchor constraintGreaterThanOrEqualToConstant:34].active = YES;
+    if ([v isKindOfClass:NSPopUpButton.class]) ((NSPopUpButton *)v).font = XInterfaceFont(13, NSFontWeightRegular);
     if (label.length && [v isKindOfClass:NSControl.class])
         [v setAccessibilityLabel:label];
     if (label.length) {
@@ -1038,7 +994,27 @@ static NSControl *FocusableSetting(NSView *view) {
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:MesloDownload]];
 }
 - (void)selectAppIcon:(IconChoiceButton *)button {
+    BOOL changed = ![_config.values[@"appIcon"] isEqual:button.identifier];
     [_config setValueAt:@[ @"appIcon" ] value:button.identifier];
+    if (!changed || ![_config.values[@"appIcon"] isEqual:button.identifier] || !XMotionEnabled()) return;
+    // Pulse only the sidebar preview, never the radio button or its hit area.
+    _sidebarLogo.wantsLayer = YES;
+    CALayer *layer = _sidebarLogo.layer;
+    CGFloat dx = (.5 - layer.anchorPoint.x) * NSWidth(layer.bounds);
+    CGFloat dy = (.5 - layer.anchorPoint.y) * NSHeight(layer.bounds);
+    CAKeyframeAnimation *pulse = [CAKeyframeAnimation animationWithKeyPath:@"transform"];
+    NSMutableArray *frames = [NSMutableArray array];
+    for (NSNumber *factor in @[@0.94, @1.025, @1]) {
+        CGFloat scale = factor.doubleValue;
+        CATransform3D t = CATransform3DMakeTranslation(dx * (1 - scale), dy * (1 - scale), 0);
+        [frames addObject:[NSValue valueWithCATransform3D:CATransform3DScale(t, scale, scale, 1)]];
+    }
+    pulse.values = frames;
+    pulse.keyTimes = @[@0, @0.65, @1];
+    pulse.duration = .18;
+    CAMediaTimingFunction *ease = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    pulse.timingFunctions = @[ease, ease];
+    [layer addAnimation:pulse forKey:@"xst.icon"];
 }
 - (void)buildAppIconChoices {
     [self group:XText(@"应用图标", @"App icon")];
@@ -1131,12 +1107,8 @@ static NSControl *FocusableSetting(NSView *view) {
           label:XText(@"光标", @"Cursor")
           names:@[ XText(@"方块", @"Block"), XText(@"竖线", @"Bar"), XText(@"下划线", @"Underline") ]
          values:@[ @"block", @"bar", @"underline" ]];
-    _cursorHex = [HexField textFieldWithString:@""];
+    _cursorHex = [XSTCapsuleField fieldWithText:@""];
     ((SettingsWindow *)self.window).hexField = _cursorHex;
-    _cursorHex.bordered = NO;
-    _cursorHex.bezeled = NO;
-    _cursorHex.drawsBackground = NO;
-    _cursorHex.focusRingType = NSFocusRingTypeNone;
     _cursorHex.alignment = NSTextAlignmentCenter;
     _cursorHex.font = [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular];
     _cursorHex.placeholderString = @"#RRGGBB";
@@ -1279,7 +1251,7 @@ static NSControl *FocusableSetting(NSView *view) {
     NSTextField *hint = [NSTextField
         labelWithString:XText(@"更换 shell 后，新建窗口时生效。", @"Shell changes apply to new windows.")];
     hint.textColor = NSColor.secondaryLabelColor;
-    hint.font = [NSFont systemFontOfSize:12];
+    hint.font = XInterfaceFont(12, NSFontWeightRegular);
     [self row:@"" view:hint];
     [self group:XText(@"配置文件", @"Configuration file")];
     NSTextField *path = [NSTextField wrappingLabelWithString:_config.fileURL.path];
@@ -1342,7 +1314,7 @@ static NSControl *FocusableSetting(NSView *view) {
     _sidebarLogo.autoresizingMask = NSViewMinYMargin;
     [rail addSubview:_sidebarLogo];
     NSTextField *brand = [NSTextField labelWithString:@"xst"];
-    brand.font = [NSFont systemFontOfSize:20 weight:NSFontWeightSemibold];
+    brand.font = XInterfaceFont(20, NSFontWeightSemibold);
     [brand sizeToFit];
     [brand setFrameOrigin:NSMakePoint(59, round(NSMidY(_sidebarLogo.frame) - NSHeight(brand.frame) / 2))];
     brand.autoresizingMask = NSViewMinYMargin;

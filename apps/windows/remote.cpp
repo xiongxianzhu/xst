@@ -224,6 +224,11 @@ std::wstring sshCommand(const RemoteHost &h, bool sftp) {
 }
 
 namespace {
+constexpr UINT FileProgressReady = WM_APP + 75;
+struct TransferProgress {
+    std::wstring path;
+    uint64_t done, total;
+};
 constexpr UINT FileResultReady = WM_APP + 74;
 constexpr wchar_t FileWindowProperty[] = L"xst.remote.files";
 using Entry = FileListEntry;
@@ -263,6 +268,20 @@ class FileWorker : public std::enable_shared_from_this<FileWorker> {
     RemoteHost host;
     std::optional<Request> pending;
     std::optional<Result> finished;
+    std::optional<TransferProgress> latest;
+    ULONGLONG lastReport = 0;
+
+    static void report(void *ctx, const uint8_t *path, size_t length, uint64_t done, uint64_t total) {
+        auto &self = *static_cast<FileWorker *>(ctx);
+        auto now = GetTickCount64();
+        if (done && now - self.lastReport < 64) return;
+        self.lastReport = now;
+        std::lock_guard lock(self.mutex);
+        if (!self.window) return;
+        bool notify = !self.latest;
+        self.latest = TransferProgress{wide(reinterpret_cast<const char *>(path),static_cast<int>(length)),done,total};
+        if (notify) PostMessageW(self.window,FileProgressReady,0,0);
+    }
 
     Result execute(XSftp *&client, const Request &request) {
         Result result;
@@ -286,6 +305,8 @@ class FileWorker : public std::enable_shared_from_this<FileWorker> {
             }
         }
         char *error = nullptr;
+        lastReport = 0;
+        xst_sftp_set_progress(client,report,this);
         auto src = request.source.c_str(), dst = request.destination.c_str();
         switch (request.op) {
         case Operation::List:
@@ -314,7 +335,7 @@ class FileWorker : public std::enable_shared_from_this<FileWorker> {
         }
         if (error) {
             result.status = L"操作失败：" + display(takeString(error));
-            result.refreshNeeded = request.op!=Operation::MakeDirectory && request.op!=Operation::Export;
+            result.refreshNeeded = request.op!=Operation::Rename && request.op!=Operation::MakeDirectory && request.op!=Operation::Export;
             return result;
         }
         result.transferred = true;
@@ -381,6 +402,10 @@ class FileWorker : public std::enable_shared_from_this<FileWorker> {
         pending = std::move(r);
         changed.notify_one();
     }
+    std::optional<TransferProgress> progress() {
+        std::lock_guard lock(mutex);
+        return std::exchange(latest,std::nullopt);
+    }
     std::optional<Result> result() {
         std::lock_guard lock(mutex);
         return std::exchange(finished, std::nullopt);
@@ -421,6 +446,7 @@ struct FilesView {
     std::string directory;
     bool busy = false;
 
+    bool uploading = false;
     RemoteFileSurface::ExportReady exportReady;
     const Entry *selection() const {
         int i = surface->selection();
@@ -436,7 +462,11 @@ struct FilesView {
             return;
         busy = true;
         controls();
-        surface->setStatus(status);
+        uploading = request.op == Operation::Upload;
+        if (uploading || request.op == Operation::Download || request.op == Operation::Export) {
+            auto path = request.droppedPaths.empty() ? display(request.source) : request.droppedPaths.front();
+            surface->setProgress(path,uploading,0,UINT64_MAX);
+        } else surface->setStatus(status);
         worker->submit(std::move(request));
     }
     void displayResult() {
@@ -541,6 +571,10 @@ struct FilesView {
 LRESULT CALLBACK filesProc(HWND w,UINT m,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR data) {
     auto view=reinterpret_cast<FilesView*>(data);
     switch(m) {
+    case FileProgressReady:
+        if (auto p = view->worker->progress(); p && view->busy)
+            view->surface->setProgress(p->path,view->uploading,p->done,p->total);
+        return 0;
     case FileResultReady: view->displayResult(); return 0;
     case RemoteThemeChanged: view->surface->applyTheme(); return 0;
     case WM_COMMAND:
@@ -585,6 +619,14 @@ void showRemoteFiles(HWND owner,const RemoteHost &host,std::function<void()> int
                 if (fs::path(path).filename().empty()) { live->surface->setStatus(L"请选择有名称的文件或目录。"); return; }
             }
             live->submit({Operation::Upload,live->directory,{},utf8(directory),paths},L"正在上传…");
+        };
+        live->surface->moveDrop = [live](const std::string &source,const std::string &target) {
+            if (live->busy || target.empty() || target==live->directory || target==source ||
+                target.starts_with(source+"/")) return;
+            auto name=source.substr(source.find_last_of('/')+1);
+            if (join(live->directory,name)!=source) return;
+            live->submit({Operation::Rename,live->directory,source,join(target,name)},
+                         (L"正在移动 · "+display(name)).c_str());
         };
         live->surface->downloadDrop = [live](const std::string &remote,const std::wstring &local,RemoteFileSurface::ExportReady ready) {
             auto name = remote.substr(remote.find_last_of('/') + 1);

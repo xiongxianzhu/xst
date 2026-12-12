@@ -1,3 +1,4 @@
+#import "InterfaceFont.h"
 #import <QuartzCore/QuartzCore.h>
 #import "Language.h"
 #import "Terminal.h"
@@ -194,6 +195,9 @@ typedef struct {
     uint64_t _anchor, _head, _paintOrigin;
     NSTimer *_selectionTimer;
     BOOL _selecting;
+    BOOL _draggingPane;
+    CAShapeLayer *_paneGrip;
+    CATextLayer *_paneCaption;
     NSPoint _dragPoint;
     int _paintingRow;
     dispatch_source_t _blink;
@@ -233,6 +237,8 @@ typedef struct {
     [_renderer setNeedsDisplay:YES];
 }
 - (void)detachRenderer {
+    _paneGrip = nil;
+    _paneCaption = nil;
     [_markedView removeFromSuperview];
     _markedView = nil;
     [_caret removeFromSuperlayer];
@@ -256,10 +262,17 @@ typedef struct {
     [self resetBlink];
     return YES;
 }
+- (void)cancelPaneDrag {
+    if (!_draggingPane) return;
+    _draggingPane = NO;
+    if (_paneDrag) _paneDrag(nil);
+    [NSCursor.arrowCursor set];
+}
 - (BOOL)resignFirstResponder {
     if (![super resignFirstResponder])
         return NO;
     _hasFocus = NO;
+    [self cancelPaneDrag];
     [self endSelectionDrag];
     if (_marked.length) {
         [self.inputContext discardMarkedText];
@@ -274,24 +287,103 @@ typedef struct {
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
     return YES;
 }
+- (CGFloat)topInset { return self.paneTitle.length ? 28 : Pad; }
+- (void)setPaneTitle:(NSString *)title {
+    if ([_paneTitle isEqualToString:title]) return;
+    _paneTitle = [title copy];
+    _force = YES;
+    [self updateSize];
+}
+- (NSRect)paneTitleRect {
+    CGFloat width = MIN(220, MAX(1, NSWidth(self.bounds) - 2 * Pad));
+    return NSMakeRect(floor((NSWidth(self.bounds)-width)/2), NSMaxY(self.bounds)-28, width, 28);
+}
 - (uint64_t)boundaryAtPoint:(NSPoint)p {
-    NSInteger row = MAX(0, MIN(_rows - 1, floor((NSHeight(self.bounds) - Pad - p.y) / _ch)));
+    NSInteger row = MAX(0, MIN(_rows - 1, floor((NSHeight(self.bounds) - self.topInset - p.y) / _ch)));
     NSInteger col = MAX(0, MIN(_cols, round((p.x - Pad) / _cw)));
     return xst_viewport_origin(_grid) + row * (_cols + 1) + col;
 }
 - (NSString *)directoryAtWindowPoint:(NSPoint)location {
     NSPoint point = [self convertPoint:location fromView:nil];
-    NSInteger row = floor((NSHeight(self.bounds) - Pad - point.y) / _ch);
+    NSInteger row = floor((NSHeight(self.bounds) - self.topInset - point.y) / _ch);
     NSInteger col = floor((point.x - Pad) / _cw);
     if (row < 0 || col < 0 || row >= _rows || col >= _cols || _session.remoteHost) return nil;
     const char *link = xst_directory_at(_grid, (uint32_t)row, (uint32_t)col);
     return link ? [NSString stringWithUTF8String:link] : nil;
 }
+- (NSRect)paneGripRect {
+    if (_paneTitle.length) return self.paneTitleRect;
+    NSView *parent = self.superview;
+    if (!_paneDrag || ![parent isKindOfClass:NSSplitView.class] || parent.subviews.count < 2 ||
+        NSWidth(self.bounds) < 4 * Pad || NSHeight(self.bounds) < 2 * Pad) return NSZeroRect;
+    CGFloat half = MIN(32, NSMidX(self.bounds) - Pad);
+    return NSMakeRect(NSMidX(self.bounds) - half, NSMaxY(self.bounds) - Pad, half * 2, Pad);
+}
+- (CGImageRef)copyPaneImage {
+    if (!_renderer.layer) return NULL;
+    [_renderer displayIfNeeded];
+    CGFloat scale = self.window.backingScaleFactor ?: 1;
+    CGSize size = _renderer.layer.bounds.size;
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef context = CGBitmapContextCreate(NULL, ceil(size.width * scale), ceil(size.height * scale),
+                                                 8, 0, space, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
+    CGColorSpaceRelease(space);
+    if (!context) return NULL;
+    CGContextScaleCTM(context, scale, scale);
+    [_renderer.layer renderInContext:context];
+    CGImageRef image = CGBitmapContextCreateImage(context);
+    CGContextRelease(context);
+    return image;
+}
+- (void)updatePaneGrip {
+    NSRect grip = self.paneGripRect;
+    if (_paneTitle.length) {
+        _paneGrip.hidden = YES;
+        if (!_paneCaption) {
+            _paneCaption = [CATextLayer layer];
+            _paneCaption.alignmentMode = kCAAlignmentCenter;
+            _paneCaption.truncationMode = kCATruncationEnd;
+            [_renderer.layer addSublayer:_paneCaption];
+        }
+        _paneCaption.hidden = NO;
+        _paneCaption.contentsScale = self.window.backingScaleFactor;
+        _paneCaption.frame = [_renderer convertRectToLayer:NSInsetRect(grip, 4, 6)];
+        if (_force || ![[(NSAttributedString *)_paneCaption.string string] isEqual:_paneTitle]) {
+            _paneCaption.string = [[NSAttributedString alloc] initWithString:_paneTitle attributes:@{
+                NSFontAttributeName: XInterfaceFont(12, NSFontWeightMedium),
+                NSForegroundColorAttributeName: _fg }];
+        }
+        return;
+    }
+    _paneCaption.hidden = YES;
+    if (NSIsEmptyRect(grip)) {
+        _paneGrip.hidden = YES;
+        return;
+    }
+    if (!_paneGrip) {
+        _paneGrip = [CAShapeLayer layer];
+        _paneGrip.bounds = CGRectMake(0, 0, 16, 4);
+        CGMutablePathRef path = CGPathCreateMutable();
+        for (NSInteger i = -1; i <= 1; ++i)
+            CGPathAddEllipseInRect(path, NULL, CGRectMake(i * 6 + 6.5, .5, 3, 3));
+        _paneGrip.path = path;
+        CGPathRelease(path);
+        [_renderer.layer addSublayer:_paneGrip];
+    }
+    _paneGrip.hidden = NO;
+    _paneGrip.contentsScale = self.window.backingScaleFactor;
+    _paneGrip.position = [_renderer convertPointToLayer:NSMakePoint(NSMidX(grip), NSMidY(grip))];
+    _paneGrip.fillColor = [_fg colorWithAlphaComponent:.62].CGColor;
+}
 - (void)updateDirectoryCursor:(NSEventModifierFlags)flags {
     NSPoint point = [self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
+    if (_draggingPane || NSPointInRect(point, self.paneGripRect)) {
+        [(_draggingPane ? NSCursor.closedHandCursor : NSCursor.openHandCursor) set];
+        return;
+    }
     BOOL command = self.window.keyWindow && (flags & NSEventModifierFlagCommand);
     if (_cw > 0 && _ch > 0 && xst_directory_hover(_grid,
-            command ? floor((NSHeight(self.bounds)-Pad-point.y)/_ch) : -1,
+            command ? floor((NSHeight(self.bounds)-self.topInset-point.y)/_ch) : -1,
             command ? floor((point.x-Pad)/_cw) : -1)) {
         [_renderer setNeedsDisplay:YES];
     }
@@ -306,6 +398,17 @@ typedef struct {
 - (void)mouseMoved:(NSEvent *)event { [self updateDirectoryCursor:event.modifierFlags]; }
 - (void)mouseDown:(NSEvent *)event {
     [self.window makeFirstResponder:self];
+    if (NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.paneGripRect)) {
+        if (event.clickCount == 2) {
+            if (_renamePane) _renamePane();
+            return;
+        }
+        if (![self.superview isKindOfClass:NSSplitView.class] || self.superview.subviews.count < 2) return;
+        _draggingPane = YES;
+        [NSCursor.closedHandCursor set];
+        _paneDrag(event);
+        return;
+    }
     if (event.modifierFlags & NSEventModifierFlagCommand) {
         NSString *path = [self directoryAtWindowPoint:event.locationInWindow];
         BOOL directory = NO;
@@ -329,7 +432,7 @@ typedef struct {
         _anchor = _head;
         if (event.clickCount == 2) {
             NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
-            NSInteger row = floor((NSHeight(self.bounds) - Pad - point.y) / _ch);
+            NSInteger row = floor((NSHeight(self.bounds) - self.topInset - point.y) / _ch);
             NSInteger col = floor((point.x - Pad) / _cw);
             uint32_t start, end;
             if (row >= 0 && row < _rows && col >= 0 && col < _cols &&
@@ -471,6 +574,10 @@ typedef struct {
     else [self showScroller];
 }
 - (void)mouseDragged:(NSEvent *)event {
+    if (_draggingPane) {
+        if (_paneDrag) _paneDrag(event);
+        return;
+    }
     if (!_selecting) return;
     _dragPoint = [self convertPoint:event.locationInWindow fromView:nil];
     _head = [self boundaryAtPoint:_dragPoint];
@@ -484,6 +591,12 @@ typedef struct {
     [_renderer setNeedsDisplay:YES];
 }
 - (void)mouseUp:(NSEvent *)event {
+    if (_draggingPane) {
+        _draggingPane = NO;
+        [NSCursor.arrowCursor set];
+        if (_paneDrag) _paneDrag(event);
+        return;
+    }
     [self endSelectionDrag];
 }
 static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
@@ -513,6 +626,7 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
 }
 - (NSMenu *)menuForEvent:(NSEvent *)event {
     NSMenu *menu = [NSMenu new];
+    XStyleMenu(menu);
     [menu addItemWithTitle:XText(@"拷贝", @"Copy") action:@selector(copy:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:XText(@"粘贴", @"Paste") action:@selector(paste:) keyEquivalent:@""].target = self;
     if (self.addContextItems) self.addContextItems(menu);
@@ -615,6 +729,7 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
     [super viewDidMoveToWindow];
     _suspended = NO;
     if (!self.window) {
+        [self cancelPaneDrag];
         [self endSelectionDrag];
         [self hideScroller];
         _hasFocus = NO;
@@ -647,6 +762,7 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
 }
 - (void)focusChanged:(NSNotification *)n {
     if (!self.window.keyWindow) {
+        [self cancelPaneDrag];
         [self endSelectionDrag];
         if (xst_directory_hover(_grid, -1, -1)) [_renderer setNeedsDisplay:YES];
     }
@@ -690,7 +806,7 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
 - (NSRect)inputCell {
     uint32_t x, y;
     xst_cursor(_grid, &x, &y);
-    return NSMakeRect(Pad + x * _cw, NSMaxY(self.bounds) - Pad - (y + 1) * _ch, _cw, _ch);
+    return NSMakeRect(Pad + x * _cw, NSMaxY(self.bounds) - self.topInset - (y + 1) * _ch, _cw, _ch);
 }
 - (CGRect)caretFrameInRenderer {
     NSRect cell = [_renderer convertRect:self.inputCell fromView:self];
@@ -877,7 +993,7 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
     CGFloat scale = self.window.backingScaleFactor;
     _cw = MAX(1, ceil(_advance * scale) / scale);
     int cols = MAX(1, MIN(1024, floor((self.bounds.size.width - 2 * Pad) / _cw)));
-    int rows = MAX(1, MIN(1024, floor((self.bounds.size.height - 2 * Pad) / _ch)));
+    int rows = MAX(1, MIN(1024, floor((self.bounds.size.height - self.topInset - Pad) / _ch)));
     if (cols != _cols || rows != _rows) {
         [self endSelectionDrag];
         _anchor = _head = 0;
@@ -1092,6 +1208,7 @@ static void MeasureCell(void *ctx, uint32_t x, const uint8_t *p, size_t n, uint8
     _run = &run;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+    [self updatePaneGrip];
     while (_rowLayers.count > (NSUInteger)_rows) {
         [_rowLayers.lastObject removeFromSuperlayer];
         [_rowLayers removeLastObject];
@@ -1111,7 +1228,7 @@ static void MeasureCell(void *ctx, uint32_t x, const uint8_t *p, size_t n, uint8
         if ((_force || xst_row_dirty(_grid, row)) && ![self paintRow:row layer:layer scale:scale colorSpace:space.CGColorSpace])
             complete = NO;
         if (!layer.contents) continue;
-        NSRect rect = NSMakeRect(Pad, NSHeight(_renderer.bounds) - Pad - (row + 1) * _ch,
+        NSRect rect = NSMakeRect(Pad, NSHeight(_renderer.bounds) - self.topInset - (row + 1) * _ch,
                                  CGRectGetWidth(layer.bounds), CGRectGetHeight(layer.bounds));
         CGRect frame = [_renderer convertRectToLayer:rect];
         if (!CGRectEqualToRect(layer.frame, frame)) layer.frame = frame;
@@ -1121,6 +1238,10 @@ static void MeasureCell(void *ctx, uint32_t x, const uint8_t *p, size_t n, uint8
     _force = !complete;
 }
 - (void)keyDown:(NSEvent *)e {
+    if (_draggingPane && e.keyCode == 53) {
+        [self cancelPaneDrag];
+        return;
+    }
     [self returnToPrompt];
     if (_marked.length && e.keyCode == 53) {
         [self.inputContext discardMarkedText];

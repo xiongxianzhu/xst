@@ -10,16 +10,27 @@
 #include <string_view>
 
 void startWinUI();
+const wchar_t *interfaceFontFamily();
 bool runSshPrompt(const wchar_t *host,const wchar_t *prompt,bool confirm,bool loginPassword,HANDLE parent,
                   std::function<bool(std::wstring_view)> answer);
 void stopWinUI();
+void closeTerminalWindows();
 bool fadeDialogOnClose(HWND);
 void prepareInitialFrame(HWND window);
 void previewTerminalOpacity(int percent);
 void previewImageStrength(int percent);
 enum MenuCommand { MenuCloseWindow = 300, MenuCloseTab, MenuMinimize, MenuMaximize, MenuShortcuts, MenuAbout, MenuLargerFont, MenuSmallerFont, MenuCheckUpdate };
 enum FindCommand { FindPrev=203, FindNext, FindCloseBar, FindReturn };
+constexpr UINT FinishPaneTitle = WM_APP + 32;
+struct PaneTitleEditor {
+    virtual ~PaneTitleEditor() = default;
+    virtual void place(RECT bounds)=0;
+    virtual void focus()=0;
+    virtual std::wstring value() const=0;
+};
+std::unique_ptr<PaneTitleEditor> makePaneTitleEditor(HWND host, UINT_PTR token, const std::wstring &title, bool dark);
 struct OutputSearchBar {
+    static constexpr int barHeight = 36;
     virtual ~OutputSearchBar() = default;
     virtual void place(int x,int y,int width,int height)=0;
     virtual void setCount(const std::wstring &text,bool hasMatches)=0;

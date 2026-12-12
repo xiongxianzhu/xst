@@ -1,10 +1,15 @@
+#import "InterfaceFont.h"
+#import "CapsuleField.h"
 #import <malloc/malloc.h>
 #import "Shortcuts.h"
 #import "Language.h"
 #import "Workspace.h"
+#import "Motion.h"
 #import "SFTPBrowser.h"
+#import "../common/pane_drop.h"
 
 static const CGFloat AddTabButtonSize = 32;
+static const CGFloat SearchHeight = 36, SearchInset = 4;
 static const NSTimeInterval MinimumCommandDuration = 10;
 
 // Both tab-strip actions share a circular hover treatment and a larger hit area.
@@ -70,21 +75,14 @@ static const NSTimeInterval MinimumCommandDuration = 10;
     return NSInsetRect(self.bounds, 1, 3);
 }
 - (void)drawRect:(NSRect)dirty {
-    NSRect r = NSInsetRect(self.bounds, 0, 1);
-    if ((_hover && NSApp.active) || _dragging) {
+    if (self.current || self.editing || (_hover && NSApp.active) || _dragging) {
         NSRect bounds = self.hoverBounds;
         CGFloat radius = NSHeight(bounds) / 2;
         NSBezierPath *capsule = [NSBezierPath bezierPathWithRoundedRect:bounds xRadius:radius yRadius:radius];
-        [[self.ink colorWithAlphaComponent:_dragging ? .14 : .08] setFill];
+        NSColor *color = (self.current || _dragging) ? self.accent : self.ink;
+        CGFloat alpha = (_dragging || self.editing) ? .24 : (self.current ? (_hover && NSApp.active ? .20 : .15) : .08);
+        [[color colorWithAlphaComponent:alpha] setFill];
         [capsule fill];
-        if (_dragging) {
-            [self.accent setStroke];
-            [capsule stroke];
-        }
-    }
-    if (self.current) {
-        [self.accent setFill];
-        NSRectFill(NSMakeRect(NSMinX(r), self.isFlipped ? NSMaxY(r) - 2 : NSMinY(r), NSWidth(r), 2));
     }
     if (self.editing)
         return;
@@ -99,7 +97,7 @@ static const NSTimeInterval MinimumCommandDuration = 10;
         };
         NSSize size = [self.hint sizeWithAttributes:small];
         if (self.closeButton.hidden)
-            [self.hint drawAtPoint:NSMakePoint(NSWidth(r) - 12 - size.width,
+            [self.hint drawAtPoint:NSMakePoint(NSWidth(self.bounds) - 12 - size.width,
                                                round((NSHeight(self.bounds) - size.height) / 2))
                     withAttributes:small];
     }
@@ -177,14 +175,121 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     return NSPointInRect([view convertPoint:mouse fromView:nil], hitRect);
 }
 
+// A single captured frame follows the pointer. The live terminal stays in its
+// split and keeps receiving output until the drop commits the new layout.
+@interface PaneLift : NSView
+- (instancetype)initWithPane:(Terminal *)pane body:(NSView *)body point:(NSPoint)point color:(NSColor *)color;
+- (void)follow:(NSPoint)point;
+@end
+@implementation PaneLift {
+    CALayer *_card;
+    NSPoint _grab;
+}
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+- (instancetype)initWithPane:(Terminal *)pane body:(NSView *)body point:(NSPoint)point color:(NSColor *)color {
+    if (!(self = [super initWithFrame:body.bounds])) return nil;
+    CGImageRef image = [pane copyPaneImage];
+    if (!image) return nil;
+    self.wantsLayer = YES;
+    self.layer.masksToBounds = YES;
+    [self setAccessibilityElement:NO];
+    NSRect source = [pane convertRect:pane.bounds toView:body];
+    _grab = NSMakePoint(point.x - NSMidX(source), point.y - NSMidY(source));
+    CALayer *vacancy = [CALayer layer];
+    vacancy.frame = [self convertRectToLayer:source];
+    vacancy.backgroundColor = [color colorWithAlphaComponent:.97].CGColor;
+    [self.layer addSublayer:vacancy];
+    _card = [CALayer layer];
+    _card.bounds = NSMakeRect(0, 0, NSWidth(source), NSHeight(source));
+    _card.shadowColor = NSColor.blackColor.CGColor;
+    _card.shadowOffset = CGSizeMake(0, -4);
+    _card.shadowOpacity = .2;
+    _card.shadowRadius = 10;
+    CALayer *face = [CALayer layer];
+    face.frame = _card.bounds;
+    face.backgroundColor = color.CGColor;
+    face.contents = (__bridge id)image;
+    CGImageRelease(image);
+    face.masksToBounds = YES;
+    face.cornerRadius = 12;
+    [_card addSublayer:face];
+    _card.transform = CATransform3DMakeScale(XST_PANE_LIFT_SCALE, XST_PANE_LIFT_SCALE, 1);
+    [self.layer addSublayer:_card];
+    [self follow:point];
+    if (XMotionEnabled()) {
+        CABasicAnimation *lift = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+        lift.fromValue = @1;
+        lift.toValue = @(XST_PANE_LIFT_SCALE);
+        lift.duration = PaneLiftMs / 1000.0;
+        lift.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+        [_card addAnimation:lift forKey:@"xst.lift"];
+    }
+    return self;
+}
+- (void)follow:(NSPoint)point {
+    CGFloat halfW = NSWidth(_card.bounds) * XST_PANE_LIFT_SCALE / 2;
+    CGFloat halfH = NSHeight(_card.bounds) * XST_PANE_LIFT_SCALE / 2;
+    CGFloat x = point.x - _grab.x * XST_PANE_LIFT_SCALE;
+    CGFloat y = point.y - _grab.y * XST_PANE_LIFT_SCALE + 8;
+    x = MIN(MAX(x, halfW + 4), NSWidth(self.bounds) - halfW - 4);
+    y = MIN(MAX(y, halfH + 4), NSHeight(self.bounds) - halfH - 4);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _card.position = [self convertPointToLayer:NSMakePoint(x, y)];
+    [CATransaction commit];
+}
+@end
+
+@interface PanePreview : NSView
+- (void)showZone:(PaneDrop)zone color:(NSColor *)color;
+@end
+@implementation PanePreview {
+    CALayer *_tint;
+}
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+- (void)showZone:(PaneDrop)zone color:(NSColor *)color {
+    BOOL initial = !_tint;
+    if (initial) {
+        self.wantsLayer = YES;
+        _tint = [CALayer layer];
+        _tint.backgroundColor = [color colorWithAlphaComponent:.18].CGColor;
+        _tint.anchorPoint = CGPointZero;
+        _tint.bounds = self.layer.bounds;
+        [self.layer addSublayer:_tint];
+    }
+    // Transform only the tint inside the target. Leave the split and its text fixed.
+    NSRect region = self.bounds;
+    if (zone == PaneLeft || zone == PaneRight) region.size.width /= 2;
+    if (zone == PaneTop || zone == PaneBottom) region.size.height /= 2;
+    if (zone == PaneRight) region.origin.x += region.size.width;
+    if (zone == PaneTop) region.origin.y += region.size.height;
+    CGRect r = [self convertRectToLayer:region];
+    CATransform3D t = CATransform3DMakeScale(r.size.width / NSWidth(self.bounds), r.size.height / NSHeight(self.bounds), 1);
+    t.m41 = r.origin.x;
+    t.m42 = r.origin.y;
+    if (!initial && CATransform3DEqualToTransform(t, _tint.transform)) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:initial || !XMotionEnabled()];
+    [CATransaction setAnimationDuration:PanePreviewMs / 1000.0];
+    [CATransaction setAnimationTimingFunction:[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut]];
+    _tint.transform = t;
+    [CATransaction commit];
+    if (initial) XRevealContent(self, PanePreviewMs / 1000.0);
+}
+@end
+
 @interface Workspace () <NSSearchFieldDelegate>
+- (void)dragPane:(Terminal *)pane event:(NSEvent *)event;
 @end
 @implementation Workspace {
     SessionTab *_editingTab;
     NSTextField *_titleField;
+    XSTCapsuleField *_paneTitleField;
+    __weak Terminal *_editingPane;
     Config *_config;
     NSString *_shell, *_query;
     NSBox *_searchBar;
+    XSTSearchWell *_searchWell;
     NSSearchField *_searchField;
     NSTextField *_matchCount;
     NSButton *_previousMatch, *_nextMatch;
@@ -197,6 +302,8 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     NSVisualEffectView *_tabHoverGlass;
     SessionTab *_dragTab;
     NSBox *_dropMark;
+    PanePreview *_panePreview;
+    PaneLift *_paneLift;
     TabIconButton *_add, *_remoteFiles;
     NSMapTable<Terminal *, SFTPBrowser *> *_fileWindows;
     NSMapTable<Terminal *, PaneReturn *> *_paneReturns;
@@ -276,7 +383,12 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
 - (void)layoutSearchBar {
     if (!_searchBar) return;
     CGFloat width = MIN(330, MAX(0, NSWidth(self.bounds) - 8));
-    _searchBar.frame = NSMakeRect(NSMaxX(self.bounds) - width - 4, NSMaxY(_body.frame) - 36, width, 32);
+    CGFloat gap = [_current.root isKindOfClass:NSSplitView.class] ? 14 : SearchInset;
+    for (Terminal *pane in Leaves(_current.root))
+        if (pane.paneTitle.length && NSMaxY([pane convertRect:pane.bounds toView:_body]) >= NSMaxY(_body.bounds)-1)
+            gap = 30;
+    _searchBar.frame = NSMakeRect(NSMaxX(self.bounds) - width - SearchInset,
+                                  NSMaxY(_body.frame) - gap - SearchHeight, width, SearchHeight);
 }
 - (BOOL)viewingCurrentTab {
     NSWindow *window = self.window;
@@ -395,7 +507,7 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
         b.current = (tab == _current);
         b.ink = XColor(_config.colors[@"foreground"]);
         b.accent = XColor(_config.colors[@"accent"]);
-        b.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+        b.font = XInterfaceFont(13, b.current ? NSFontWeightSemibold : NSFontWeightMedium);
         b.titleView.font = b.font;
         b.titleView.textColor = b.ink;
         if (!b.editing) b.titleView.stringValue = b.title;
@@ -443,6 +555,7 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
         NSRect frame = [hovered convertRect:hovered.hoverBounds toView:_buttons];
         _tabHoverGlass.frame = frame;
         _tabHoverGlass.layer.cornerRadius = NSHeight(frame) / 2;
+        if (!hovered.hover && !_dragTab) XRevealContent(_tabHoverGlass, .12);
     }
     for (SessionTab *tab in _tabs) {
         TabButton *button = tab.button;
@@ -530,6 +643,7 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     [self refreshTabs];
 }
 - (void)showTab:(SessionTab *)tab {
+    [self finishPaneTitle:YES];
     if (_editingTab)
         [self finishRename:YES];
     Terminal *target = tab.active;
@@ -601,6 +715,10 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     __weak Workspace *workspace = self;
     __weak SessionTab *owner = tab;
     __weak Terminal *view = pane;
+    pane.paneDrag = ^(NSEvent *event) {
+        [workspace dragPane:view event:event];
+    };
+    pane.renamePane = ^{ [workspace editPaneTitle:view]; };
     pane.addContextItems = ^(NSMenu *menu) {
         [workspace addContextItems:menu pane:view];
     };
@@ -691,6 +809,10 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
 }
 - (void)addContextItems:(NSMenu *)menu pane:(Terminal *)pane {
     [menu addItem:NSMenuItem.separatorItem];
+    NSMenuItem *rename = [menu addItemWithTitle:XText(@"设置分屏标题…", @"Set Pane Title…")
+                                        action:@selector(renameContextPane:) keyEquivalent:@""];
+    rename.target = self;
+    rename.representedObject = pane;
     NSArray *directions = @[
         @[XText(@"向左分屏", @"Split Left"), @(NSMinXEdge)],
         @[XText(@"向右分屏", @"Split Right"), @(NSMaxXEdge)],
@@ -706,6 +828,7 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     [menu addItem:NSMenuItem.separatorItem];
     NSString *title = XText(@"连接 SSH 主机", @"Connect to SSH Host");
     NSMenu *hosts = [[NSMenu alloc] initWithTitle:title];
+    XStyleMenu(hosts);
     [menu addItemWithTitle:title action:nil keyEquivalent:@""].submenu = hosts;
     for (NSDictionary *profile in _config.values[@"remoteHosts"]) {
         NSMenuItem *item = [hosts addItemWithTitle:profile[@"name"] action:@selector(connectContextPane:) keyEquivalent:@""];
@@ -723,6 +846,46 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
 }
 - (BOOL)containsCurrentPane:(Terminal *)pane {
     return pane && _current.root && (pane == _current.root || [pane isDescendantOf:_current.root]);
+}
+- (void)renameContextPane:(NSMenuItem *)item {
+    [self editPaneTitle:item.representedObject];
+}
+- (void)editPaneTitle:(Terminal *)pane {
+    if (![self containsCurrentPane:pane]) return;
+    [self finishPaneTitle:YES];
+    if (_searchBar) [self closeSearch:nil];
+    [self.window makeFirstResponder:pane];
+    _editingPane = pane;
+    _paneTitleField = [XSTCapsuleField fieldWithText:pane.paneTitle ?: @""];
+    _paneTitleField.placeholderString = XText(@"分屏标题", @"Pane title");
+    [_paneTitleField setAccessibilityLabel:_paneTitleField.placeholderString];
+    _paneTitleField.delegate = self;
+    _paneTitleField.alignment = NSTextAlignmentCenter;
+    [pane addSubview:_paneTitleField positioned:NSWindowAbove relativeTo:nil];
+    _paneTitleField.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [_paneTitleField.centerXAnchor constraintEqualToAnchor:pane.centerXAnchor],
+        [_paneTitleField.topAnchor constraintEqualToAnchor:pane.topAnchor],
+        [_paneTitleField.widthAnchor constraintEqualToConstant:NSWidth(pane.paneTitleRect)],
+        [_paneTitleField.heightAnchor constraintEqualToConstant:28]
+    ]];
+    [pane layoutSubtreeIfNeeded];
+    [self.window makeFirstResponder:_paneTitleField];
+    [_paneTitleField selectText:nil];
+}
+- (void)finishPaneTitle:(BOOL)save {
+    if (!_paneTitleField) return;
+    Terminal *pane = _editingPane;
+    NSTextField *field = _paneTitleField;
+    NSString *text = [(field.currentEditor.string ?: field.stringValue)
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    _paneTitleField = nil;
+    _editingPane = nil;
+    field.delegate = nil;
+    [field abortEditing];
+    [field removeFromSuperview];
+    if (save) pane.paneTitle = text;
+    [self layoutSearchBar];
 }
 - (void)splitContextPane:(NSMenuItem *)item {
     Terminal *pane = item.representedObject;
@@ -762,6 +925,8 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     }
 }
 - (void)replaceTerminal:(Terminal *)old with:(Terminal *)replacement tab:(SessionTab *)tab {
+    if (_editingPane == old) [self finishPaneTitle:YES];
+    replacement.paneTitle = old.paneTitle;
     BOOL active = tab.active == old;
     NSWindow *window = tab == _current && active ? self.window : nil;
     BOOL focused = window.firstResponder == old;
@@ -805,15 +970,8 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
         [self removePane:pane fromTab:tab];
     }
 }
-- (void)splitPane:(Terminal *)original vertical:(BOOL)vertical before:(BOOL)before {
-    CGFloat span = vertical ? original.bounds.size.width : original.bounds.size.height;
-    if (span < (vertical ? 140 : 85)) {
-        NSBeep();
-        return;
-    }
-    Terminal *pane = [self newPaneForTab:_current];
-    pane.session.remoteHost = original.session.remoteHost;
-    pane.session.initialDirectory = original.session.workingDirectory ?: original.session.initialDirectory;
+- (void)insertPane:(Terminal *)pane beside:(Terminal *)original vertical:(BOOL)vertical before:(BOOL)before {
+    CGFloat span = vertical ? NSWidth(original.bounds) : NSHeight(original.bounds);
     NSSplitView *split = (NSSplitView *)original.superview;
     if (split == _current.root && split.subviews.count == 1) {
         split.vertical = vertical;
@@ -828,10 +986,91 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     [split addSubview:pane positioned:before ? NSWindowBelow : NSWindowAbove relativeTo:original];
     [split adjustSubviews];
     [split setPosition:floor((span - split.dividerThickness) / 2) ofDividerAtIndex:0];
+}
+- (void)splitPane:(Terminal *)original vertical:(BOOL)vertical before:(BOOL)before {
+    CGFloat span = vertical ? original.bounds.size.width : original.bounds.size.height;
+    if (span < (vertical ? 140 : 85)) {
+        NSBeep();
+        return;
+    }
+    Terminal *pane = [self newPaneForTab:_current];
+    pane.session.remoteHost = original.session.remoteHost;
+    pane.session.initialDirectory = original.session.workingDirectory ?: original.session.initialDirectory;
+    [self insertPane:pane beside:original vertical:vertical before:before];
     _current.active = pane;
     self.window.initialFirstResponder = pane;
     [self.window makeFirstResponder:pane];
     [self start:pane];
+}
+- (void)clearPaneLift {
+    [_panePreview removeFromSuperview];
+    _panePreview = nil;
+    [_paneLift removeFromSuperview];
+    _paneLift = nil;
+}
+- (void)dragPane:(Terminal *)pane event:(NSEvent *)event {
+    if (!event || !pane || pane != _current.active || self.window.firstResponder != pane) {
+        [self clearPaneLift];
+        return;
+    }
+    NSPoint p = [_body convertPoint:event.locationInWindow fromView:nil];
+    if (event.type == NSEventTypeLeftMouseDown) {
+        [self clearPaneLift];
+        _paneLift = [[PaneLift alloc] initWithPane:pane body:_body point:p color:XColor(_config.colors[@"background"])];
+        if (_paneLift) [_body addSubview:_paneLift positioned:NSWindowAbove relativeTo:nil];
+        return;
+    }
+    [_paneLift follow:p];
+    Terminal *target = nil;
+    if (!(_searchBar && PointerInVisibleRect(_searchBar, event.locationInWindow))) {
+        for (Terminal *candidate in Leaves(_current.root)) {
+            if (candidate != pane && PointerInVisibleRect(candidate, event.locationInWindow)) {
+                target = candidate;
+                break;
+            }
+        }
+    }
+    BOOL drop = event.type == NSEventTypeLeftMouseUp;
+    if (drop) {
+        [self clearPaneLift];
+    } else if (!target) {
+        [_panePreview removeFromSuperview];
+        _panePreview = nil;
+    }
+    if (!target) return;
+    NSRect rect = [target convertRect:target.bounds toView:_body];
+    PaneDrop zone = paneDropZone(p.x - NSMinX(rect), NSMaxY(rect) - p.y, NSWidth(rect), NSHeight(rect));
+    BOOL vertical = zone == PaneLeft || zone == PaneRight;
+    BOOL before = zone == PaneLeft || zone == PaneTop;
+    if (!drop) {
+        if (!_panePreview || !NSEqualRects(_panePreview.frame, rect)) {
+            [_panePreview removeFromSuperview];
+            _panePreview = [[PanePreview alloc] initWithFrame:rect];
+            [_panePreview setAccessibilityElement:NO];
+            [_body addSubview:_panePreview positioned:NSWindowAbove relativeTo:_current.root];
+        }
+        [_panePreview showZone:zone color:XColor(_config.colors[@"accent"])];
+        return;
+    }
+    NSSplitView *parent = (NSSplitView *)pane.superview;
+    if (![parent isKindOfClass:NSSplitView.class] || parent.subviews.count != 2) return;
+    [self.window makeFirstResponder:nil];
+    if (zone == PaneSwap) {
+        // Keep the slots in place even when both views belong to the same split.
+        NSView *slot = [NSView new];
+        [self replace:pane with:slot inTab:_current];
+        [self replace:target with:pane inTab:_current];
+        [self replace:slot with:target inTab:_current];
+    } else {
+        NSView *sibling = parent.subviews[parent.subviews[0] == pane ? 1 : 0];
+        [pane removeFromSuperview];
+        [sibling removeFromSuperview];
+        [self replace:parent with:sibling inTab:_current];
+        [self insertPane:pane beside:target vertical:vertical before:before];
+    }
+    [self layoutSubtreeIfNeeded];
+    self.window.initialFirstResponder = pane;
+    [self.window makeFirstResponder:pane];
 }
 - (NSButton *)searchButton:(NSString *)symbol label:(NSString *)label action:(SEL)action {
     NSButton *button = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:label]
@@ -840,7 +1079,8 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     button.bezelStyle = NSBezelStyleAccessoryBarAction;
     button.toolTip = label;
     [button setAccessibilityLabel:label];
-    [button.widthAnchor constraintEqualToConstant:24].active = YES;
+    [button.widthAnchor constraintEqualToConstant:28].active = YES;
+    [button.heightAnchor constraintEqualToConstant:28].active = YES;
     return button;
 }
 - (void)findOutput:(id)sender {
@@ -849,11 +1089,11 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
         _searchBar.boxType = NSBoxCustom;
         _searchBar.titlePosition = NSNoTitle;
         _searchBar.borderWidth = 0;
-        _searchBar.cornerRadius = 8;
-        _searchBar.fillColor = NSColor.controlBackgroundColor;
+        _searchBar.cornerRadius = SearchHeight / 2;
+        _searchBar.fillColor = NSColor.windowBackgroundColor;
         _searchBar.contentViewMargins = NSMakeSize(0, 0);
-        _searchField = [NSSearchField new];
-        _searchField.focusRingType = NSFocusRingTypeNone;
+        _searchWell = [[XSTSearchWell alloc] initWithFrame:NSMakeRect(0, 0, 180, SearchHeight - 2 * SearchInset)];
+        _searchField = _searchWell.field;
         _searchField.placeholderString = XText(@"搜索输出", @"Find in output");
         [_searchField setAccessibilityLabel:_searchField.placeholderString];
         _searchField.delegate = self;
@@ -864,8 +1104,8 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
         _previousMatch = [self searchButton:@"chevron.up" label:XText(@"上一项", @"Previous match") action:@selector(findPrevious:)];
         _nextMatch = [self searchButton:@"chevron.down" label:XText(@"下一项", @"Next match") action:@selector(findNext:)];
         NSButton *close = [self searchButton:@"xmark" label:XText(@"关闭搜索", @"Close search") action:@selector(closeSearch:)];
-        NSStackView *stack = [NSStackView stackViewWithViews:@[_searchField, _matchCount, _previousMatch, _nextMatch, close]];
-        stack.spacing = 3;
+        NSStackView *stack = [NSStackView stackViewWithViews:@[_searchWell, _matchCount, _previousMatch, _nextMatch, close]];
+        stack.spacing = 4;
         stack.translatesAutoresizingMaskIntoConstraints = NO;
         [_searchField setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
         [_searchField setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -873,10 +1113,12 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
         [self addSubview:_searchBar positioned:NSWindowAbove relativeTo:nil];
         [self layoutSearchBar];
         [NSLayoutConstraint activateConstraints:@[
-            [stack.leadingAnchor constraintEqualToAnchor:_searchBar.contentView.leadingAnchor constant:5],
-            [stack.trailingAnchor constraintEqualToAnchor:_searchBar.contentView.trailingAnchor constant:-5],
+            [_searchWell.heightAnchor constraintEqualToConstant:SearchHeight - 2 * SearchInset],
+            [stack.leadingAnchor constraintEqualToAnchor:_searchBar.contentView.leadingAnchor constant:SearchInset],
+            [stack.trailingAnchor constraintEqualToAnchor:_searchBar.contentView.trailingAnchor constant:-SearchInset],
             [stack.centerYAnchor constraintEqualToAnchor:_searchBar.contentView.centerYAnchor]
         ]];
+        XRevealContent(_searchBar, .12);
     }
     [self bindSearchPane];
     [self.window makeFirstResponder:_searchField];
@@ -920,6 +1162,7 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     [self.window makeFirstResponder:_current.active];
     [_searchBar removeFromSuperview];
     _searchBar = nil;
+    _searchWell = nil;
     _searchField = nil;
     _matchCount = nil;
     _previousMatch = _nextMatch = nil;
@@ -935,6 +1178,7 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
         NSMutableDictionary *leaf = [@{@"shell": session.shell ?: _shell,
                                         @"directory": session.workingDirectory ?: NSHomeDirectory()} mutableCopy];
         if (session.remoteHost) leaf[@"remoteHost"] = session.remoteHost[@"id"];
+        if (((Terminal *)node).paneTitle.length) leaf[@"title"] = ((Terminal *)node).paneTitle;
         return leaf;
     }
     NSSplitView *split = (NSSplitView *)node;
@@ -960,6 +1204,8 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
         if (![node[@"shell"] isKindOfClass:NSString.class] ||
             ![node[@"directory"] isKindOfClass:NSString.class]) return nil;
         Terminal *pane = [self newPaneForTab:tab];
+        if (node[@"title"] && ![node[@"title"] isKindOfClass:NSString.class]) return nil;
+        pane.paneTitle = node[@"title"];
         if (node[@"remoteHost"]) {
             for (NSDictionary *p in _config.values[@"remoteHosts"])
                 if ([p[@"id"] isEqual:node[@"remoteHost"]]) { pane.session.remoteHost = p; break; }
@@ -1101,10 +1347,18 @@ static BOOL PointerInVisibleRect(NSView *view, NSPoint mouse) {
     [self finishRename:YES];
 }
 - (void)controlTextDidEndEditing:(NSNotification *)note {
+    if (note.object == _paneTitleField) [self finishPaneTitle:YES];
     if (note.object == _titleField)
         [self finishRename:YES];
 }
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)editor doCommandBySelector:(SEL)action {
+    if (control == _paneTitleField && !editor.hasMarkedText &&
+        (action == @selector(insertNewline:) || action == @selector(cancelOperation:))) {
+        Terminal *pane = _editingPane;
+        [self finishPaneTitle:action == @selector(insertNewline:)];
+        if ([self containsCurrentPane:pane]) [self.window makeFirstResponder:pane];
+        return YES;
+    }
     if (control == _searchField && !editor.hasMarkedText) {
         if (action == @selector(cancelOperation:)) [self closeSearch:nil];
         else if (action == @selector(moveUp:)) [self findPrevious:nil];
@@ -1136,6 +1390,10 @@ static void ReclaimClosedSessions(void) {
     });
 }
 - (void)stopPane:(Terminal *)pane {
+    if (_editingPane == pane) [self finishPaneTitle:NO];
+    pane.renamePane = nil;
+    [self clearPaneLift];
+    pane.paneDrag = nil;
     Terminal *previous = [_paneReturns objectForKey:pane].previous;
     [_paneReturns removeObjectForKey:pane];
     if (previous) [self stopPane:previous];
@@ -1236,6 +1494,7 @@ static void ReclaimClosedSessions(void) {
 }
 - (NSMenu *)sessionMenu {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:XText(@"会话", @"Session")];
+    XStyleMenu(menu);
     for (NSArray *entry in XSessionCommands()) {
         NSMenuItem *mi = [menu addItemWithTitle:entry[0]
                                          action:NSSelectorFromString(entry[1])

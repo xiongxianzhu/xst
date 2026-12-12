@@ -1,4 +1,6 @@
 #include "../remote.hpp"
+#include "../settings.hpp"
+#include "../../common/pane_drop.h"
 #include <shellapi.h>
 #include <wincred.h>
 #include <filesystem>
@@ -22,6 +24,45 @@ int wmain(int argc, wchar_t **argv) {
     if (argc != 2 || _wputenv_s(L"XST_CONFIG_DIR", argv[1]))
         return 2;
     try {
+        auto defaults=loadSettings();
+        check(defaults.at(L"tray-icon")==L"true" && defaults.at(L"close-behavior")==L"close",
+              "tray visible by default, close still exits");
+        check(writeAtomic(settingsPath(),"tray-icon=false\nclose-behavior=close\n"),"disable tray");
+        check(loadSettings().at(L"tray-icon")==L"false","honor hidden icon on startup");
+        check(writeAtomic(settingsPath(),"tray-icon=false\nclose-behavior=tray\n"),"conflicting tray configuration");
+        check(loadSettings().at(L"tray-icon")==L"true","never hide the only restore path");
+        check(shortcutAction(defaults,L"Ctrl+,",false)==Settings,"settings shortcut");
+        const auto comma = MapVirtualKeyW(VK_OEM_COMMA, MAPVK_VK_TO_VSC);
+        check(imeComma(VK_OEM_COMMA,0) && !imeComma(VK_PROCESSKEY,0), "IME virtual comma");
+        if (comma) {
+            const auto keyData=LPARAM(comma)<<16;
+            check(imeComma(VK_PROCESSKEY,keyData) && imeComma(0,keyData) &&
+                  !imeComma(VK_OEM_PERIOD,keyData), "IME comma scan code fallback");
+        }
+        check(validShortcuts(defaults), "default bindings conflict");
+        for (auto [key,action] : std::vector<std::pair<const wchar_t *,Action>>{
+                 {L"Ctrl+T",Tab},{L"Ctrl+N",Window},{L"Ctrl+D",Horizontal},{L"Ctrl+Shift+D",Vertical},
+                 {L"Ctrl+W",Close},{L"Ctrl+Shift+W",CloseTab},{L"Ctrl+V",Paste},{L"Ctrl+C",Copy},
+                 {L"Ctrl+F",FindOutput},{L"Ctrl+G",NextMatch},{L"Ctrl+Shift+G",PreviousMatch},
+                 {L"Ctrl+Alt+[",PreviousTab},{L"Ctrl+Alt+]",Next},{L"Ctrl+[",PreviousPane},{L"Ctrl+]",NextPane},
+                 {L"Ctrl+1",FirstTab},{L"Ctrl+9",LastTab},{L"Ctrl+Shift+R",Rename},
+                 {L"Ctrl+M",MinimizeWindow},{L"Ctrl+Q",QuitApp},{L"Ctrl+=",LargerFont}})
+            check(shortcutAction(defaults,key,true)==action, "Windows / macOS shortcut parity");
+        check(shortcutAction(defaults,L"Ctrl+C",false)==-1,"preserve shell interrupt");
+        check(writeAtomic(settingsPath(),"key.horizontal=Ctrl+Shift+D\nkey.vertical=Ctrl+Shift+E\n"
+              "key.paste=Ctrl+Shift+V\nkey.close=Ctrl+Shift+W\nkey.tab=Ctrl+Shift+T\n"),"legacy bindings");
+        check(loadSettings()==defaults,"migrate legacy shortcuts");
+        check(writeAtomic(settingsPath(),"key.tab=Ctrl+D\nkey.rename=Ctrl+V\n"),"custom bindings");
+        auto custom=loadSettings();
+        check(validShortcuts(custom) && custom.at(L"key.tab")==L"Ctrl+D" && custom.at(L"key.rename")==L"Ctrl+V" &&
+              custom.at(L"key.horizontal")==L"Ctrl+Shift+D" && custom.at(L"key.vertical")==L"Ctrl+Shift+E",
+              "reserve existing custom choices");
+        custom[L"key.tab"]=L"Ctrl+Shift+T";
+        check(saveSettings(custom) && loadSettings()==custom, "preserve intentional legacy keys after save");
+        check(paneDropZone(100,100,200,200)==PaneSwap && paneDropZone(1,100,200,200)==PaneLeft &&
+              paneDropZone(199,100,200,200)==PaneRight && paneDropZone(100,4,200,200)==PaneTop &&
+              paneDropZone(100,198,200,200)==PaneBottom && paneDropZone(1,1,60,60)==PaneSwap,
+              "pane drop zones and compact fallback");
         RemoteHost host{L"测试主机", L"2001:db8::1", L"alice", LR"(C:\private key\钥匙)", 2222};
         check(validRemoteHost(host), "valid IPv6 host");
         auto args = arguments(host, false);

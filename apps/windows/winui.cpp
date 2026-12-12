@@ -5,9 +5,7 @@
 #include <dwrite_1.h>
 #include <dwmapi.h>
 #include "xst_version.h"
-#include <winrt/Windows.Data.Json.h>
-#include <winrt/Windows.Web.Http.h>
-#include <winrt/Windows.Web.Http.Headers.h>
+#include "updates.hpp"
 #include <array>
 #include <thread>
 #include <cmath>
@@ -41,6 +39,7 @@
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Interop.h>
 #include "settings.hpp"
+#include "error_dialog.hpp"
 #include "icon_resources.h"
 #include "remote_ids.h"
 using namespace winrt;
@@ -48,6 +47,106 @@ namespace X = Microsoft::UI::Xaml;
 namespace C = X::Controls;
 namespace M = X::Media;
 using Microsoft::UI::Dispatching::DispatcherQueueController;
+
+const wchar_t *interfaceFontFamily() {
+    static const wchar_t *family=[] {
+        com_ptr<IDWriteFactory> factory;
+        com_ptr<IDWriteFontCollection> fonts;
+        if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
+                                         reinterpret_cast<IUnknown **>(factory.put()))) &&
+            SUCCEEDED(factory->GetSystemFontCollection(fonts.put()))) {
+            for (auto name : {L"PingFang SC",L"苹方-简",L"Microsoft YaHei UI"}) {
+                UINT32 index=0;
+                BOOL found=FALSE;
+                if (SUCCEEDED(fonts->FindFamilyName(name,&index,&found)) && found) return name;
+            }
+        }
+        return L"Segoe UI";
+    }();
+    return family;
+}
+
+// WinUI's clear/reveal buttons have a wide hit area. Keep it, but centre the
+// visible background in a square instead of stretching the capsule radius.
+static void roundInputGlyph(C::Control const &field, const wchar_t *part) {
+    field.ApplyTemplate();
+    if (!M::VisualTreeHelper::GetChildrenCount(field)) return;
+    auto root=M::VisualTreeHelper::GetChild(field,0).try_as<X::FrameworkElement>();
+    if (!root) return;
+    auto button=root.FindName(part).try_as<C::Control>();
+    if (!button) return;
+    button.ApplyTemplate();
+    if (!M::VisualTreeHelper::GetChildrenCount(button)) return;
+    auto grid=M::VisualTreeHelper::GetChild(button,0).try_as<C::Grid>();
+    if (!grid) return;
+    double side=std::clamp(field.ActualHeight()-8.,20.,28.);
+    grid.Margin({0,0,0,0});
+    grid.Width(side);
+    grid.Height(side);
+    grid.HorizontalAlignment(X::HorizontalAlignment::Center);
+    grid.VerticalAlignment(X::VerticalAlignment::Center);
+    grid.CornerRadius({side/2,side/2,side/2,side/2});
+}
+
+// Use the arranged height, including text scaling, rather than a fixed radius.
+static void capsuleInput(C::Control const &control) {
+    control.BorderThickness({0,0,0,0});
+    auto padding=control.Padding();
+    padding.Left=std::max(padding.Left,12.);
+    padding.Right=std::max(padding.Right,12.);
+    if (control.try_as<C::TextBox>() || control.try_as<C::PasswordBox>() || control.try_as<C::NumberBox>()) {
+        control.VerticalContentAlignment(X::VerticalAlignment::Center);
+        padding.Top=std::max(padding.Top,6.);
+        padding.Bottom=std::max(padding.Bottom,2.);
+    }
+    control.Padding(padding);
+    control.SizeChanged([](auto const &sender,auto const &args) {
+        auto size=args.NewSize();
+        double radius=std::min(size.Width,size.Height)*.5;
+        auto input=sender.template as<C::Control>();
+        input.CornerRadius({radius,radius,radius,radius});
+        if (input.template try_as<C::TextBox>()) roundInputGlyph(input,L"DeleteButton");
+        if (input.template try_as<C::PasswordBox>()) roundInputGlyph(input,L"RevealButton");
+    });
+}
+
+static bool motionEnabled() {
+    return Windows::UI::ViewManagement::UISettings().AnimationsEnabled() &&
+           !Windows::UI::ViewManagement::AccessibilitySettings().HighContrast();
+}
+
+// Animate only the compositor surface. Layout, focus and hit testing are final
+// before the first frame, and a new transition replaces the previous one.
+static void revealContent(X::UIElement const &element, std::chrono::milliseconds duration) {
+    auto visual=X::Hosting::ElementCompositionPreview::GetElementVisual(element);
+    if (!motionEnabled()) {
+        visual.StopAnimation(L"Opacity");
+        visual.Opacity(1.f);
+        return;
+    }
+    auto comp=visual.Compositor();
+    auto fade=comp.CreateScalarKeyFrameAnimation();
+    fade.Duration(duration);
+    fade.InsertKeyFrame(0.f,.74f);
+    fade.InsertKeyFrame(1.f,1.f,comp.CreateCubicBezierEasingFunction({.2f,0.f},{.2f,1.f}));
+    visual.StartAnimation(L"Opacity",fade);
+}
+
+static void confirmIcon(C::Image const &mark) {
+    if (!motionEnabled()) return;
+    auto visual=X::Hosting::ElementCompositionPreview::GetElementVisual(mark);
+    if (!visual) return;
+    visual.CenterPoint({float(mark.Width()/2),float(mark.Height()/2),0.f});
+    auto comp=visual.Compositor();
+    auto pulse=comp.CreateVector3KeyFrameAnimation();
+    pulse.Duration(std::chrono::milliseconds(180));
+    auto ease=comp.CreateCubicBezierEasingFunction({.2f,0.f},{.3f,1.f});
+    pulse.InsertKeyFrame(0.f,{.94f,.94f,1.f});
+    pulse.InsertKeyFrame(.65f,{1.025f,1.025f,1.f},ease);
+    pulse.InsertKeyFrame(1.f,{1.f,1.f,1.f},ease);
+    visual.StartAnimation(L"Scale",pulse);
+}
+
 struct HostApplication : X::ApplicationT<HostApplication, X::Markup::IXamlMetadataProvider> {
     X::XamlTypeInfo::XamlControlsXamlMetaDataProvider provider;
     auto GetXamlType(const Windows::UI::Xaml::Interop::TypeName &t) { return provider.GetXamlType(t); }
@@ -66,11 +165,16 @@ void startWinUI() try {
     application = make_self<HostApplication>();
 
     manager = X::Hosting::WindowsXamlManager::InitializeForCurrentThread();
+        auto uiFont=M::FontFamily(interfaceFontFamily());
+        for (auto role : {L"ContentControlThemeFontFamily",L"TextControlThemeFontFamily"})
+            application->Resources().Insert(box_value(hstring(role)),uiFont);
 } catch (const hresult_error &e) {
     fwprintf(stderr, L"WinUI startup: %08x %ls\n", int(e.code()), e.message().c_str());
     throw;
 }
+namespace { void stopUpdates(); }
 void stopWinUI() {
+    stopUpdates();
     application = nullptr;
     if (manager) {
         manager.Close();
@@ -83,74 +187,185 @@ void stopWinUI() {
     MddBootstrapShutdown();
 }
 
-// Keep the controls alive across the request even if the user changes settings pages.
-static fire_and_forget checkWindowsUpdate(C::Button button, C::TextBlock status, C::HyperlinkButton link) {
-    button.IsEnabled(false);
-    link.Visibility(X::Visibility::Collapsed);
-    status.Text(L"正在检查…");
-    status.Visibility(X::Visibility::Visible);
-    try {
-        Windows::Web::Http::HttpClient client;
-        client.DefaultRequestHeaders().Append(L"User-Agent", L"xst/" XST_VERSION);
-        auto response = co_await client.GetStringAsync(Windows::Foundation::Uri(
-            L"https://api.github.com/repos/xiongxianzhu/xst/releases/latest"));
-        auto release = Windows::Data::Json::JsonObject::Parse(response);
-        auto tag = release.GetNamedString(L"tag_name");
-        std::array<unsigned,3> latest{}, current{};
-        wchar_t extra;
-        if (swscanf_s(tag.c_str(), L"v%u.%u.%u%c", &latest[0], &latest[1], &latest[2], &extra, 1u) != 3)
-            throw hresult_invalid_argument();
-        swscanf_s(XST_VERSION, L"%u.%u.%u", &current[0], &current[1], &current[2]);
-        if (latest <= current) {
-            status.Text(L"当前已是最新版本");
-        } else {
-            auto wanted = L"xst-" + std::wstring(tag.c_str()+1) + L"-windows-x64-setup.exe";
-            bool available = false;
-            for (auto asset : release.GetNamedArray(L"assets"))
-                if (asset.GetObject().GetNamedString(L"name") == wanted.c_str()) available = true;
-            if (available) {
-                link.NavigateUri(Windows::Foundation::Uri(L"https://github.com/xiongxianzhu/xst/releases/tag/" + tag));
-                link.Content(box_value(L"查看更新"));
-                link.Visibility(X::Visibility::Visible);
-                status.Text(L"可更新到 " + tag);
-            } else {
-                status.Text(L"新版尚未提供 Windows 安装包");
-            }
-        }
-    } catch (const hresult_error &) {
-        status.Text(L"检查失败，请稍后重试");
-    }
-    button.IsEnabled(true);
+// Both entry points share an operation. Closing a view only removes its UI;
+// the installer is never launched by a network completion callback.
+namespace {
+enum class UpdateStep { Idle, Checking, Available, Downloading, Cancelling, Ready, Launching };
+struct UpdateView {
+    weak_ref<C::Button> action;
+    weak_ref<C::TextBlock> status;
+    weak_ref<C::HyperlinkButton> notes;
+    weak_ref<C::ProgressBar> progress;
+};
+struct UpdateState {
+    UpdateStep step=UpdateStep::Idle;
+    updates::Release release;
+    std::shared_ptr<updates::Package> package;
+    std::shared_ptr<std::atomic_bool> cancel;
+    std::wstring message;
+    int percent=0;
+    std::vector<UpdateView> views;
+};
+static UpdateState update;
+
+static void paintUpdates() {
+    const auto step=update.step;
+    bool transferring=step==UpdateStep::Downloading || step==UpdateStep::Cancelling;
+    const wchar_t *action=L"检查更新";
+    if (step==UpdateStep::Available) action=L"下载更新";
+    if (transferring) action=L"取消下载";
+    if (step==UpdateStep::Ready) action=L"退出并安装";
+    if (step==UpdateStep::Launching) action=L"正在启动…";
+    std::erase_if(update.views,[&](auto const &view) {
+        auto button=view.action.get();
+        auto status=view.status.get();
+        auto link=view.notes.get();
+        auto bar=view.progress.get();
+        if (!button || !status || !link || !bar) return true;
+        button.Content(box_value(hstring(action)));
+        button.IsEnabled(step!=UpdateStep::Checking && step!=UpdateStep::Cancelling && step!=UpdateStep::Launching);
+        status.Text(update.message);
+        status.Visibility(update.message.empty()?X::Visibility::Collapsed:X::Visibility::Visible);
+        bar.Value(update.percent);
+        bar.Visibility(transferring ? X::Visibility::Visible : X::Visibility::Collapsed);
+        bool showLink=!update.release.tag.empty() && !transferring;
+        if (showLink) link.NavigateUri(Windows::Foundation::Uri(L"https://github.com/xiongxianzhu/xst/releases/tag/"+update.release.tag));
+        link.Visibility(showLink ? X::Visibility::Visible : X::Visibility::Collapsed);
+        return false;
+    });
 }
 
-static C::Grid brandMark(const std::wstring &style, double side, bool asTemplate){
+static fire_and_forget runUpdate(bool download) {
+    auto ui=Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
+    auto cancel=std::make_shared<std::atomic_bool>(false);
+    update.cancel=cancel;
+    update.percent=0;
+    update.step=download ? UpdateStep::Downloading : UpdateStep::Checking;
+    update.message=download ? L"正在准备下载…" : L"正在检查…";
+    auto release=update.release;
+    paintUpdates();
+    co_await resume_background();
+    std::shared_ptr<updates::Package> package;
+    bool failed=false;
+    try {
+        if (!download) release=updates::check(XST_VERSION);
+        else package=updates::download(release,*cancel,[&](int percent) {
+            ui.TryEnqueue([percent,cancel] {
+                if (update.cancel!=cancel || *cancel || update.step!=UpdateStep::Downloading) return;
+                update.percent=percent;
+                update.message=percent==100 ? L"正在校验 SHA-256…" :
+                    L"正在下载 "+update.release.tag+L" · "+std::to_wstring(percent)+L"%";
+                paintUpdates();
+            });
+        });
+    } catch (...) {failed=true;}
+    try {
+        ui.TryEnqueue([release,package,cancel,failed,download] {
+            if (update.cancel!=cancel) return;
+            update.cancel.reset();
+            update.step=UpdateStep::Idle;
+            if (download) {
+                update.step=UpdateStep::Available;
+                if (*cancel) update.message=L"已取消下载";
+                else if (failed) update.message=L"下载或校验失败，请重试或前往发布页。";
+                else {
+                    update.package=package;
+                    update.step=UpdateStep::Ready;
+                    update.message=release.tag+L" 已通过校验，可稍后安装";
+                }
+            } else if (failed) update.message=L"检查失败，请稍后重试";
+            else {
+                update.release=release;
+                if (release.tag.empty()) update.message=L"当前已是最新版本";
+                else if (!release.size) update.message=L"新版尚未提供 Windows 安装包";
+                else if (release.sha256.empty()) update.message=L"缺少安装包校验信息，请查看发布页。";
+                else {
+                    update.step=UpdateStep::Available;
+                    update.message=L"发现 "+release.tag+L" · "+std::to_wstring((release.size+1048575)/1048576)+L" MiB";
+                }
+            }
+            paintUpdates();
+        });
+    } catch (const hresult_error &) { /* The UI dispatcher is shutting down. */ }
+}
+
+static void updateAction(HWND owner) {
+    switch (update.step) {
+    case UpdateStep::Idle: runUpdate(false); break;
+    case UpdateStep::Available: runUpdate(true); break;
+    case UpdateStep::Downloading:
+        *update.cancel=true;
+        update.step=UpdateStep::Cancelling;
+        update.message=L"正在取消…";
+        paintUpdates();
+        break;
+    case UpdateStep::Ready:
+        update.step=UpdateStep::Launching;
+        paintUpdates();
+        if (confirmAction(owner,L"退出并安装更新？",L"安装前将关闭所有窗口和终端会话。请先保存工作。",
+                          L"退出并安装",interfaceFontFamily())) {
+            if (updates::launch(*update.package,owner)) {
+                closeTerminalWindows();
+                return;
+            }
+            update.message=L"安装程序未启动，请重试或前往发布页。";
+        }
+        update.step=UpdateStep::Ready;
+        paintUpdates();
+        break;
+    default: break;
+    }
+}
+static void bindUpdates(HWND owner,C::Button button,C::TextBlock status,C::HyperlinkButton link,C::ProgressBar bar) {
+    link.Content(box_value(L"发布说明"));
+    bar.Minimum(0); bar.Maximum(100); bar.Height(4);
+    X::Automation::AutomationProperties::SetName(bar,L"下载进度");
+    // Keep the XAML peers alive with their button. WinUI can release a
+    // TextBlock's weak COM wrapper even while its visual remains on screen.
+    button.Click([owner,status,link,bar](auto&&,auto&&){updateAction(owner);});
+    update.views.push_back({make_weak(button),make_weak(status),make_weak(link),make_weak(bar)});
+    paintUpdates();
+}
+static void stopUpdates() {
+    if (update.cancel) *update.cancel=true;
+    update={};
+}
+} // namespace
+
+
+// Keep vector detail in the small glyphs without a low-resolution bitmap pass.
+static void loadMark(C::Image const &mark, bool classic) {
     auto module=GetModuleHandleW(nullptr);
-    auto id = style == L"classic" ? XST_MARK_CLASSIC : XST_MARK_CURSOR_CAT;
+    auto id=classic ? XST_MARK_CLASSIC : XST_MARK_CURSOR_CAT;
     auto resource=FindResourceW(module,MAKEINTRESOURCEW(id),RT_RCDATA);
     check_bool(resource!=nullptr);
-    auto bytes=static_cast<const BYTE*>(LockResource(LoadResource(module,resource)));
-    com_ptr<IStream> stream;stream.attach(SHCreateMemStream(bytes,SizeofResource(module,resource)));
+    auto bytes=static_cast<const char*>(LockResource(LoadResource(module,resource)));
+    std::string svg(bytes,SizeofResource(module,resource));
+    if (classic && mark.ActualTheme()==X::ElementTheme::Dark) {
+        auto stroke=svg.find("#25282D");
+        if (stroke!=std::string::npos) svg.replace(stroke,7,"#EAECF1");
+    }
+    com_ptr<IStream> stream;
+    stream.attach(SHCreateMemStream(reinterpret_cast<const BYTE*>(svg.data()),static_cast<UINT>(svg.size())));
     check_bool(bool(stream));
     Windows::Storage::Streams::IRandomAccessStream random{nullptr};
     check_hresult(CreateRandomAccessStreamOverStream(stream.get(),BSOS_DEFAULT,guid_of<Windows::Storage::Streams::IRandomAccessStream>(),put_abi(random)));
-    C::Grid mark;mark.Width(side);mark.Height(side);
-    auto comp=X::Hosting::ElementCompositionPreview::GetElementVisual(mark).Compositor();
-    // Decode for the requested logical size so edge coverage survives minification.
-    auto image=M::LoadedImageSurface::StartLoadFromStream(random,{float(side),float(side)});
-    auto surface = comp.CreateSurfaceBrush(image);
-    surface.BitmapInterpolationMode(Microsoft::UI::Composition::CompositionBitmapInterpolationMode::MagLinearMinLinearMipLinear);
-    auto visual=comp.CreateSpriteVisual();visual.RelativeSizeAdjustment({1,1});
-    if (asTemplate) {
-        auto mask=comp.CreateMaskBrush();mask.Mask(surface);
-        auto ink=comp.CreateColorBrush();mask.Source(ink);
-        auto tint=[ink](auto const& element){ink.Color(element.ActualTheme()==X::ElementTheme::Dark?
-            Windows::UI::Color{255,234,236,241}:Windows::UI::Color{255,37,40,45});};
-        tint(mark);mark.ActualThemeChanged([tint](auto&& element,auto&&){tint(element);});
-        visual.Brush(mask);
-    } else {
-        visual.Brush(surface);
-    }
-    X::Hosting::ElementCompositionPreview::SetElementChildVisual(mark,visual);
+    M::Imaging::SvgImageSource image;
+    image.RasterizePixelWidth(mark.Width()*3);
+    image.RasterizePixelHeight(mark.Height()*3);
+    mark.Source(image);
+    image.SetSourceAsync(random);
+}
+static C::Image brandMark(const std::wstring &style, double side) {
+    C::Image mark;
+    mark.Width(side);
+    mark.Height(side);
+    mark.IsHitTestVisible(false);
+    bool classic=style==L"classic";
+    loadMark(mark,classic);
+    if (classic) mark.ActualThemeChanged([](auto const &sender,auto &&) {
+        loadMark(sender.template as<C::Image>(),true);
+    });
     return mark;
 }
 // Keep the dense PTY grid on Direct2D; the island owns only interactive chrome.
@@ -211,6 +426,7 @@ class GlassBar final : public WindowBar {
         titleEditor = nullptr;
         field.Text(title);
         field.IsReadOnly(true);
+        field.Background(M::SolidColorBrush(UiColor{0,0,0,0}));
         field.IsHitTestVisible(false);
         field.IsTabStop(false);
         field.Select(0,0);
@@ -231,6 +447,8 @@ class GlassBar final : public WindowBar {
         tabs.CanDragTabs(false);
         tabs.CanReorderTabs(false);
         field.IsReadOnly(false);
+        field.Background(M::SolidColorBrush(item.ActualTheme()==X::ElementTheme::Dark ?
+            UiColor{36,255,255,255} : UiColor{170,255,255,255}));
         field.IsHitTestVisible(true);
         field.IsTabStop(true);
         field.Focus(X::FocusState::Programmatic);
@@ -238,6 +456,8 @@ class GlassBar final : public WindowBar {
     }
     C::TextBox makeTitle() {
         C::TextBox editor;
+        capsuleInput(editor);
+        editor.Background(M::SolidColorBrush(UiColor{0,0,0,0}));
         editor.IsReadOnly(true);
         editor.IsHitTestVisible(false);
         editor.IsTabStop(false);
@@ -248,8 +468,8 @@ class GlassBar final : public WindowBar {
         editor.Template(X::Markup::XamlReader::Load(LR"(
             <ControlTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" TargetType="TextBox">
-                <Grid Background="Transparent">
-                    <ScrollViewer x:Name="ContentElement" Margin="0" Padding="0" VerticalAlignment="Center"
+                <Grid Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}">
+                    <ScrollViewer x:Name="ContentElement" Margin="6,2" Padding="0" VerticalAlignment="Center"
                                   HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled"
                                   IsTabStop="False"/>
                 </Grid>
@@ -301,6 +521,7 @@ class GlassBar final : public WindowBar {
         root.RowDefinitions().Append(tabRow);
         auto group = [this](const wchar_t *title, const wchar_t *accessKey) {
             C::MenuBarItem item;
+            item.FontFamily(M::FontFamily(interfaceFontFamily()));
             item.Title(title);
             X::Automation::AutomationProperties::SetName(item,title);
             item.AccessKey(accessKey);
@@ -309,6 +530,7 @@ class GlassBar final : public WindowBar {
         };
         auto add = [this](auto parent, int id, const wchar_t *title = nullptr) {
             C::MenuFlyoutItem item;
+            item.FontFamily(M::FontFamily(interfaceFontFamily()));
             item.Text(title ? title : actions[id].label);
             item.Click([this,id](auto &&, auto &&) { command(id); });
             if (id < ActionCount) actionsInMenu.emplace(id,item);
@@ -318,10 +540,11 @@ class GlassBar final : public WindowBar {
         for (int id : {Window, Tab, Settings, RemoteHosts, RemoteFiles}) add(file,id);
         file.Items().Append(C::MenuFlyoutSeparator());
         for (int id : {SaveLayout, RestoreLayout, Close}) add(file,id);
-        add(file,MenuCloseTab-100,L"关闭当前标签");
+        add(file,CloseTab);
         add(file,MenuCloseWindow-100,L"关闭窗口");
+        add(file,QuitApp);
         auto edit = group(L"编辑", L"E");
-        for (int id : {Copy, Paste, FindOutput, Rename}) add(edit,id);
+        for (int id : {Copy, Paste, FindOutput, NextMatch, PreviousMatch, Rename}) add(edit,id);
         auto view = group(L"视图", L"V");
         add(view,LargerFont);
         add(view,SmallerFont);
@@ -329,13 +552,14 @@ class GlassBar final : public WindowBar {
         add(view,SplitLeft); add(view,Horizontal,L"向右分屏");
         add(view,SplitUp); add(view,Vertical,L"向下分屏");
         add(view,PreviousPane); add(view,NextPane);
+        add(view,RenamePane);
         auto windows = group(L"窗口", L"W");
         add(windows,PreviousTab); add(windows,Next);
         C::MenuFlyoutSubItem jump;
         jump.Text(L"跳转到标签页");
         for (int id = FirstTab; id <= LastTab; ++id) add(jump,id);
         windows.Items().Append(jump);
-        add(windows,MenuMinimize-100,L"最小化");
+        add(windows,MinimizeWindow);
         add(windows,MenuMaximize-100,L"最大化 / 还原");
         auto help = group(L"帮助", L"H");
         add(help,MenuShortcuts-100,L"快捷键说明");
@@ -345,6 +569,8 @@ class GlassBar final : public WindowBar {
         titleItems.Orientation(C::Orientation::Horizontal);
         titleItems.Margin({10,0,0,0});
         iconSlot.VerticalAlignment(X::VerticalAlignment::Center);
+        // Centre the mark on the menu glyphs, which sit below the row midpoint.
+        iconSlot.Margin({0,6,0,0});
         iconSlot.Width(20);
         iconSlot.Height(20);
         iconSlot.IsHitTestVisible(false);
@@ -473,6 +699,7 @@ class GlassBar final : public WindowBar {
         paneMenu.ShouldConstrainToRootBounds(false);
         auto add=[&](auto parent,int id,const wchar_t *label=nullptr) {
             C::MenuFlyoutItem item;
+            item.FontFamily(M::FontFamily(interfaceFontFamily()));
             item.Text(label?label:actions[id].label);
             if(auto cmd=actionsInMenu.find(id);cmd!=actionsInMenu.end())
                 item.KeyboardAcceleratorTextOverride(cmd->second.KeyboardAcceleratorTextOverride());
@@ -481,6 +708,7 @@ class GlassBar final : public WindowBar {
         };
         add(paneMenu,SplitLeft);add(paneMenu,Horizontal,L"向右分屏");
         add(paneMenu,SplitUp);add(paneMenu,Vertical,L"向下分屏");
+        add(paneMenu,RenamePane);
         C::MenuFlyoutSubItem connect;connect.Text(L"连接远程主机");
         if(!error.empty()) {C::MenuFlyoutItem problem;problem.Text(error);problem.IsEnabled(false);connect.Items().Append(problem);}
         for(size_t i=0;i<hosts.size();++i) add(connect,ActionCount+int(i),hosts[i].name.c_str());
@@ -521,7 +749,7 @@ class GlassBar final : public WindowBar {
 
         if (displayedIcon != values.at(L"appIcon")) {
             displayedIcon = values.at(L"appIcon");
-            iconSlot.Child(brandMark(displayedIcon,20,displayedIcon == L"classic"));
+            iconSlot.Child(brandMark(displayedIcon, 20));
         }
         bool night=values.at(L"appearance")==L"dark";
         if(!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) {
@@ -599,11 +827,6 @@ class GlassBar final : public WindowBar {
                 C::Border shine;
                 shine.Background(reflection);
                 pill.Child(shine);
-                if (Windows::UI::ViewManagement::UISettings().AnimationsEnabled()) {
-                    X::ScalarTransition fade;
-                    fade.Duration(std::chrono::milliseconds(120));
-                    pill.OpacityTransition(fade);
-                }
                 pill.IsHitTestVisible(false);
                 pill.Background(selectedGlass);
                 pill.SizeChanged([](auto const &sender,auto const &args) {
@@ -614,6 +837,13 @@ class GlassBar final : public WindowBar {
                 });
                 pill.Opacity(0);
                 auto paint=[pill](C::TabViewItem tab,bool hover) {
+                    if (!motionEnabled()) {
+                        pill.OpacityTransition(nullptr);
+                    } else if (!pill.OpacityTransition()) {
+                        X::ScalarTransition fade;
+                        fade.Duration(std::chrono::milliseconds(120));
+                        pill.OpacityTransition(fade);
+                    }
                     pill.Opacity(tab.IsSelected() ? (hover ? 1. : .90) : (hover ? .44 : 0.));
                     tab.Header().as<C::TextBox>().FontWeight(Windows::UI::Text::FontWeight{
                         static_cast<uint16_t>(tab.IsSelected()?600:400)});
@@ -822,7 +1052,7 @@ void showHelpWindow(HWND owner,bool updates,const Values &config) {
     body.VerticalAlignment(X::VerticalAlignment::Center);
     body.Margin({20,24,20,8}); body.Spacing(9);
     const auto &icon=config.at(L"appIcon");
-    body.Children().Append(brandMark(icon,64,icon==L"classic"));
+    body.Children().Append(brandMark(icon, 64));
     C::TextBlock heading,detail,status;
     heading.FontSize(18);heading.FontWeight(Windows::UI::Text::FontWeight{600});
     heading.Text(updates?L"检查更新":L"关于 xst");
@@ -857,14 +1087,16 @@ void showHelpWindow(HWND owner,bool updates,const Values &config) {
         }
         return button;
     };
-    auto ok=helpButton(L"好");
+    auto ok=helpButton(updates?L"关闭":L"好");
     C::Button retry{nullptr};C::HyperlinkButton link;
     ok.Click([hwnd](auto &&,auto &&){PostMessageW(hwnd,WM_CLOSE,0,0);});
     if (updates) {
-        retry=helpButton(L"重新检查");
-        retry.Click([status,link](auto const &sender,auto &&){checkWindowsUpdate(sender.template as<C::Button>(),status,link);});
+        retry=helpButton(L"检查更新");
+        C::ProgressBar progress;
+        progress.Width(240);
+        body.Children().Append(progress);
+        bindUpdates(hwnd,retry,status,link,progress);
         buttons.Children().Append(retry);
-        link.Visibility(X::Visibility::Collapsed);
         buttons.Children().Append(link);
     } else {
         auto repository=helpButton(L"GitHub");
@@ -878,7 +1110,7 @@ void showHelpWindow(HWND owner,bool updates,const Values &config) {
     drag.Height(30);drag.VerticalAlignment(X::VerticalAlignment::Top);
     root.Children().Append(drag);dialog.Content(root);dialog.SetTitleBar(drag);
     auto dpi=GetDpiForWindow(owner);
-    native.ResizeClient({MulDiv(380,dpi,96),MulDiv(updates?272:238,dpi,96)});
+    native.ResizeClient({MulDiv(380,dpi,96),MulDiv(updates?300:238,dpi,96)});
     RECT parent{},bounds{};GetWindowRect(owner,&parent);GetWindowRect(hwnd,&bounds);
     native.Move({(parent.left+parent.right-bounds.right+bounds.left)/2,(parent.top+parent.bottom-bounds.bottom+bounds.top)/2});
     // Hide the composed surface before WinUI tears down the window.
@@ -898,13 +1130,67 @@ void showHelpWindow(HWND owner,bool updates,const Values &config) {
     DwmExtendFrameIntoClientArea(hwnd,&frame);
     ok.Focus(X::FocusState::Programmatic);
     revealAfterLayout(hwnd,root);
-    if(updates) checkWindowsUpdate(retry,status,link);
+    if(updates && update.step==UpdateStep::Idle) runUpdate(false);
 }
+class InlinePaneTitle final : public PaneTitleEditor {
+    X::Hosting::DesktopWindowXamlSource island;
+    C::TextBox field;
+    std::shared_ptr<bool> composing=std::make_shared<bool>(false);
+public:
+    InlinePaneTitle(HWND host, UINT_PTR token, const std::wstring &title, bool dark) {
+        island.Initialize(Microsoft::UI::GetWindowIdFromWindow(host));
+        field.RequestedTheme(dark ? X::ElementTheme::Dark : X::ElementTheme::Light);
+        field.MinWidth(0);field.MinHeight(0);field.FontSize(13);
+        field.TextAlignment(X::TextAlignment::Center);
+        field.MaxLength(128);
+        field.Text(title);
+        field.PlaceholderText(L"分屏标题");
+        X::Automation::AutomationProperties::SetName(field,L"分屏标题");
+        capsuleInput(field);
+        if (!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) {
+            auto clear=M::SolidColorBrush(UiColor{0,0,0,0});
+            auto fill=M::SolidColorBrush(dark ? UiColor{255,62,66,80} : UiColor{255,230,235,245});
+            for (auto key:{L"TextControlBorderBrush",L"TextControlBorderBrushFocused",L"TextControlBorderBrushPointerOver"})
+                field.Resources().Insert(box_value(hstring(key)),clear);
+            for (auto key:{L"TextControlBackground",L"TextControlBackgroundFocused",L"TextControlBackgroundPointerOver"})
+                field.Resources().Insert(box_value(hstring(key)),fill);
+        }
+        field.TextCompositionStarted([state=composing](auto&&,auto&&){*state=true;});
+        field.TextCompositionEnded([state=composing](auto&&,auto&&){*state=false;});
+        field.PreviewKeyDown([host,token,state=composing](auto&&,auto const &args) {
+            using Key=Windows::System::VirtualKey;
+            if (*state || (args.Key()!=Key::Enter && args.Key()!=Key::Escape)) return;
+            args.Handled(true);
+            PostMessageW(host,FinishPaneTitle,token,args.Key()==Key::Enter ? IDOK : IDCANCEL);
+        });
+        field.LostFocus([host,token](auto&&,auto&&){PostMessageW(host,FinishPaneTitle,token,0);});
+        island.Content(field);
+    }
+    ~InlinePaneTitle() { island.Close(); }
+    void place(RECT r) override {
+        auto bridge=island.SiteBridge();
+        int width=r.right-r.left, height=r.bottom-r.top;
+        bridge.MoveAndResize({r.left,r.top,width,height});
+        auto w=Microsoft::UI::GetWindowFromWindowId(bridge.WindowId());
+        if(auto region=CreateRoundRectRgn(0,0,width+1,height+1,height,height))
+            if (!SetWindowRgn(w,region,TRUE)) DeleteObject(region);
+        bridge.Show();
+    }
+    void focus() override {field.Focus(X::FocusState::Programmatic);field.SelectAll();}
+    std::wstring value() const override {return std::wstring(field.Text());}
+};
+std::unique_ptr<PaneTitleEditor> makePaneTitleEditor(HWND host, UINT_PTR token, const std::wstring &title, bool dark) {
+    return std::make_unique<InlinePaneTitle>(host,token,title,dark);
+}
+
 class TerminalFindBar final : public OutputSearchBar {
-    static constexpr int cornerRadius = 9;
+    static constexpr int cornerRadius = OutputSearchBar::barHeight / 2;
+    static constexpr double inset = 4;
+    static constexpr double innerRadius = cornerRadius - inset;
     X::Hosting::DesktopWindowXamlSource island;
     C::Grid layout;
-    C::Border panel;
+    C::Border panel, inputFill;
+    M::SolidColorBrush idleFill, focusFill;
     C::TextBox field;
     C::TextBlock counter;
     C::FontIcon magnifier;
@@ -914,25 +1200,35 @@ class TerminalFindBar final : public OutputSearchBar {
 public:
     TerminalFindBar(HWND host,const std::wstring &initial,std::function<void(std::wstring)> changed) {
         island.Initialize(Microsoft::UI::GetWindowIdFromWindow(host));
-        layout.ColumnSpacing(2);
-        for(int i=0;i<6;++i) {
+        layout.ColumnSpacing(4);
+        for(int i=0;i<5;++i) {
             C::ColumnDefinition col;
-            if(i!=1) col.Width({1,X::GridUnitType::Auto});
+            if(i!=0) col.Width({1,X::GridUnitType::Auto});
             layout.ColumnDefinitions().Append(col);
         }
-        magnifier.Glyph(L"\uE721");magnifier.FontSize(14);magnifier.Margin({5,0,1,0});
-        magnifier.IsHitTestVisible(false);layout.Children().Append(magnifier);
-        field.Text(initial);field.PlaceholderText(L"搜索输出");field.MinWidth(0);field.MinHeight(26);
-        field.FontSize(13);field.Padding({4,2,3,2});field.VerticalAlignment(X::VerticalAlignment::Center);
-        field.BorderThickness({0,0,0,0});field.CornerRadius({6,6,6,6});
+        X::CornerRadius inner{innerRadius,innerRadius,innerRadius,innerRadius};
+        inputFill.CornerRadius(inner);
+        inputFill.IsHitTestVisible(false);
+        layout.Children().Append(inputFill);
+        field.Text(initial);field.PlaceholderText(L"搜索输出");field.MinWidth(0);field.MinHeight(0);
+        field.FontSize(13);field.Padding({28,5,4,0});
+        field.BorderThickness({0,0,0,0});field.CornerRadius(inner);
+        field.Loaded([](auto const &sender,auto &&) {
+            roundInputGlyph(sender.template as<C::TextBox>(),L"DeleteButton");
+        });
         auto clear=M::SolidColorBrush(UiColor{0,0,0,0});
         if(!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast())
             for(auto key:{L"TextControlBackground",L"TextControlBackgroundPointerOver",L"TextControlBackgroundFocused",
                           L"TextControlBorderBrush",L"TextControlBorderBrushFocused",L"TextControlBorderBrushPointerOver"})
                 field.Resources().Insert(box_value(hstring(key)),clear);
         X::Automation::AutomationProperties::SetName(field,L"搜索输出");
-        C::Grid::SetColumn(field,1);layout.Children().Append(field);
+        layout.Children().Append(field);
+        magnifier.Glyph(L"\uE721");magnifier.FontSize(14);magnifier.Margin({8,0,0,0});
+        magnifier.HorizontalAlignment(X::HorizontalAlignment::Left);
+        magnifier.IsHitTestVisible(false);layout.Children().Append(magnifier);
         auto alive=std::weak_ptr<int>(lifetime);
+        field.GotFocus([alive,this](auto &&,auto &&){if(!alive.expired())inputFill.Background(focusFill);});
+        field.LostFocus([alive,this](auto &&,auto &&){if(!alive.expired())inputFill.Background(idleFill);});
         field.TextChanging([alive,changed](auto const &sender,auto &&){
             if(!alive.expired()) changed(std::wstring(sender.template as<C::TextBox>().Text()));
         });
@@ -950,20 +1246,23 @@ public:
         counter.FontSize(12);counter.VerticalAlignment(X::VerticalAlignment::Center);
         counter.Margin({4,0,4,0});counter.Text(L"0/0");
         X::Automation::AutomationProperties::SetAutomationId(counter,L"TerminalMatchCount");
-        C::Grid::SetColumn(counter,2);layout.Children().Append(counter);
+        C::Grid::SetColumn(counter,1);layout.Children().Append(counter);
         auto button=[&](C::Button b,int col,int cmd,const wchar_t *name,const wchar_t *glyph){
-            b.Width(26);b.Height(26);b.MinWidth(0);b.MinHeight(0);b.Padding({0,0,0,0});
-            b.VerticalAlignment(X::VerticalAlignment::Center);b.CornerRadius({13,13,13,13});
+            b.Width(28);b.Height(28);b.MinWidth(0);b.MinHeight(0);b.Padding({0,0,0,0});
+            b.VerticalAlignment(X::VerticalAlignment::Center);b.CornerRadius(inner);
             b.Background(clear);b.BorderThickness({0,0,0,0});
             C::FontIcon icon;icon.Glyph(glyph);icon.FontSize(12);b.Content(icon);
             X::Automation::AutomationProperties::SetName(b,name);C::ToolTipService::SetToolTip(b,box_value(hstring(name)));
             b.Click([host,cmd,alive](auto &&,auto &&){if(!alive.expired())PostMessageW(host,WM_COMMAND,cmd,0);});
             C::Grid::SetColumn(b,col);layout.Children().Append(b);
         };
-        button(previous,3,FindPrev,L"上一项",L"\uE70E");
-        button(next,4,FindNext,L"下一项",L"\uE70D");
-        button(close,5,FindCloseBar,L"关闭搜索",L"\uE711");
-        panel.Padding({4,0,4,0});panel.Child(layout);
+        button(previous,2,FindPrev,L"上一项",L"\uE70E");
+        button(next,3,FindNext,L"下一项",L"\uE70D");
+        button(close,4,FindCloseBar,L"关闭搜索",L"\uE711");
+        panel.Padding({inset,inset,inset,inset});panel.Child(layout);
+        panel.Loaded([](auto const &sender,auto &&) {
+            revealContent(sender.template as<X::UIElement>(),std::chrono::milliseconds(120));
+        });
         island.Content(panel);
     }
     ~TerminalFindBar(){lifetime.reset();island.Close();}
@@ -971,7 +1270,10 @@ public:
         auto bridge=island.SiteBridge();
         bridge.MoveAndResize({x,y,width,height});
         auto window=Microsoft::UI::GetWindowFromWindowId(bridge.WindowId());
-        int diameter=MulDiv(2*cornerRadius,GetDpiForWindow(window),96);
+        int diameter=std::min(width,height);
+        magnifier.Visibility(width<MulDiv(224,GetDpiForWindow(window),96) ?
+                             X::Visibility::Collapsed : X::Visibility::Visible);
+        field.Padding({magnifier.Visibility()==X::Visibility::Visible?28.:12.,5,4,0});
         // Clip the island HWND itself so the terminal remains visible outside the curve.
         if (auto region=CreateRoundRectRgn(0,0,width+1,height+1,diameter,diameter))
             if (!SetWindowRgn(window,region,TRUE)) DeleteObject(region);
@@ -985,11 +1287,16 @@ public:
         panel.RequestedTheme(dark?X::ElementTheme::Dark:X::ElementTheme::Light);
         if(Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) return;
         auto fg=schemeColor(values,dark,L"foreground"),bg=schemeColor(values,dark,L"background");
-        auto tint=mix(bg,fg,dark?.11:.07);
+        auto tint=mix(bg,fg,dark?.075:.085);
+        idleFill.Color(mix(tint,fg,dark?.055:.035));
+        focusFill.Color(dark ? mix(tint,fg,.13) : mix(bg,UiColor{255,255,255,255},.8));
+        inputFill.Background(field.FocusState()==X::FocusState::Unfocused ? idleFill : focusFill);
         M::AcrylicBrush glass;glass.TintColor(tint);glass.FallbackColor(tint);
         glass.TintOpacity(.85);glass.TintLuminosityOpacity(.74);panel.Background(glass);
         auto ink=M::SolidColorBrush(fg);
-        field.Foreground(ink);counter.Foreground(ink);magnifier.Foreground(ink);
+        field.Foreground(ink);
+        auto secondary=M::SolidColorBrush(mix(fg,bg,.19));
+        counter.Foreground(secondary);magnifier.Foreground(secondary);
         for(auto b:{previous,next,close}) b.Foreground(ink);
     }
 };
@@ -1002,27 +1309,31 @@ namespace Storage = Windows::Storage;
 // Keep the exported tree alive while the shell owns the drag data.
 struct DragStaging {
     std::filesystem::path folder;
+    std::vector<RemoteFileSurface::ExportReady> readers;
+    std::optional<bool> result;
+    void finish(bool ok) {
+        result=ok;
+        auto waiting=std::move(readers);
+        for (auto &ready : waiting) ready(ok);
+    }
     ~DragStaging() {
         if (!folder.empty()) {
             std::thread([path=std::move(folder)] { std::error_code ec; std::filesystem::remove_all(path,ec); }).detach();
         }
     }
 };
-static fire_and_forget finishFileDrag(X::DragStartingEventArgs args, X::DragOperationDeferral deferral,
-                                    std::shared_ptr<DragStaging> staging, std::wstring path, bool directory, bool ok) {
+// Only consumers asking for StorageItems need a local copy. A remote move
+// uses the private drag token and never requests a download.
+static fire_and_forget finishFileDrag(Transfer::DataProviderRequest request, Transfer::DataProviderDeferral deferral,
+                                      std::wstring path, bool directory, bool ok) {
     try {
-        if (!ok) args.Cancel(true);
-        else {
+        if (ok) {
             Storage::IStorageItem item{nullptr};
             if (directory) item = co_await Storage::StorageFolder::GetFolderFromPathAsync(path);
             else item = co_await Storage::StorageFile::GetFileFromPathAsync(path);
-            auto data = args.Data();
-            data.Destroyed([staging](auto &&, auto &&) {});
-            data.SetStorageItems(single_threaded_vector<Storage::IStorageItem>({item}), true);
-            data.SetData(L"xst.sftp.source",box_value(true));
-            args.AllowedOperations(Transfer::DataPackageOperation::Copy);
+            request.SetData(single_threaded_vector<Storage::IStorageItem>({item}).GetView());
         }
-    } catch (...) { args.Cancel(true); }
+    } catch (...) {}
     deferral.Complete();
 }
 static fire_and_forget acceptFileDrop(X::DragEventArgs args, std::shared_ptr<bool> alive,
@@ -1114,7 +1425,39 @@ class FileBrowserSurface final : public RemoteFileSurface {
     C::TextBlock status;
     C::TextBox path;
     C::Button up,refresh;
-    std::wstring currentPath;
+    C::ProgressBar progress;
+    std::wstring currentPath, dragToken;
+    std::string draggedPath;
+
+    void moveTarget(C::Control target, std::string folder) {
+        target.AllowDrop(true);
+        auto destination = [this,folder]() {
+            if (!folder.empty()) return folder;
+            auto path = utf8(currentPath);
+            auto slash = path.find_last_of('/');
+            return slash == 0 ? std::string("/") : path.substr(0,slash);
+        };
+        auto accepts = [this,destination,live=alive](X::DragEventArgs const &args) {
+            return *live && transferReady && !dragToken.empty() && args.DataView().Contains(dragToken) &&
+                   destination()!=draggedPath && destination()!=utf8(currentPath);
+        };
+        auto rest=target.Background();
+        target.DragOver([this,accepts](Windows::Foundation::IInspectable const &sender,X::DragEventArgs const &args) {
+            if (!accepts(args)) return;
+            sender.as<C::Control>().Background(pathFocus);
+            args.AcceptedOperation(Transfer::DataPackageOperation::Move);
+            args.Handled(true);
+        });
+        target.DragLeave([rest](Windows::Foundation::IInspectable const &sender,auto &&) {sender.as<C::Control>().Background(rest);});
+        target.Drop([this,rest,accepts,destination](Windows::Foundation::IInspectable const &sender,X::DragEventArgs const &args) {
+            sender.as<C::Control>().Background(rest);
+            if (!accepts(args) || !moveDrop) return;
+            args.Handled(true);
+            args.AcceptedOperation(Transfer::DataPackageOperation::Move);
+            moveDrop(draggedPath,destination());
+        });
+    }
+
     M::SolidColorBrush pathRest,pathHover,pathFocus;
     bool transferReady = false;
     C::ContentDialog activePrompt{nullptr};
@@ -1125,7 +1468,7 @@ class FileBrowserSurface final : public RemoteFileSurface {
     M::AcrylicBrush glass;
 
     static C::TextBlock label(hstring const &value,double size) {
-        C::TextBlock t;t.Text(value);t.FontSize(size);
+        C::TextBlock t;t.Text(value);t.FontSize(size);t.FontFamily(M::FontFamily(interfaceFontFamily()));
         t.VerticalAlignment(X::VerticalAlignment::Center);
         t.TextTrimming(X::TextTrimming::CharacterEllipsis);
         return t;
@@ -1156,7 +1499,7 @@ public:
         SetWindowLongPtrW(hwnd,GWLP_HWNDPARENT,reinterpret_cast<LONG_PTR>(owner));
         dialog.Title(L"远程文件 · "+host.name);
         dialog.ExtendsContentIntoTitleBar(true);
-        for(int h:{40,48,0,-1,-1}) {
+        for(int h:{40,48,0,-1,-1,-1}) {
             C::RowDefinition row;
             if(h>0) row.Height({double(h),X::GridUnitType::Pixel});
             if(h<0) row.Height({1,X::GridUnitType::Auto});
@@ -1164,7 +1507,7 @@ public:
         }
         C::StackPanel title;title.Orientation(C::Orientation::Horizontal);title.Spacing(8);title.Margin({16,0,0,0});
         title.VerticalAlignment(X::VerticalAlignment::Center);
-        auto cfg=loadSettings();title.Children().Append(brandMark(cfg.at(L"appIcon"),20,cfg.at(L"appIcon")==L"classic"));
+        auto cfg=loadSettings();title.Children().Append(brandMark(cfg.at(L"appIcon"), 20));
         auto heading=label(hstring(L"远程文件 · "+host.name),14);heading.Foreground(ink);title.Children().Append(heading);
         caption.Children().Append(title); root.Children().Append(caption);
         C::Grid bar;bar.Margin({16,0,16,4});bar.ColumnSpacing(8);
@@ -1183,11 +1526,12 @@ public:
             nav.Children().Append(b);
         };
         navButton(up,IDC_FILES_UP,L"上层",L"\uE74A");
+        moveTarget(up,{});
         navButton(refresh,IDC_FILES_REFRESH,L"刷新",L"\uE72C");
         nav.VerticalAlignment(X::VerticalAlignment::Center);bar.Children().Append(nav);
         path.Height(32);path.MinHeight(0);path.FontSize(14);
         path.VerticalAlignment(X::VerticalAlignment::Center);path.VerticalContentAlignment(X::VerticalAlignment::Center);
-        path.Padding({10,4,8,4});path.CornerRadius({8,8,8,8});path.BorderThickness({0,0,0,0});
+        path.Padding({12,4,12,4});capsuleInput(path);
         path.PlaceholderText(L"远程目录");path.Foreground(ink);
         X::Automation::AutomationProperties::SetName(path,L"远程目录路径");
         auto composing=std::make_shared<bool>(false);
@@ -1250,6 +1594,9 @@ public:
         C::Grid::SetRow(toolbar,3);root.Children().Append(toolbar);
         status=label(L"",12);status.TextWrapping(X::TextWrapping::Wrap);status.Foreground(secondary);
         status.IsTextSelectionEnabled(true);status.Margin({18,0,18,10});C::Grid::SetRow(status,4);root.Children().Append(status);
+        progress.Visibility(X::Visibility::Collapsed);
+        progress.Margin({18,0,18,12});progress.Foreground(accent);
+        C::Grid::SetRow(progress,5);root.Children().Append(progress);
         dialog.Content(root);dialog.SetTitleBar(caption);applyTheme();
         UINT dpi=GetDpiForWindow(owner);app.ResizeClient({MulDiv(720,dpi,96),MulDiv(494,dpi,96)});
     }
@@ -1277,10 +1624,11 @@ public:
         input.FontSize(14);
         input.MinHeight(36);
         input.VerticalAlignment(X::VerticalAlignment::Center);
-        input.Padding({12,6,12,6});
+        // WinUI aligns the TextBox edit host to the top of its minimum height.
+        // Balance the native baseline and caret with the capsule's inset.
+        input.Padding({12,9,12,3});
         input.VerticalContentAlignment(X::VerticalAlignment::Center);
-        input.CornerRadius({6,6,6,6});
-        input.BorderThickness({0,0,0,0});
+        capsuleInput(input);
         input.Text(initial);
         prompt.IsPrimaryButtonEnabled(!initial.empty());
         auto weak=make_weak(prompt);
@@ -1312,7 +1660,27 @@ public:
         path.Select(path.Text().size(),0);
         revealAfterLayout(hwnd,root);
     }
-    void setStatus(const std::wstring &text) override {status.Text(text);}
+    void setStatus(const std::wstring &text) override {
+        progress.IsIndeterminate(false);
+        progress.Visibility(X::Visibility::Collapsed);
+        status.TextWrapping(X::TextWrapping::Wrap);
+        status.Text(text);
+        C::ToolTipService::SetToolTip(status,nullptr);
+    }
+    void setProgress(const std::wstring &source,bool uploading,uint64_t done,uint64_t total) override {
+        bool known=total!=UINT64_MAX;
+        double percent=known && total ? 100.0*done/total : 0;
+        auto slash=source.find_last_of(uploading?L"/\\":L"/");
+        auto name=source.substr(slash+1);
+        std::wstring text=uploading?L"正在上传":L"正在下载";
+        if(known && total) text+=L" "+std::to_wstring(static_cast<int>(percent))+L"%";
+        status.TextWrapping(X::TextWrapping::NoWrap);
+        status.Text(text+L" · "+name);
+        C::ToolTipService::SetToolTip(status,box_value(hstring(source)));
+        progress.IsIndeterminate(!known || !total);
+        progress.Value(percent);
+        progress.Visibility(X::Visibility::Visible);
+    }
     void setActions(bool busy,bool ready,bool atRoot,uint8_t kind) override {
         transferReady = ready;
         up.IsEnabled(ready&&!atRoot);refresh.IsEnabled(!busy);path.IsReadOnly(busy);
@@ -1346,22 +1714,51 @@ public:
             if (entry.kind==1 || entry.kind==2) {
                 item.CanDrag(true);
                 auto remote = utf8(directory) + (directory.ends_with(L'/') ? "" : "/") + entry.name;
+                if (entry.kind==2) moveTarget(item,remote);
+                item.DropCompleted([this,live=alive](auto &&,auto &&) {
+                    if (*live) {dragToken.clear();draggedPath.clear();}
+                });
                 item.DragStarting([this,remote,name,folder=entry.kind==2](auto &&, X::DragStartingEventArgs const &args) {
                     if (!transferReady || !downloadDrop) { args.Cancel(true); return; }
-                    auto staging = std::make_shared<DragStaging>();
                     try {
                         GUID guid{};
                         check_hresult(CoCreateGuid(&guid));
                         wchar_t id[40]{};
                         StringFromGUID2(guid,id,40);
-                        auto temp = std::filesystem::temp_directory_path() / (std::wstring(L"xst-drag-")+id);
-                        if (!std::filesystem::create_directory(temp)) { args.Cancel(true); return; }
-                        staging->folder=temp;
-                        auto destination=(temp / name.c_str()).wstring();
-                        auto deferral=args.GetDeferral();
-                        downloadDrop(remote,destination,[args,deferral,staging,destination,folder](bool ok) {
-                            finishFileDrag(args,deferral,staging,destination,folder,ok);
-                        });
+                        dragToken=std::wstring(L"xst.sftp.")+id;
+                        draggedPath=remote;
+                        auto data=args.Data();
+                        data.SetData(L"xst.sftp.source",box_value(true));
+                        data.SetData(dragToken,box_value(true));
+                        args.AllowedOperations(Transfer::DataPackageOperation::Copy|Transfer::DataPackageOperation::Move);
+                        auto staging=std::make_shared<DragStaging>();
+                        data.Destroyed([staging](auto &&,auto &&) {});
+                        data.SetDataProvider(Transfer::StandardDataFormats::StorageItems(),
+                            [ui=root.DispatcherQueue(),alive=alive,download=downloadDrop,remote,name,folder,staging,token=dragToken]
+                            (Transfer::DataProviderRequest const &request) {
+                                auto deferral=request.GetDeferral();
+                                if (!ui.TryEnqueue([=] {
+                                    try {
+                                        if (!*alive) {deferral.Complete();return;}
+                                        auto temp=std::filesystem::temp_directory_path()/token;
+                                        auto dest=(temp/name.c_str()).wstring();
+                                        auto ready=[request,deferral,dest,folder](bool ok) {
+                                            finishFileDrag(request,deferral,dest,folder,ok);
+                                        };
+                                        if (staging->result) {ready(*staging->result);return;}
+                                        // Multiple shell readers share one export.
+                                        staging->readers.push_back(ready);
+                                        if (staging->readers.size()>1) return;
+                                        if (std::filesystem::create_directory(temp)) {
+                                            staging->folder=temp;
+                                            download(remote,dest,[staging](bool ok) {staging->finish(ok);});
+                                            return;
+                                        }
+                                    } catch (...) {}
+                                    if (staging->readers.empty()) deferral.Complete();
+                                    else staging->finish(false);
+                                })) deferral.Complete();
+                            });
                     } catch (...) { args.Cancel(true); status.Text(L"无法准备拖出项目。"); }
                 });
             }
@@ -1436,28 +1833,35 @@ bool runSshPrompt(const wchar_t *host,const wchar_t *prompt,bool confirm,bool lo
     heading.Orientation(C::Orientation::Horizontal); heading.Spacing(9); heading.Margin({16,0,0,0});
     heading.VerticalAlignment(X::VerticalAlignment::Center);
     auto values=loadSettings();
-    heading.Children().Append(brandMark(values.at(L"appIcon"),20,values.at(L"appIcon")==L"classic"));
+    heading.Children().Append(brandMark(values.at(L"appIcon"), 20));
     C::TextBlock title; title.Text(confirm?L"主机认证确认":L"SSH 身份验证"); title.FontSize(14);
     title.VerticalAlignment(X::VerticalAlignment::Center);
     heading.Children().Append(title);caption.Children().Append(heading);root.Children().Append(caption);
-    bool dark=values.at(L"appearance")==L"dark";
-    auto theme=[&](bool night) {
+    M::SolidColorBrush panel,ink;
+    auto theme=[&](const Values &current) {
+        bool night=current.at(L"appearance")==L"dark";
         root.RequestedTheme(night?X::ElementTheme::Dark:X::ElementTheme::Light);
-        auto bar=native.TitleBar();
-        captionColors(bar,night);
-        if(Windows::UI::ViewManagement::AccessibilitySettings().HighContrast() ||
-           !Windows::UI::ViewManagement::UISettings().AdvancedEffectsEnabled()) {
-            dialog.SystemBackdrop(nullptr); material(root,night);
+        captionColors(native.TitleBar(),night);
+        bool contrast=Windows::UI::ViewManagement::AccessibilitySettings().HighContrast();
+        auto bg=schemeColor(current,night,L"background"),fg=schemeColor(current,night,L"foreground");
+        if (contrast || !Windows::UI::ViewManagement::UISettings().AdvancedEffectsEnabled()) {
+            dialog.SystemBackdrop(nullptr);
+            if (contrast) material(root,night);
+            else root.Background(M::SolidColorBrush(bg));
         } else {
             if(!dialog.SystemBackdrop()) dialog.SystemBackdrop(M::DesktopAcrylicBackdrop());
-            root.Background(M::SolidColorBrush(night?Windows::UI::Color{152,26,31,39}:Windows::UI::Color{165,236,242,248}));
+            root.Background(dialogGlassTint(bg,night));
         }
+        panel.Color(mix(bg,fg,night?.065:.04));
+        ink.Color(contrast?Windows::UI::ViewManagement::UISettings().UIElementColor(
+            Windows::UI::ViewManagement::UIElementType::WindowText):fg);
     };
-    theme(dark);
+    theme(values);
+    title.Foreground(ink);
     C::ScrollViewer scroll;
     scroll.Margin({16,2,16,0});
     C::Grid::SetRow(scroll,1);root.Children().Append(scroll);
-    auto card=contentCard(M::SolidColorBrush(dark?UiColor{160,40,44,50}:UiColor{168,255,255,255}));
+    auto card=contentCard(panel);
     C::StackPanel form;form.Spacing(8);
     C::TextBlock label;label.Text(L"远程主机");label.FontSize(12);label.Opacity(.76);
     C::TextBlock target;target.Text(host);target.FontSize(19);target.TextWrapping(X::TextWrapping::Wrap);
@@ -1472,11 +1876,12 @@ bool runSshPrompt(const wchar_t *host,const wchar_t *prompt,bool confirm,bool lo
     if(!confirm) {
         password=C::PasswordBox();password.Header(box_value(loginPassword?L"登录密码":L"认证应答"));
         password.PasswordRevealMode(C::PasswordRevealMode::Hidden);password.MaxLength(1022);
-        password.CornerRadius({8,8,8,8});password.BorderThickness({0,0,0,0});
+        capsuleInput(password);
         password.Margin({0,4,0,0});form.Children().Append(password);
     }
     C::TextBlock error;
     error.Visibility(X::Visibility::Collapsed);error.TextWrapping(X::TextWrapping::Wrap);
+    for(auto text:{label,target,challenge,error}) text.Foreground(ink);
     form.Children().Append(error);card.Child(form);scroll.Content(card);
     C::StackPanel buttons;buttons.Spacing(8);buttons.Margin({16,12,16,14});
     buttons.Orientation(C::Orientation::Horizontal);buttons.HorizontalAlignment(X::HorizontalAlignment::Right);
@@ -1518,7 +1923,7 @@ bool runSshPrompt(const wchar_t *host,const wchar_t *prompt,bool confirm,bool lo
         auto now=std::filesystem::last_write_time(settingsPath(),ec);
         if (!ec && now!=last) {
             last=now;
-            theme(loadSettings().at(L"appearance")==L"dark");
+            theme(loadSettings());
         }
     });
     watcher.Start();
@@ -1687,6 +2092,7 @@ class GlassSettings final : public SettingsView {
     std::function<bool(const RemoteHost &)> connect;
     C::StackPanel brand{nullptr};
     C::RadioButton catChoice{nullptr}, classicChoice{nullptr};
+    C::ToggleSwitch traySwitch{nullptr};
     C::TextBlock error, heading;
     C::TextBlock fontSample{nullptr};
     static constexpr const wchar_t *sections[] = {L"外观", L"配色", L"终端", L"快捷键", L"远程主机", L"关于"};
@@ -1792,6 +2198,7 @@ class GlassSettings final : public SettingsView {
     }
     static C::TextBlock text(const wchar_t *value, double size) {
         C::TextBlock t;
+        t.FontFamily(M::FontFamily(interfaceFontFamily()));
         t.Text(value);
         t.FontSize(size);
         return t;
@@ -1892,7 +2299,8 @@ class GlassSettings final : public SettingsView {
             button.ActualThemeChanged([fill](auto const &sender,auto &&) { fill(sender.template as<C::RadioButton>()); });
             C::StackPanel artwork;
             artwork.Spacing(4);
-            artwork.Children().Append(brandMark(value, 40, value == L"classic"));
+            auto mark=brandMark(value, 40);
+            artwork.Children().Append(mark);
             auto caption = text(label, 13);
             caption.HorizontalAlignment(X::HorizontalAlignment::Center);
             auto weight = [caption](bool selected) {
@@ -1905,10 +2313,11 @@ class GlassSettings final : public SettingsView {
             button.Content(artwork);
             X::Automation::AutomationProperties::SetName(button, label);
             button.IsChecked(draft.at(L"appIcon") == value);
-            button.Checked(whileOpen([this, value](auto &&, auto &&) {
+            button.Checked(whileOpen([this, value, mark](auto &&, auto &&) {
                 if (draft.at(L"appIcon") != value) {
                     draft[L"appIcon"] = value;
                     commit();
+                    if (persisted.at(L"appIcon")==value) confirmIcon(mark);
                 }
             }));
             C::Grid::SetColumn(button, column);
@@ -1950,6 +2359,16 @@ class GlassSettings final : public SettingsView {
         g.Children().Append(value);
         put(r, g);
     }
+    void syncTraySwitch() {
+        normalizeTraySettings(draft);
+        if (!traySwitch) return;
+        bool required=draft.at(L"close-behavior")==L"tray";
+        traySwitch.IsOn(draft.at(L"tray-icon")==L"true");
+        traySwitch.IsEnabled(!required);
+        traySwitch.OnContent(box_value(required ? L"随关闭方式开启" : L""));
+        X::Automation::AutomationProperties::SetHelpText(traySwitch,
+            required ? L"选择直接关闭后可关闭托盘图标" : L"");
+    }
     void toggle(const wchar_t *label, std::wstring key) {
         auto r = row(label);
         C::ToggleSwitch sw;
@@ -1975,9 +2394,15 @@ class GlassSettings final : public SettingsView {
         sw.OnContent(box_value(L""));
         sw.OffContent(box_value(L""));
         sw.IsOn(draft[key] == L"true");
+        if (key==L"tray-icon") {
+            traySwitch=sw;
+            syncTraySwitch();
+        }
         X::Automation::AutomationProperties::SetName(sw, label);
         sw.Toggled(whileOpen([this, key](auto const &box, auto &&) {
-            draft[key] = box.template as<C::ToggleSwitch>().IsOn() ? L"true" : L"false";
+            auto value = box.template as<C::ToggleSwitch>().IsOn() ? L"true" : L"false";
+            if (draft[key]==value) return;
+            draft[key] = value;
             commit();
         }));
         put(r, sw);
@@ -2022,6 +2447,7 @@ class GlassSettings final : public SettingsView {
     void input(const wchar_t *label, std::wstring key) {
         auto r = row(label);
         C::TextBox box;
+        capsuleInput(box);
         box.Text(draft[key]);
         box.MinWidth(100);
         X::Automation::AutomationProperties::SetName(box, label);
@@ -2067,7 +2493,6 @@ class GlassSettings final : public SettingsView {
     }
     C::Button recording{nullptr};
     std::wstring recordingKey;
-    bool optionalShortcut=false;
     void stopRecording() {
         if (!recording) return;
         auto &binding=draft.at(recordingKey);
@@ -2081,7 +2506,7 @@ class GlassSettings final : public SettingsView {
         if (key==VK_CONTROL || key==VK_SHIFT || key==VK_MENU ||
             (key>=VK_LSHIFT && key<=VK_RMENU)) return true;
         auto binding=keyName(key);
-        if (key==VK_DELETE && optionalShortcut) binding.clear();
+        if (key==VK_DELETE) binding.clear();
         else if (binding.empty() || (binding.find(L'+')==binding.npos && !(key>=VK_F1 && key<=VK_F24))) {
             error.Text(L"请按组合键或功能键，Esc 取消。");
             return true;
@@ -2099,19 +2524,18 @@ class GlassSettings final : public SettingsView {
         else draft[recordingKey]=std::move(previous);
         return true;
     }
-    void shortcutRow(const wchar_t *label,std::wstring key,bool optional) {
+    void shortcutRow(const wchar_t *label,std::wstring key) {
         C::Button button;
         auto &binding=draft.at(key);
         button.Content(box_value(hstring(binding.empty()?L"未设置":binding)));
         button.HorizontalAlignment(X::HorizontalAlignment::Stretch);
         X::Automation::AutomationProperties::SetName(button,label);
-        button.Click(whileOpen([this,key,optional](auto const &sender,auto &&) {
+        button.Click(whileOpen([this,key](auto const &sender,auto &&) {
             stopRecording();
             recording=sender.template as<C::Button>();
             recordingKey=key;
-            optionalShortcut=optional;
             error.Text(L"");
-            recording.Content(box_value(L"请按组合键 · Esc 取消"));
+            recording.Content(box_value(L"请按组合键"));
             recording.Focus(X::FocusState::Programmatic);
         }));
         button.PreviewKeyDown(whileOpen([this](auto &&,auto const &args) {
@@ -2120,7 +2544,7 @@ class GlassSettings final : public SettingsView {
         button.LostFocus(whileOpen([this](auto const &sender,auto &&) {
             if (recording && recording==sender.template as<C::Button>()) stopRecording();
         }));
-        if (optional) C::ToolTipService::SetToolTip(button,box_value(L"录入时按 Delete 清除"));
+        C::ToolTipService::SetToolTip(button,box_value(L"录入时按 Esc 取消，按 Delete 清除"));
         put(row(label),button);
     }
     void shellPicker(const wchar_t *label) {
@@ -2150,6 +2574,8 @@ class GlassSettings final : public SettingsView {
         panel.Spacing(6);
         C::ComboBox box;
         C::TextBox custom;
+        capsuleInput(box);
+        capsuleInput(custom);
         box.HorizontalAlignment(X::HorizontalAlignment::Stretch);
         X::Automation::AutomationProperties::SetName(box,label);
         X::Automation::AutomationProperties::SetName(custom,L"自定义启动命令");
@@ -2184,6 +2610,7 @@ class GlassSettings final : public SettingsView {
                  std::vector<std::wstring> values) {
         auto r = row(label);
         C::ComboBox box;
+        capsuleInput(box);
         box.HorizontalAlignment(X::HorizontalAlignment::Stretch);
         X::Automation::AutomationProperties::SetName(box, label);
         for (auto &s : labels)
@@ -2194,6 +2621,7 @@ class GlassSettings final : public SettingsView {
             int i = sender.template as<C::ComboBox>().SelectedIndex();
             if (i >= 0) {
                 draft[key] = values[i];
+                if (key==L"close-behavior") syncTraySwitch();
                 commit();
             }
         }));
@@ -2201,6 +2629,10 @@ class GlassSettings final : public SettingsView {
     }
     void sizePicker(const wchar_t *label) {
         C::NumberBox box;
+        capsuleInput(box);
+        constexpr double inset=4, side=28;
+        box.MinHeight(side+2*inset);
+        box.Padding({12,8,4,4});
         box.Minimum(6); box.Maximum(72); box.SmallChange(1); box.LargeChange(1);
         box.AcceptsExpression(false);
         box.SpinButtonPlacementMode(C::NumberBoxSpinButtonPlacementMode::Inline);
@@ -2210,10 +2642,23 @@ class GlassSettings final : public SettingsView {
             auto control=sender.template as<C::NumberBox>();
             control.ApplyTemplate();
             auto tree=M::VisualTreeHelper::GetChild(control,0).template as<X::FrameworkElement>();
-            if(auto edit=tree.FindName(L"InputBox").template try_as<C::TextBox>())
+            // The inline template reserves 72 DIP at the trailing end.
+            // Two 28 DIP circles, 4 DIP gap, 4 DIP trailing inset and 8 DIP before.
+            for (auto part : {L"UpSpinButton",L"DownSpinButton"}) {
+                auto button=tree.FindName(part).template try_as<C::Control>();
+                if (!button) continue;
+                button.MinWidth(side); button.MinHeight(side);
+                button.Width(side); button.Height(side);
+                button.VerticalAlignment(X::VerticalAlignment::Center);
+                button.Margin({std::wstring_view(part)==L"UpSpinButton" ? 8. : 0.,inset,inset,inset});
+                button.CornerRadius({side/2,side/2,side/2,side/2});
+            }
+            if(auto edit=tree.FindName(L"InputBox").template try_as<C::TextBox>()) {
+                roundInputGlyph(edit,L"DeleteButton");
                 edit.BeforeTextChanging([](auto &&,auto const &args) {
                     args.Cancel(std::wstring_view(args.NewText()).find_first_not_of(L"0123456789")!=std::wstring_view::npos);
                 });
+            }
         });
         box.ValueChanged(whileOpen([this](auto const &sender,auto const &args) {
             auto control=sender.template as<C::NumberBox>();
@@ -2248,6 +2693,7 @@ class GlassSettings final : public SettingsView {
             return result;
         };
         C::ComboBox box;
+        capsuleInput(box);
         box.HorizontalAlignment(X::HorizontalAlignment::Stretch);
         X::Automation::AutomationProperties::SetName(box,label);
         box.Items().Append(box_value(L"自定义"));
@@ -2280,6 +2726,7 @@ class GlassSettings final : public SettingsView {
         chip.Padding({0, 0, 0, 0});
         X::Automation::AutomationProperties::SetName(chip, L"选择"+std::wstring(label));
         C::TextBox hex;
+        capsuleInput(hex);
         hex.Width(112);
         hex.Text(draft[key]);
         X::Automation::AutomationProperties::SetName(hex, label);
@@ -2375,6 +2822,7 @@ class GlassSettings final : public SettingsView {
         auto host = original.value_or(RemoteHost{});
         auto input = [&](const wchar_t *label, const std::wstring &value) {
             C::TextBox box;
+            capsuleInput(box);
             box.Text(value);
             X::Automation::AutomationProperties::SetName(box,label);
             put(row(label),box);
@@ -2386,6 +2834,7 @@ class GlassSettings final : public SettingsView {
         auto port = input(L"端口（可选）",host.port ? std::to_wstring(host.port) : L"");
         port.PlaceholderText(L"SSH 默认端口");
         C::ComboBox method;
+        capsuleInput(method);
         method.Items().Append(box_value(L"私钥 / SSH 配置"));
         method.Items().Append(box_value(L"密码"));
         method.SelectedIndex(host.passwordRef.empty()?0:1);
@@ -2394,6 +2843,7 @@ class GlassSettings final : public SettingsView {
         put(row(L"认证方式"),method);
         auto passwordRow=row(L"密码");
         C::PasswordBox password;
+        capsuleInput(password);
         password.MaxLength(1022);
         password.PlaceholderText(host.passwordRef.size()>6 ? L"留空保留此主机已保存的密码" : L"留空则在连接时输入");
         X::Automation::AutomationProperties::SetName(password,L"主机密码");
@@ -2412,6 +2862,7 @@ class GlassSettings final : public SettingsView {
         picker.ColumnDefinitions().Append(keyColumn);
         picker.ColumnDefinitions().Append(browseColumn);
         C::TextBox key;
+        capsuleInput(key);
         key.Text(host.identity);
         X::Automation::AutomationProperties::SetName(key,L"私钥路径");
         C::Button browse;
@@ -2570,6 +3021,7 @@ class GlassSettings final : public SettingsView {
             add(L"窗口", L"关闭终端窗口时", [&](auto label) {
                 choices(label, L"close-behavior", {L"直接关闭", L"最小化到托盘"}, {L"close", L"tray"});
             });
+            add(L"窗口", L"显示托盘图标", [&](auto label) { toggle(label,L"tray-icon"); });
             add(L"窗口", L"窗口不透明度", [&](auto label) { slider(label, L"opacity", 20); });
             add(L"窗口", L"主题", [&](auto label) {
                 choices(label, L"appearance", {L"浅色", L"深色"}, {L"light", L"dark"});
@@ -2595,8 +3047,20 @@ class GlassSettings final : public SettingsView {
             });
             add(L"会话", L"启动命令", [&](auto label) { shellPicker(label); });
         } else if (section == 3) {
-            for (auto &action : actions)
-                add(L"组合键", action.label, [&](auto label) { shortcutRow(label, std::wstring(L"key.") + action.id, &action-actions>=FindOutput); });
+            auto shortcuts = [&](const wchar_t *group, std::initializer_list<Action> ids) {
+                for (auto id : ids)
+                    add(group, actions[id].label, [&,id](auto label) {
+                        shortcutRow(label, std::wstring(L"key.") + actions[id].id);
+                    });
+            };
+            shortcuts(L"标签页", {Tab, CloseTab, Rename, PreviousTab, Next});
+            shortcuts(L"分屏", {Horizontal, Vertical, SplitLeft, SplitUp, PreviousPane, NextPane, RenamePane, Close});
+            shortcuts(L"编辑与搜索", {Copy, Paste, FindOutput, NextMatch, PreviousMatch});
+            shortcuts(L"视图与布局", {LargerFont, SmallerFont, SaveLayout, RestoreLayout});
+            shortcuts(L"远程连接", {RemoteHosts, RemoteFiles});
+            shortcuts(L"窗口与应用", {Window, MinimizeWindow, Settings, QuitApp});
+            for (int id=FirstTab; id<=LastTab; ++id)
+                shortcuts(L"跳转到标签页", {static_cast<Action>(id)});
         } else if (section == 4) {
             add(L"远程主机", L"SSH 主机连接", [&](auto) { hostList(); });
         }
@@ -2609,6 +3073,7 @@ class GlassSettings final : public SettingsView {
         groups.Children().Clear();
         catChoice = nullptr;
         classicChoice = nullptr;
+        traySwitch = nullptr;
         error.Text(L"");
         heading.Text(sections[i]);
         if (i >= 0 && i <= 3) {
@@ -2658,7 +3123,7 @@ class GlassSettings final : public SettingsView {
             summary.ColumnSpacing(16);
             aboutIcon = C::Border();
             aboutIcon.VerticalAlignment(X::VerticalAlignment::Center);
-            aboutIcon.Child(brandMark(draft.at(L"appIcon"),72,draft.at(L"appIcon") == L"classic"));
+            aboutIcon.Child(brandMark(draft.at(L"appIcon"), 72));
             X::Automation::AutomationProperties::SetName(aboutIcon,L"xst 应用图标");
             summary.Children().Append(aboutIcon);
 
@@ -2718,11 +3183,10 @@ class GlassSettings final : public SettingsView {
             status.IsTextSelectionEnabled(true);
             status.Visibility(X::Visibility::Collapsed);
             C::HyperlinkButton link;
-            link.Visibility(X::Visibility::Collapsed);
-            check.Click([status, link](auto const &sender, auto &&) {
-                checkWindowsUpdate(sender.template as<C::Button>(),status,link);
-            });
+            C::ProgressBar progress;
+            bindUpdates(window,check,status,link,progress);
             fields.Children().Append(status);
+            fields.Children().Append(progress);
             fields.Children().Append(link);
         }
     }
@@ -2755,7 +3219,7 @@ class GlassSettings final : public SettingsView {
         auto search=settingsQuery;
         search.PlaceholderText(L"搜索设置");
         search.MinHeight(36);
-        search.CornerRadius({20,20,20,20});
+        capsuleInput(search);
         search.FontSize(14);
         search.Padding({34,8,12,0});
         search.VerticalContentAlignment(X::VerticalAlignment::Center);
@@ -2769,6 +3233,8 @@ class GlassSettings final : public SettingsView {
             search.SelectAll();
             args.Handled(true);
         });
+        // Keep Ctrl+F window-wide without making the entire root a tooltip target.
+        root.KeyboardAcceleratorPlacementMode(X::Input::KeyboardAcceleratorPlacementMode::Hidden);
         root.KeyboardAccelerators().Append(shortcut);
         auto empty=text(L"未找到设置项",14);
         empty.Margin({12,12,12,12});
@@ -2801,6 +3267,7 @@ class GlassSettings final : public SettingsView {
             std::vector<std::wstring> words;
             for(std::wstring word;in>>word;) words.push_back(std::move(word));
             bool searching=!words.empty();
+            bool opening=searching && resultsArea.Visibility()==X::Visibility::Collapsed;
             settingsScroll.Visibility(searching?X::Visibility::Collapsed:X::Visibility::Visible);
             resultsArea.Visibility(searching?X::Visibility::Visible:X::Visibility::Collapsed);
             resultsList.Items().Clear();
@@ -2822,6 +3289,7 @@ class GlassSettings final : public SettingsView {
             for(auto &host:remoteHosts(error))
                 add({4,host.name,L"远程主机",host.name+L" "+host.host+L" "+host.user+L" 远程主机 SSH",L"host:"+host.name});
             empty.Visibility(matches.empty()?X::Visibility::Visible:X::Visibility::Collapsed);
+            if (opening) revealContent(resultsArea,std::chrono::milliseconds(120));
             if(!matches.empty()) resultsList.SelectedIndex(0);
         }));
         search.TextCompositionStarted(whileOpen([this](auto &&,auto &&){composingQuery=true;}));
@@ -2951,6 +3419,20 @@ class GlassSettings final : public SettingsView {
                 line.Children().Append(caption);
                 C::ListViewItem entry;
                 entry.Content(line);
+                if (!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) {
+                    entry.UseSystemFocusVisuals(false);
+                    entry.GotFocus([caption](auto const &sender,auto &&) {
+                        auto item=sender.template as<C::ListViewItem>();
+                        if (item.FocusState()!=X::FocusState::Keyboard) return;
+                        caption.FontWeight(Windows::UI::Text::FontWeight{600});
+                        item.Background(M::SolidColorBrush(item.ActualTheme()==X::ElementTheme::Dark ?
+                            UiColor{52,255,255,255} : UiColor{42,0,0,0}));
+                    });
+                    entry.LostFocus([caption](auto const &sender,auto &&) {
+                        caption.FontWeight(Windows::UI::Text::FontWeight{400});
+                        sender.template as<C::ListViewItem>().ClearValue(C::Control::BackgroundProperty());
+                    });
+                }
                 entry.Loaded([](auto const &sender, auto &&) {
                     auto item = sender.template as<C::ListViewItem>();
                     auto presenter = M::VisualTreeHelper::GetChild(item,0).template try_as<C::Primitives::ListViewItemPresenter>();
@@ -2961,12 +3443,16 @@ class GlassSettings final : public SettingsView {
             list.SelectedIndex(initialSection);
             list.SelectionChanged(whileOpen([this](auto const &l, auto &&) {
                 int i = l.template as<C::ListView>().SelectedIndex();
-                if (i >= 0) { settingsQuery.Text(L""); page(i); }
+                if (i >= 0) {
+                    settingsQuery.Text(L"");
+                    page(i);
+                    revealContent(groups,std::chrono::milliseconds(150));
+                }
             }));
             C::StackPanel sidebar;
             sidebar.Spacing(16);
             brand = C::StackPanel();brand.Orientation(C::Orientation::Horizontal);brand.Spacing(4);
-            brand.Children().Append(brandMark(draft.at(L"appIcon"), 36, draft.at(L"appIcon") == L"classic"));
+            brand.Children().Append(brandMark(draft.at(L"appIcon"), 36));
             auto wordmark=text(L"xst",22);wordmark.VerticalAlignment(X::VerticalAlignment::Center);brand.Children().Append(wordmark);sidebar.Children().Append(brand);
             addSearch(sidebar, list);
             sidebar.Children().Append(list);
@@ -2998,6 +3484,7 @@ class GlassSettings final : public SettingsView {
         if (ren) {
             heading.Text(L"标签名称");
             name = C::TextBox();
+            capsuleInput(name);
             name.Text(initial);
             groups.Children().Append(name);
         } else
@@ -3051,11 +3538,11 @@ class GlassSettings final : public SettingsView {
         }
     }
     void setAppIcon(const std::wstring &value) override {
-        if (aboutIcon) aboutIcon.Child(brandMark(value,72,value == L"classic"));
+        if (aboutIcon) aboutIcon.Child(brandMark(value, 72));
         draft[L"appIcon"] = value;
         persisted[L"appIcon"] = value;
         if (brand)
-            brand.Children().SetAt(0, brandMark(value, 36, value == L"classic"));
+            brand.Children().SetAt(0, brandMark(value, 36));
         if (catChoice)
             (value == L"classic" ? classicChoice : catChoice).IsChecked(true);
     }

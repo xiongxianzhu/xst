@@ -70,7 +70,7 @@ SVG
 build_icon_resources "assets/xst-white.svg" "assets/MenuPromptTemplate.svg" DockPrompt MenuPromptTemplate
 build_icon_resources "$mac_icon" "assets/icons/cursor-cat/MenuPromptTemplate.svg" DockCursorCat MenuCursorCatTemplate
 xcrun clang -arch "$arch" -Icrates/xst-core/include -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" \
-  apps/macos/{main,App,Config,Language,Session,SettingsProcess,Shortcuts,SFTPBrowser,Terminal,Updates,Wallpaper,Workspace,XSTWindow}.m "$core" -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa \
+  apps/macos/{main,App,Config,Language,Session,SettingsProcess,Shortcuts,SFTPBrowser,Terminal,Updates,Wallpaper,Workspace,XSTWindow,CapsuleField}.m "$core" -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa \
   -framework QuartzCore -framework CoreText -framework CoreGraphics -o "$contents/MacOS/xst"
 helper="$contents/Helpers/xst-settings.app"
 mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
@@ -80,7 +80,7 @@ cp "$contents"/Resources/{DockPrompt,DockCursorCat,MenuPromptTemplate*,MenuCurso
 sips -z 80 80 assets/xst.png --out "$helper/Contents/Resources/ClassicPreview.png" >/dev/null
 sips -z 80 80 assets/icons/cursor-cat/xst.png --out "$helper/Contents/Resources/CursorCatPreview.png" >/dev/null
 xcrun clang -arch "$arch" -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" -Iapps/macos \
-  apps/macos/settings-helper/main.m apps/macos/{Settings,RemoteHostsView,Config,Language,Shortcuts,Session,Wallpaper,XSTWindow}.m \
+  apps/macos/settings-helper/main.m apps/macos/{Settings,RemoteHostsView,Config,Language,Shortcuts,Session,Wallpaper,XSTWindow,CapsuleField}.m \
   -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa -framework CoreText -framework QuartzCore -o "$helper/Contents/MacOS/xst-settings"
 xcrun clang -arch "$arch" -fobjc-arc -O2 -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" apps/macos/install-update.m \
   -framework Foundation -framework Security -o "$contents/Helpers/xst-install"

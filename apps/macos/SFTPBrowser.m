@@ -1,3 +1,5 @@
+#import "InterfaceFont.h"
+#import "CapsuleField.h"
 #import "SFTPBrowser.h"
 #import "Language.h"
 #import "XSTWindow.h"
@@ -46,6 +48,9 @@ typedef char *(^SFTPAction)(XSftp *);
     NSTableView *_table;
     NSTextField *_path, *_status;
     NSProgressIndicator *_progress;
+    NSString *_dragSource, *_transferLabel;
+    NSTimeInterval _lastReport; // Worker queue only.
+    NSUInteger _transferGeneration;
     NSButton *_up, *_reload, *_upload, *_download, *_rename, *_remove;
 }
 
@@ -124,7 +129,8 @@ typedef char *(^SFTPAction)(XSftp *);
     _table = [NSTableView new];
     _table.delegate = self;
     _table.dataSource = self;
-    [_table registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    [_table registerForDraggedTypes:[NSFilePromiseReceiver.readableDraggedTypes arrayByAddingObject:NSPasteboardTypeFileURL]];
+    [_table setDraggingSourceOperationMask:NSDragOperationMove forLocal:YES];
     [_table setDraggingSourceOperationMask:NSDragOperationCopy forLocal:NO];
     _table.target = self;
     _table.doubleAction = @selector(openItem:);
@@ -146,13 +152,15 @@ typedef char *(^SFTPAction)(XSftp *);
     scroller.hasVerticalScroller = YES;
     scroller.documentView = _table;
     _status = [NSTextField wrappingLabelWithString:@""];
-    _status.font = [NSFont systemFontOfSize:12];
+    _status.font = XInterfaceFont(12, NSFontWeightRegular);
     _status.selectable = YES;
     _status.maximumNumberOfLines = 3;
     _progress = [NSProgressIndicator new];
-    _progress.style = NSProgressIndicatorStyleSpinning;
+    _progress.style = NSProgressIndicatorStyleBar;
+    [_progress.widthAnchor constraintEqualToConstant:104].active = YES;
+    _progress.hidden = YES;
     _progress.controlSize = NSControlSizeSmall;
-    _progress.displayedWhenStopped = NO;
+    _progress.displayedWhenStopped = YES;
     NSStackView *footer = [NSStackView stackViewWithViews:@[_progress, _status]];
     footer.spacing = 6;
     NSView *root = self.window.contentView;
@@ -239,14 +247,46 @@ typedef char *(^SFTPAction)(XSftp *);
     return cell;
 }
 
+- (void)reportPath:(const uint8_t *)path length:(size_t)length done:(uint64_t)done total:(uint64_t)total {
+    NSUInteger generation = _transferGeneration;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (now - self->_lastReport < 0.064) return;
+    self->_lastReport = now;
+    NSString *source = [[NSString alloc] initWithBytes:path length:length encoding:NSUTF8StringEncoding];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self->_busy || generation != self->_generation) return;
+        BOOL known = total != UINT64_MAX && total > 0;
+        double percent = known ? 100.0 * done / total : 0;
+        self->_progress.indeterminate = !known;
+        if (known) self->_progress.doubleValue = percent;
+        else [self->_progress startAnimation:nil];
+        NSString *amount = known ? [NSString stringWithFormat:@" %d%%", (int)percent] : @"";
+        [self message:[NSString stringWithFormat:@"%@%@ · %@", self->_transferLabel, amount,
+                           source.lastPathComponent] error:NO];
+        self->_status.toolTip = source;
+    });
+}
+static void ReportTransfer(void *context, const uint8_t *path, size_t length, uint64_t done, uint64_t total) {
+    [(__bridge SFTPBrowser *)context reportPath:path length:length done:done total:total];
+}
+- (void)beginProgress:(NSString *)label {
+    _transferLabel = label;
+    [self message:label error:NO];
+    _progress.indeterminate = YES;
+    _progress.hidden = NO;
+    [_progress startAnimation:nil];
+}
+- (void)endProgress {
+    [_progress stopAnimation:nil];
+    _progress.hidden = YES;
+}
 // Only the serial worker touches the SFTP handle. Apply a listing to the table only when it is complete.
 - (void)runAt:(NSString *)directory progress:(NSString *)progress success:(NSString *)success
        reload:(BOOL)reload action:(SFTPAction)action {
     if (_busy) return;
     _busy = YES;
     [self updateButtons];
-    [self message:progress error:NO];
-    [_progress startAnimation:nil];
+    [self beginProgress:progress];
     NSUInteger generation = _generation;
     XSftpCancel *token = _cancel;
     NSString *portError = XText(@"SSH 端口无效", @"Invalid SSH port");
@@ -262,6 +302,7 @@ typedef char *(^SFTPAction)(XSftp *);
                 self->_session = xst_sftp_open_cancellable(self->_host.UTF8String, (uint16_t)self->_port,
                     self->_identityFile.length ? self->_identityFile.fileSystemRepresentation : NULL,
                     self->_controlPath.length ? self->_controlPath.fileSystemRepresentation : NULL, token, &error);
+                if (self->_session) xst_sftp_set_progress(self->_session, ReportTransfer, (__bridge void *)self);
                 problem = TakeError(error);
                 if (!self->_session && !problem) problem = connectError;
             }
@@ -273,6 +314,8 @@ typedef char *(^SFTPAction)(XSftp *);
             xst_sftp_free_string(resolved);
             if (!problem && ![target hasPrefix:@"/"]) problem = pathError;
         }
+        self->_transferGeneration = generation;
+        self->_lastReport = 0;
         BOOL ran = !problem && action != nil;
         if (ran) problem = TakeError(action(self->_session));
         NSMutableArray<RemoteItem *> *items = nil;
@@ -316,7 +359,7 @@ typedef char *(^SFTPAction)(XSftp *);
             if (!status) status = [NSString stringWithFormat:XText(@"%lu 项", @"%lu items"), (unsigned long)items.count];
             [self message:status error:problem != nil || listProblem != nil];
             self->_busy = NO;
-            [self->_progress stopAnimation:nil];
+            [self endProgress];
             [self updateButtons];
         });
     });
@@ -361,9 +404,25 @@ typedef char *(^SFTPAction)(XSftp *);
     }];
     return YES;
 }
+- (void)tableView:(NSTableView *)table draggingSession:(NSDraggingSession *)session
+  willBeginAtPoint:(NSPoint)point forRowIndexes:(NSIndexSet *)rows {
+    _dragSource = rows.count == 1 && rows.firstIndex < _items.count ?
+        [_directory stringByAppendingPathComponent:_items[rows.firstIndex].name] : nil;
+}
+- (void)tableView:(NSTableView *)table draggingSession:(NSDraggingSession *)session
+     endedAtPoint:(NSPoint)point operation:(NSDragOperation)operation {
+    _dragSource = nil;
+}
+- (BOOL)canMoveToRow:(NSInteger)row operation:(NSTableViewDropOperation)operation {
+    return !_busy && _dragSource && [_directory isEqual:_dragSource.stringByDeletingLastPathComponent] &&
+        operation == NSTableViewDropOn && row >= 0 && row < (NSInteger)_items.count &&
+        _items[row].kind == SFTPDirectory && ![_items[row].name isEqual:_dragSource.lastPathComponent];
+}
 - (NSDragOperation)tableView:(NSTableView *)table validateDrop:(id<NSDraggingInfo>)info
                  proposedRow:(NSInteger)row proposedDropOperation:(NSTableViewDropOperation)operation {
-    if (_busy || !_directory.length || info.draggingSource == table ||
+    if (info.draggingSource == table)
+        return [self canMoveToRow:row operation:operation] ? NSDragOperationMove : NSDragOperationNone;
+    if (_busy || !_directory.length ||
         ![info.draggingPasteboard canReadObjectForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}])
         return NSDragOperationNone;
     if (operation != NSTableViewDropOn || row < 0 || row >= (NSInteger)_items.count || _items[row].kind != SFTPDirectory)
@@ -375,6 +434,16 @@ typedef char *(^SFTPAction)(XSftp *);
     NSString *target = _directory;
     if (operation == NSTableViewDropOn && row >= 0 && row < (NSInteger)_items.count && _items[row].kind == SFTPDirectory)
         target = [target stringByAppendingPathComponent:_items[row].name];
+    if (info.draggingSource == table) {
+        if (![self canMoveToRow:row operation:operation]) return NO;
+        NSString *from = _dragSource;
+        NSString *to = [target stringByAppendingPathComponent:from.lastPathComponent];
+        [self runAt:_directory progress:XText(@"正在移动…", @"Moving…")
+             success:XText(@"已移动", @"Moved") reload:YES action:^char *(XSftp *s) {
+            return xst_sftp_rename(s, from.UTF8String, to.UTF8String);
+        }];
+        return YES;
+    }
     return [self uploadURLs:[info.draggingPasteboard readObjectsForClasses:@[NSURL.class]
                            options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}] toDirectory:target];
 }
@@ -399,14 +468,15 @@ typedef char *(^SFTPAction)(XSftp *);
     }
     _busy = YES;
     [self updateButtons];
-    [self message:XText(@"正在下载…", @"Downloading…") error:NO];
-    [_progress startAnimation:nil];
+    [self beginProgress:XText(@"正在下载…", @"Downloading…")];
     dispatch_async(_worker, ^{
+        self->_transferGeneration = generation;
+        self->_lastReport = 0;
         NSString *error = TakeError(xst_sftp_download(self->_session, source.UTF8String, url.fileSystemRepresentation));
         dispatch_async(dispatch_get_main_queue(), ^{
             if (generation == self->_generation) {
                 self->_busy = NO;
-                [self->_progress stopAnimation:nil];
+                [self endProgress];
                 [self updateButtons];
                 [self message:error ?: [NSString stringWithFormat:XText(@"已下载至 %@", @"Downloaded to %@"),url.path] error:error != nil];
             }
@@ -438,7 +508,7 @@ typedef char *(^SFTPAction)(XSftp *);
     RemoteItem *item = self.selection;
     NSAlert *alert = [NSAlert new];
     alert.messageText = XText(@"重命名远程项目", @"Rename remote item");
-    NSTextField *field = [NSTextField textFieldWithString:item.name];
+    NSTextField *field = [XSTCapsuleField fieldWithText:item.name];
     field.frame = NSMakeRect(0, 0, 300, 24);
     alert.accessoryView = field;
     alert.window.initialFirstResponder = field;

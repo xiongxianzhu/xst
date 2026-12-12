@@ -1,3 +1,4 @@
+#import "InterfaceFont.h"
 #import "AppInfo.h"
 #import <QuartzCore/QuartzCore.h>
 #import "XSTWindow.h"
@@ -93,6 +94,7 @@
 }
 static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:title];
+    XStyleMenu(menu);
     [bar addItemWithTitle:title action:NULL keyEquivalent:@""].submenu = menu;
     return menu;
 }
@@ -103,8 +105,10 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
     if (_installedMenu && NSApp.mainMenu == _installedMenu && _menuWorkspace == workspace &&
         [_menuLanguage isEqual:language] && [_menuShortcuts isEqual:shortcuts]) return;
     NSMenu *bar = [NSMenu new];
+    XStyleMenu(bar);
     NSMenuItem *app = [bar addItemWithTitle:@"xst" action:NULL keyEquivalent:@""];
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"xst"];
+    XStyleMenu(menu);
     app.submenu = menu;
     for (NSArray *item in @[
              @[ XText(@"关于 xst", @"About xst"), @"about:", @"" ],
@@ -413,6 +417,7 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
 }
 - (NSMenu *)applicationDockMenu:(NSApplication *)app {
     NSMenu *menu = [NSMenu new];
+    XStyleMenu(menu);
     [menu addItemWithTitle:XText(@"新建窗口", @"New Window") action:@selector(newWindow:) keyEquivalent:@""]
         .target = self;
     [menu addItemWithTitle:XText(@"新建标签页", @"New Tab") action:@selector(dockTab:) keyEquivalent:@""]

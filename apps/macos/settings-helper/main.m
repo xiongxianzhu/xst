@@ -1,3 +1,4 @@
+#import "InterfaceFont.h"
 #import "Shortcuts.h"
 #import "Language.h"
 #import "Settings.h"
@@ -16,8 +17,10 @@
 }
 - (void)installMenus {
     NSMenu *bar = [NSMenu new];
+    XStyleMenu(bar);
     NSMenu * (^group)(NSString *) = ^NSMenu *(NSString *title) {
         NSMenu *m = [[NSMenu alloc] initWithTitle:title];
+        XStyleMenu(m);
         [bar addItemWithTitle:title action:NULL keyEquivalent:@""].submenu = m;
         return m;
     };

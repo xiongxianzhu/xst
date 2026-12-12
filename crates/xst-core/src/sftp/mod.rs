@@ -1,6 +1,7 @@
 //! SFTP v3 over an OpenSSH subsystem. Authentication and host keys are handled by OpenSSH.
 mod cancel;
 mod ffi;
+mod resume;
 use cancel::XSftpCancel;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -77,6 +78,8 @@ fn text(src: &mut &[u8]) -> io::Result<String> {
 struct Attributes {
     kind: u8,
     size: u64,
+    has_size: bool,
+    modified: Option<u32>,
     #[cfg(unix)]
     mode: u32,
 }
@@ -84,6 +87,7 @@ fn attrs(src: &mut &[u8]) -> io::Result<Attributes> {
     let flags = number(src)?;
     let mut a = Attributes::default();
     if flags & 1 != 0 {
+        a.has_size = true;
         a.size = u64::from_be_bytes(take(src, 8)?.try_into().unwrap());
     }
     if flags & 2 != 0 {
@@ -103,7 +107,8 @@ fn attrs(src: &mut &[u8]) -> io::Result<Attributes> {
         };
     }
     if flags & 8 != 0 {
-        take(src, 8)?;
+        number(src)?;
+        a.modified = Some(number(src)?);
     }
     if flags & 0x80000000 != 0 {
         for _ in 0..number(src)? {
@@ -247,10 +252,7 @@ fn publish_exclusive(_: &Path, _: &Path) -> io::Result<()> {
     ))
 }
 
-fn stage_download(
-    local: &Path,
-    transfer: impl FnOnce(&Path, &mut Vec<(PathBuf, bool)>) -> io::Result<()>,
-) -> io::Result<()> {
+fn download_target(local: &Path) -> io::Result<PathBuf> {
     let name = local
         .file_name()
         .ok_or_else(|| invalid("Missing local destination name"))?;
@@ -272,6 +274,15 @@ fn stage_download(
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
+    Ok(target)
+}
+
+fn stage_download(
+    local: &Path,
+    transfer: impl FnOnce(&Path, &mut Vec<(PathBuf, bool)>) -> io::Result<()>,
+) -> io::Result<()> {
+    let target = download_target(local)?;
+    let parent = target.parent().unwrap();
     let token = RandomState::new().hash_one(&target);
     let staging = parent.join(format!(".xst-download-{token:016x}"));
     private_directory(&staging)?;
@@ -339,12 +350,17 @@ impl Response {
         }
     }
 }
+type ProgressCallback = extern "C" fn(*mut std::ffi::c_void, *const u8, usize, u64, u64);
+
 pub struct XSftp {
+    progress: Option<(ProgressCallback, *mut std::ffi::c_void)>,
     transport: XSftpCancel,
     input: ChildStdin,
     output: ChildStdout,
     diagnostics: Receiver<Vec<u8>>,
     sequence: u32,
+    endpoint: String,
+    retry_root: Option<PathBuf>,
 }
 impl Drop for XSftp {
     fn drop(&mut self) {
@@ -352,6 +368,18 @@ impl Drop for XSftp {
     }
 }
 impl XSftp {
+    fn report(&self, path: &str, done: u64, total: Option<u64>) {
+        if let Some((callback, context)) = self.progress {
+            callback(
+                context,
+                path.as_ptr(),
+                path.len(),
+                done,
+                total.unwrap_or(u64::MAX),
+            );
+        }
+    }
+
     fn open(
         host: &str,
         port: u16,
@@ -424,7 +452,9 @@ impl XSftp {
             cmd.arg("-oProxyCommand=/usr/bin/false");
         }
         cmd.args(["-s", "--", host, "sftp"]);
-        Self::start_with_token(cmd, token)
+        let mut client = Self::start_with_token(cmd, token)?;
+        client.endpoint = format!("{host}:{port}:{identity}");
+        Ok(client)
     }
     #[cfg(all(test, target_os = "macos"))]
     fn start(cmd: Command) -> io::Result<Self> {
@@ -453,6 +483,9 @@ impl XSftp {
             output,
             diagnostics,
             sequence: 0,
+            endpoint: String::new(),
+            progress: None,
+            retry_root: resume::cache_root(),
         };
         #[cfg(target_os = "macos")]
         {
@@ -581,6 +614,10 @@ impl XSftp {
     fn upload(&mut self, local: &Path, remote: &str) -> io::Result<()> {
         entry_path(remote)?;
         self.require_absent(remote)?;
+        let meta = fs::symlink_metadata(local)?;
+        if resume::regular(&meta) && meta.modified().is_ok() {
+            return self.send_file(local, remote);
+        }
         // Publish only after CLOSE and all child transfers succeed. If the link
         // drops, a partial tree cannot be mistaken for the requested destination.
         let token = RandomState::new().hash_one((std::process::id(), self.sequence));
@@ -624,6 +661,7 @@ impl XSftp {
             return Err(invalid("Cannot transfer a Windows reparse point"));
         }
         if meta.is_dir() && !meta.is_symlink() {
+            self.report(&local.to_string_lossy(), 0, None);
             self.request(MKDIR, &[remote.as_bytes()], &mode_attrs(0o700))?
                 .ok()?;
             created.push((remote.to_owned(), true));
@@ -654,18 +692,7 @@ impl XSftp {
         flags.extend(mode_attrs(0o600));
         self.with_handle(OPEN, remote, &flags, |c, h| {
             created.push((remote.to_owned(), false));
-            let mut buf = [0; CHUNK];
-            let mut offset = 0u64;
-            loop {
-                let n = input.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                let mut data = offset.to_be_bytes().to_vec();
-                string(&mut data, &buf[..n]);
-                c.request(WRITE, &[h], &data)?.ok()?;
-                offset += n as u64;
-            }
+            c.write_chunks(h, &mut input, &mut 0, meta.len(), &local.to_string_lossy())?;
             #[cfg(unix)]
             c.request(FSETSTAT, &[h], &mode_attrs(meta.permissions().mode()))?
                 .ok()?;
@@ -673,6 +700,12 @@ impl XSftp {
         })
     }
     fn download(&mut self, remote: &str, local: &Path) -> io::Result<()> {
+        entry_path(remote)?;
+        local_name(remote.rsplit('/').next().unwrap_or(""))?;
+        let source = self.stat(remote)?;
+        if source.kind == FILE && source.has_size && source.modified.is_some() {
+            return self.receive_file(remote, &download_target(local)?, source);
+        }
         stage_download(local, |payload, created| {
             self.download_tree(remote, payload, 0, created)
         })
@@ -690,6 +723,7 @@ impl XSftp {
         let attr = self.stat(remote)?;
         match attr.kind {
             DIR => {
+                self.report(remote, 0, None);
                 private_directory(local)?;
                 created.push((local.to_owned(), true));
                 for (name, _) in self.list(remote)? {
@@ -712,21 +746,13 @@ impl XSftp {
                 let mut out = options.open(local)?;
                 created.push((local.to_owned(), false));
                 self.with_handle(OPEN, remote, &[0, 0, 0, 1, 0, 0, 0, 0], |c, h| {
-                    let mut offset = 0u64;
-                    loop {
-                        let mut tail = offset.to_be_bytes().to_vec();
-                        tail.extend((CHUNK as u32).to_be_bytes());
-                        let r = c.request(READ, &[h], &tail)?;
-                        if r.kind == STATUS && r.status()? == 1 {
-                            break;
-                        }
-                        let data = bytes(&mut r.expect(DATA)?)?;
-                        if data.is_empty() || data.len() > CHUNK {
-                            return Err(invalid("Invalid SFTP read length"));
-                        }
-                        out.write_all(data)?;
-                        offset += data.len() as u64;
-                    }
+                    c.read_chunks(
+                        h,
+                        &mut out,
+                        &mut 0,
+                        attr.has_size.then_some(attr.size),
+                        remote,
+                    )?;
                     out.flush()
                 })?;
                 #[cfg(unix)]
@@ -793,6 +819,152 @@ mod tests {
     impl Drop for TestDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn peer(root: &Path, cutoff: usize) -> XSftp {
+        let mut cmd = Command::new(if cfg!(windows) { "python" } else { "python3" });
+        cmd.current_dir(root)
+            .arg("-I")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/sftp_peer.py"))
+            .arg(cutoff.to_string());
+        let mut client = XSftp::start_with_token(cmd, XSftpCancel::default()).unwrap();
+        client.endpoint = root.to_string_lossy().into_owned();
+        client.retry_root = Some(root.join("config"));
+        client
+    }
+
+    #[test]
+    fn remote_move_refuses_overwrite_and_never_transfers_bytes() {
+        let root = TestDir::new();
+        let src = root.0.join("report.txt");
+        let dst = root.0.join("docs/report.txt");
+        fs::create_dir(root.0.join("docs")).unwrap();
+        fs::write(&src, b"original").unwrap();
+        let mut s = peer(&root.0, 0);
+        s.rename("report.txt", "docs/report.txt").unwrap();
+        assert!(!src.exists());
+        fs::write(&src, b"new").unwrap();
+        assert!(s.rename("report.txt", "docs/report.txt").is_err());
+        assert_eq!(fs::read(src).unwrap(), b"new");
+        assert_eq!(fs::read(dst).unwrap(), b"original");
+        assert!(!root.0.join("offsets").exists());
+    }
+
+    #[test]
+    fn transfer_reports_resumed_offsets() {
+        type Samples = Vec<(String, u64, u64)>;
+        extern "C" fn record(
+            ctx: *mut std::ffi::c_void,
+            path: *const u8,
+            len: usize,
+            done: u64,
+            total: u64,
+        ) {
+            // The session borrows both buffers synchronously on the test thread.
+            unsafe {
+                let name = String::from_utf8_lossy(std::slice::from_raw_parts(path, len));
+                (*(ctx as *mut Samples)).push((name.into_owned(), done, total));
+            }
+        }
+        for upload in [true, false] {
+            let root = TestDir::new();
+            let local = root.0.join("local");
+            let remote = root.0.join("remote");
+            let size = CHUNK * 4 + 9;
+            fs::write(if upload { &local } else { &remote }, vec![7; size]).unwrap();
+            let mut samples = Samples::new();
+            for cutoff in [CHUNK * 2, usize::MAX] {
+                samples.clear();
+                let mut s = peer(&root.0, cutoff);
+                s.progress = Some((record, std::ptr::from_mut(&mut samples).cast()));
+                let result = if upload {
+                    s.upload(&local, "remote")
+                } else {
+                    s.download("remote", &local)
+                };
+                assert_eq!(result.is_ok(), cutoff == usize::MAX);
+            }
+            assert!(samples[0].1 > 0);
+            assert_eq!(samples.last().unwrap().1, size as u64);
+            assert!(samples.windows(2).all(|p| p[0].1 <= p[1].1));
+            let name = if upload {
+                local.to_str().unwrap()
+            } else {
+                "remote"
+            };
+            assert!(samples.iter().all(|p| p.0 == name && p.2 == size as u64));
+        }
+    }
+
+    #[test]
+    fn resume_after_disconnect() {
+        for upload in [true, false] {
+            for scenario in ["resume", "corrupt", "changed source", "second disconnect"] {
+                let root = TestDir::new();
+                let local = root.0.join("local");
+                let remote = root.0.join("remote");
+                let (source, target) = if upload {
+                    (&local, &remote)
+                } else {
+                    (&remote, &local)
+                };
+                let mut data = (0..CHUNK * 5 + 17)
+                    .map(|i| (i % 251) as u8)
+                    .collect::<Vec<_>>();
+                fs::write(source, &data).unwrap();
+                let transfer = |cutoff| {
+                    let mut s = peer(&root.0, cutoff);
+                    if upload {
+                        s.upload(&local, "remote")
+                    } else {
+                        s.download("remote", &local)
+                    }
+                };
+                let cut = CHUNK * 3;
+                assert!(transfer(cut).is_err());
+                assert!(!target.exists());
+                if scenario == "corrupt" {
+                    // Corrupt the overlap without changing either file size.
+                    let dir = fs::read_dir(&root.0)
+                        .unwrap()
+                        .flatten()
+                        .find(|e| e.file_name().to_string_lossy().starts_with(".xst-"))
+                        .unwrap();
+                    let mut damaged = data[..cut].to_vec();
+                    damaged[cut - 1] ^= 1;
+                    fs::write(dir.path().join("payload"), damaged).unwrap();
+                }
+                if scenario == "changed source" {
+                    data.push(42);
+                    fs::write(source, &data).unwrap();
+                }
+                if scenario == "second disconnect" {
+                    assert!(transfer(cut + CHUNK).is_err());
+                    assert!(!target.exists());
+                }
+                let log = root.0.join("offsets");
+                fs::write(&log, "").unwrap();
+                transfer(usize::MAX).unwrap();
+                let op = if upload { 6 } else { 5 };
+                let expected = match scenario {
+                    "resume" => cut,
+                    "second disconnect" => cut + CHUNK,
+                    _ => 0,
+                };
+                assert_eq!(
+                    fs::read_to_string(log).unwrap().lines().next().unwrap(),
+                    format!("{op} {expected}")
+                );
+                assert_eq!(fs::read(target).unwrap(), data);
+                assert!(transfer(usize::MAX).is_err());
+                assert!(
+                    fs::read_dir(root.0.join("config/sftp"))
+                        .unwrap()
+                        .next()
+                        .is_none()
+                );
+            }
         }
     }
 

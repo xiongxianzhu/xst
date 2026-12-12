@@ -87,6 +87,43 @@ public static class XstTestWindow {
         return clicked;
     }
     [DllImport("user32")] static extern uint GetDpiForWindow(IntPtr w);
+    [StructLayout(LayoutKind.Sequential)] private struct Sizing {public Point reserved,maxSize,maxPosition,minTrack,maxTrack;}
+    [DllImport("user32",EntryPoint="SendMessageW")] static extern IntPtr ReadSizing(IntPtr w,int msg,IntPtr key,ref Sizing sizing);
+    public static void CheckMinimum(IntPtr w) {
+        var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            var bounds=new Sizing();
+            ReadSizing(w,0x24,IntPtr.Zero,ref bounds);
+            double scale=GetDpiForWindow(w)/96.0;
+            if(bounds.minTrack.X<540*scale-0.5 || bounds.minTrack.Y<320*scale-0.5)
+                throw new InvalidOperationException("终端最小尺寸未按 DPI 缩放");
+        } finally { SetThreadDpiAwarenessContext(previous); }
+    }
+    public static void EditRightPaneTitle(IntPtr w) {
+        var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        Rect r; GetClientRect(w,out r);
+        SetThreadDpiAwarenessContext(previous);
+        double scale=GetDpiForWindow(w)/96.0;
+        var pos=(IntPtr)((int)(r.Right*.75+5*scale)+((int)Math.Round(41*scale)<<16));
+        SendMessage(w,0x201,(IntPtr)1,pos);
+        SendMessage(w,0x202,IntPtr.Zero,pos);
+        SendMessage(w,0x203,(IntPtr)1,pos);
+        SendMessage(w,0x202,IntPtr.Zero,pos);
+    }
+    public static void DragPane(IntPtr w,double sx,double sy,double tx,double ty,bool cancel=false) {
+        var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        Rect r; GetClientRect(w,out r);
+        SetThreadDpiAwarenessContext(previous);
+        double scale=GetDpiForWindow(w)/96.0;
+        int bar=(int)Math.Round(36*scale);
+        int y=bar+(int)((r.Bottom-bar)*sy+scale*(sy>0?15:5));
+        int start=(int)(r.Right*sx)+(y<<16);
+        int end=(int)(r.Right*tx)+((bar+(int)((r.Bottom-bar)*ty))<<16);
+        SendMessage(w,0x201,(IntPtr)1,(IntPtr)start);
+        SendMessage(w,0x200,(IntPtr)1,(IntPtr)end);
+        if(cancel) SendMessage(w,0x1f,IntPtr.Zero,IntPtr.Zero);
+        SendMessage(w,0x202,IntPtr.Zero,(IntPtr)end);
+    }
     public static void DragMiddle(IntPtr w,bool stacked,int barHeight) {
         var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
         Rect r; GetClientRect(w,out r);
@@ -117,6 +154,10 @@ New-Item -ItemType Directory -Path $runDir | Out-Null
 $testRoot=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $testOut=(Resolve-Path $OutputDirectory).Path
 try {
+    cl.exe /nologo /utf-8 /std:c++20 /EHsc /MD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 "$testRoot/apps/windows/tests/updates_test.cpp" "$testOut/updates.obj" "/Fo$testOut\" "/Fe$testOut/update-tests.exe" /link windowsapp.lib shell32.lib ole32.lib
+    if ($LASTEXITCODE) { throw '更新测试构建失败' }
+    & "$testOut/update-tests.exe" $runDir
+    if ($LASTEXITCODE) { throw '更新包选择或校验测试失败' }
     cl.exe /nologo /utf-8 /std:c++20 /EHsc /MD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 "/I$testRoot/crates/xst-core/include" "$testRoot/apps/windows/tests/remote_hosts_test.cpp" "$testRoot/apps/windows/remote.cpp" "/Fo$testOut\" "/Fe$testOut/remote-tests.exe" /link "$testRoot/target/release/xst_core.lib" comctl32.lib uxtheme.lib dwmapi.lib gdi32.lib ole32.lib shell32.lib user32.lib advapi32.lib userenv.lib ws2_32.lib bcrypt.lib ntdll.lib uuid.lib
     if ($LASTEXITCODE) { throw 'Windows 远程主机测试构建失败' }
     & "$testOut/remote-tests.exe" (Join-Path $runDir 'remote-test')
@@ -186,6 +227,34 @@ try {
     if (!$ready -or !($defaultFlags -band 2) -or $defaultAlpha -ne 242) {
         throw "未配置窗口透明度时应为 95% (hwnd=$handle, flags=$defaultFlags, alpha=$defaultAlpha)"
     }
+    [XstTestWindow]::CheckMinimum($handle)
+    # QuitApp opens a modal window. Post the command so the test can dismiss it.
+    foreach ($key in 27,13) {
+        [XstTestWindow]::PostMessage($handle,0x111,[IntPtr]135,[IntPtr]::Zero) | Out-Null
+        for ($i=0;$i -lt 50;$i++) {
+            $quit=[XstTestWindow]::Find($app.Id,'#32770')
+            if ($quit.ToInt64() -and [XstTestWindow]::GetDlgItem($quit,4103).ToInt64()) { break }
+            Start-Sleep -Milliseconds 50
+        }
+        if ($i -eq 50) {throw '未打开应用主题退出确认框'}
+        [XstTestWindow]::KeyInEditor($quit,$key)
+        for ($i=0;$i -lt 50 -and [XstTestWindow]::GetDlgItem($quit,4103).ToInt64();$i++) {
+            Start-Sleep -Milliseconds 50
+        }
+        if ($i -eq 50 -or $app.HasExited -or [XstTestWindow]::Find($app.Id) -ne $handle) {
+            throw "退出确认框未安全取消，键码 $key"
+        }
+    }
+    function Wait-TrayIcon([bool]$expected) {
+        for ($i=0;$i -lt 50;$i++) {
+            $hostWindow=[XstTestWindow]::Find($app.Id,'xst-tray')
+            $shown=$hostWindow.ToInt64() -ne 0 -and [XstTestWindow]::HasTrayIcon($hostWindow)
+            if ($shown -eq $expected) { return }
+            Start-Sleep -Milliseconds 100
+        }
+        throw "托盘显示状态未变为 $expected"
+    }
+    Wait-TrayIcon $true
     Add-Type -AssemblyName @('UIAutomationClient','UIAutomationTypes')
     [XstTestWindow]::ShowWindow($handle,5) | Out-Null
     $terminalUi=[Windows.Automation.AutomationElement]::FromHandle($handle)
@@ -281,6 +350,24 @@ try {
     $option=Find-Setting $settings '深色' ([Windows.Automation.ControlType]::ListItem)
     $option.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
     $opacity=Find-Setting $settings '窗口不透明度' ([Windows.Automation.ControlType]::Slider)
+    $trayCondition=[Windows.Automation.AndCondition]::new(
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'显示托盘图标'),
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::IsTogglePatternAvailableProperty,$true))
+    $trayToggle=$settings.FindFirst([Windows.Automation.TreeScope]::Descendants,$trayCondition)
+    if (!$trayToggle) { throw '未找到托盘图标开关' }
+    $togglePattern=$trayToggle.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+    $togglePattern.Toggle()
+    Wait-TrayIcon $false
+    $behavior=Find-Setting $settings '关闭终端窗口时' ([Windows.Automation.ControlType]::ComboBox)
+    $behavior.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+    (Find-Setting $settings '最小化到托盘' ([Windows.Automation.ControlType]::ListItem)).GetCurrentPattern($selection).Select()
+    Wait-TrayIcon $true
+    if ($trayToggle.Current.IsEnabled -or $togglePattern.Current.ToggleState -ne [Windows.Automation.ToggleState]::On) {
+        throw '最小化到托盘时未强制开启托盘图标'
+    }
+    $behavior.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+    (Find-Setting $settings '直接关闭' ([Windows.Automation.ControlType]::ListItem)).GetCurrentPattern($selection).Select()
+    if (!$trayToggle.Current.IsEnabled) { throw '切回直接关闭后未解锁托盘开关' }
     $range=$opacity.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
     $range.SetValue(65)
     [uint32]$color=0; [byte]$alpha=0; [uint32]$flags=0
@@ -300,7 +387,7 @@ try {
     $reset=Find-Setting $settings '恢复默认快捷键' ([Windows.Automation.ControlType]::Button)
     $reset.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     for ($i=0;$i -lt 50;$i++) {
-        if ((Get-Content -Raw (Join-Path $runDir 'settings.ini')) -match '(?m)^key.tab=Ctrl\+Shift\+T\r?$') { break }
+        if ((Get-Content -Raw (Join-Path $runDir 'settings.ini')) -match '(?m)^key\.tab=Ctrl\+T\r?$') { break }
         Start-Sleep -Milliseconds 50
     }
     if ($i -eq 50) { throw '快捷键默认值未恢复' }
@@ -416,6 +503,35 @@ try {
     if ((Record-Shell 'previous-pane')[0] -ne $first[0]) { throw '上一个分屏未恢复原 shell 焦点' }
     Invoke-Action 28
     if ((Record-Shell 'next-pane')[0] -ne $right[0]) { throw '下一个分屏未恢复右侧 shell 焦点' }
+    function Set-TestPaneTitle([string]$value,[int]$key) {
+        [XstTestWindow]::EditRightPaneTitle($handle)
+        $edit=Find-Setting $terminalUi '分屏标题' ([Windows.Automation.ControlType]::Edit)
+        $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($value)
+        [XstTestWindow]::KeyInEditor($handle,$key)
+        Start-Sleep -Milliseconds 150
+    }
+    Set-TestPaneTitle '编译 · Build' 0x0D
+    Set-TestPaneTitle '不应保存' 0x1B
+    function Assert-PaneOrder([string]$split,[int]$active) {
+        Invoke-Action 11
+        $lines=Get-Content (Join-Path $runDir 'layout.txt')
+        $leaves=@($lines | Where-Object { $_ -match '^pane ' })
+        if($lines[1] -notlike "$split *" -or $leaves[$active] -notmatch '^pane 1 '){
+            throw "拖动后的方向或活动分屏错误 $lines"
+        }
+    }
+    [XstTestWindow]::DragPane($handle,.75,0,.25,.5,$true)
+    Assert-PaneOrder 'right' 1
+    [XstTestWindow]::DragPane($handle,.75,0,.25,.5)
+    Assert-PaneOrder 'right' 0
+    if ((Get-Content -Encoding utf8 (Join-Path $runDir 'layout.txt'))[2] -ne 'title "编译 · Build"') {
+        throw '双击编辑、取消或交换分屏时未保留标题'
+    }
+    if ((Record-Shell 'swapped-pane')[0] -ne $right[0]) { throw '换位后未保留原 shell' }
+    [XstTestWindow]::DragPane($handle,.25,0,.75,.1)
+    Assert-PaneOrder 'down' 0
+    [XstTestWindow]::DragPane($handle,.5,0,.92,.75)
+    Assert-PaneOrder 'right' 1
     [XstTestWindow]::DragMiddle($handle,$false,36)
     $resized=Record-Shell 'resized'
     if ($resized[0] -ne $right[0] -or [int]$resized[1] -le [int]$right[1]) { throw '拖动分隔条后 PTY 尺寸错误' }
@@ -431,6 +547,11 @@ try {
     if ($i -eq 20) { throw '终端未收到当前目录更新' }
     Invoke-Action 3
     $bottom=Record-Shell 'bottom'
+    [XstTestWindow]::DragPane($handle,.67,.5,.16,.5)
+    Assert-PaneOrder 'right' 0
+    [XstTestWindow]::DragPane($handle,.16,0,.67,.75)
+    Assert-PaneOrder 'right' 2
+    if ((Record-Shell 'nested-swap')[0] -ne $bottom[0]) { throw '嵌套换位后输入未回到原 shell' }
     Send-Command "[IO.File]::WriteAllText((Join-Path (Get-Location) 'before-save'), 'ok')"
     $null = Record-Shell 'changed-dir'
     if (!(Test-Path -LiteralPath (Join-Path $savedDirectory 'before-save'))) { throw '保存前 shell 未进入测试目录' }
@@ -482,7 +603,7 @@ try {
     Invoke-Action 5
     Invoke-Action 1
     $tab=Record-Shell 'tab'
-    Invoke-Action 26 # Alt+9 selects the last tab
+    Invoke-Action 26 # Ctrl+9 selects the last tab
     if ((Record-Shell 'right-neighbor')[0] -ne $third[0]) { throw '新建标签未插入当前标签右侧' }
     Invoke-Action 5
     if ((Record-Shell 'switched')[0] -ne $bottom[0]) { throw '标签切换后的输入目标错误' }
@@ -560,6 +681,7 @@ try {
                 throw '最后一个窗口未进入托盘'
             }
             [XstTestWindow]::SendMessage($tray,0x8009,[IntPtr]::Zero,[IntPtr]0x400) | Out-Null
+            Wait-TrayIcon $true
             if (![XstTestWindow]::IsWindowVisible($handle) -or
                 [XstTestWindow]::Find($app.Id,'xst-terminal',$handle.ToInt64()).ToInt64() -or
                 (Record-Shell "tray-after-$cycle")[0] -ne $beforeTray[0]) {

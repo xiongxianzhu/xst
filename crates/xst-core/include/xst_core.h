@@ -29,6 +29,11 @@ XSftp *xst_sftp_open_auth(const char *host, uint16_t port, const char *identity,
                           const char *password_ref, const XSftpCancel *token, char **error);
 XSftp *xst_sftp_open_cancellable(const char *host, uint16_t port, const char *identity_file,
                                 const char *control_path, const XSftpCancel *, char **error);
+// Called synchronously on the transfer thread. UTF-8 source path is borrowed
+// for this call only. Counts refer to this file, including any resumed prefix.
+// UINT64_MAX means a directory or unknown size. Pass NULL to clear.
+typedef void (*XSftpProgress)(void *, const uint8_t *, size_t, uint64_t, uint64_t);
+void xst_sftp_set_progress(XSftp *, XSftpProgress, void *);
 void xst_sftp_close(XSftp *);
 void xst_sftp_free_string(char *);
 char *xst_sftp_realpath(XSftp *, const char *path, char **resolved);

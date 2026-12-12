@@ -1,3 +1,5 @@
+#import "InterfaceFont.h"
+#import "CapsuleField.h"
 #import "RemoteHostsView.h"
 #import "Language.h"
 
@@ -59,7 +61,7 @@
         open.identifier = identifier;
         open.bordered = NO;
         open.alignment = NSTextAlignmentLeft;
-        open.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+        open.font = XInterfaceFont(13, NSFontWeightSemibold);
         open.contentTintColor = NSColor.controlAccentColor;
         open.cell.lineBreakMode = NSLineBreakByTruncatingTail;
         open.toolTip = address;
@@ -164,7 +166,7 @@
         [form addSubview:label];
         id value = profile[key];
         NSString *text = [value isKindOfClass:NSNumber.class] ? ([value integerValue] ? [value stringValue] : @"") : value;
-        NSTextField *field = [NSTextField textFieldWithString:text ?: @""];
+        NSTextField *field = [XSTCapsuleField fieldWithText:text ?: @""];
         BOOL identity = [key isEqual:@"identityFile"];
         field.frame = NSMakeRect(95, y, identity ? 280 : 314, 24);
         field.placeholderString = rows[i][2];
@@ -184,7 +186,7 @@
     _fields = fields;
     _validation = [NSTextField wrappingLabelWithString:@""];
     _validation.textColor = NSColor.systemRedColor;
-    _validation.font = [NSFont systemFontOfSize:11];
+    _validation.font = XInterfaceFont(11, NSFontWeightRegular);
     _validation.frame = NSMakeRect(0, 0, 410, 41);
     [form addSubview:_validation];
     _editor.accessoryView = form;

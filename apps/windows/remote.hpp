@@ -29,6 +29,8 @@ struct FileListEntry {
 };
 struct RemoteFileSurface {
     std::function<void(const std::wstring &, const std::vector<std::wstring> &)> uploadDrop;
+    std::function<void(const std::string &, const std::string &)> moveDrop;
+    virtual void setProgress(const std::wstring &path, bool uploading, uint64_t done, uint64_t total) = 0;
     using ExportReady = std::function<void(bool)>;
     std::function<void(const std::string &, const std::wstring &, ExportReady)> downloadDrop;
     virtual ~RemoteFileSurface() = default;

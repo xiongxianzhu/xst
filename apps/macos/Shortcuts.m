@@ -42,12 +42,15 @@ NSArray<NSArray *> *XShortcutCommands(void) {
         @[ XText(@"粘贴", @"Paste"), @"paste:", @"v", cmd ],
         @[ XText(@"设置", @"Settings"), @"settings:", @",", cmd ],
         @[ XText(@"新建窗口", @"New Window"), @"newWindow:", @"n", cmd ],
+        @[ XText(@"保存当前布局", @"Save Current Layout"), @"saveLayout:", @"s", @(NSEventModifierFlagCommand | NSEventModifierFlagShift) ],
+        @[ XText(@"恢复已存布局", @"Restore Saved Layout"), @"restoreLayout:", @"o", @(NSEventModifierFlagCommand | NSEventModifierFlagShift) ],
         @[ XText(@"最小化", @"Minimize"), @"performMiniaturize:", @"m", cmd ],
         @[ XText(@"退出 xst", @"Quit xst"), @"terminate:", @"q", cmd ]
     ] arrayByAddingObjectsFromArray:XSessionCommands()] arrayByAddingObjectsFromArray:XTabJumpCommands()];
 }
 NSDictionary *XBinding(NSArray *command, NSDictionary *overrides) {
     if (!overrides[command[1]] && ([command[1] isEqual:@"copy:"] || [command[1] isEqual:@"paste:"] ||
+                                   [command[1] isEqual:@"saveLayout:"] || [command[1] isEqual:@"restoreLayout:"] ||
                                    [command[1] hasPrefix:@"find"] || [command[1] hasSuffix:@"Font:"] || [command[1] hasPrefix:@"gotoTab"])) {
         // An older user configuration may already own Cmd+C or Cmd+V.
         for (id b in overrides.allValues)

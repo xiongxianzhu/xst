@@ -524,6 +524,11 @@ static void searchPanelTest(Config *cfg) {
         NSTextField *counter = [ws valueForKey:@"matchCount"];
         NSView *bar = [ws valueForKey:@"searchBar"];
         [ws layoutSubtreeIfNeeded];
+        NSBox *well = [ws valueForKey:@"searchWell"];
+        NSRect inner = [well convertRect:well.bounds toView:bar];
+        check([(NSBox *)bar cornerRadius] == 18 && well.cornerRadius == 14 &&
+              fabs(NSMinX(inner) - 4) < 1 && fabs(NSHeight(inner) - 28) < 1,
+              @"搜索栏内外圆角同心，输入区内缩四点");
         check(field.focusRingType == NSFocusRingTypeNone, @"搜索输入框聚焦时关闭系统粗边框");
         check(!win.attachedSheet && field.currentEditor == win.firstResponder && first.cols == cols && first.rows == rows &&
               NSContainsRect(ws.bounds, bar.frame) && NSMaxX(bar.frame) >= NSMaxX(ws.bounds)-6 &&
@@ -749,6 +754,15 @@ static void paneContextMenuTest(void) {
     [win close];
     [NSFileManager.defaultManager removeItemAtURL:dir error:nil];
 }
+static void dragPaneTo(Terminal *source, Terminal *target, CGFloat x, CGFloat y) {
+    NSWindow *win = source.window;
+    NSPoint start = [source convertPoint:NSMakePoint(NSMidX(source.bounds), NSMaxY(source.bounds) - 6) toView:nil];
+    NSPoint end = [target convertPoint:NSMakePoint(NSWidth(target.bounds) * x, NSHeight(target.bounds) * y) toView:nil];
+    tabMouse(win, NSEventTypeLeftMouseDown, start, 1);
+    tabMouse(win, NSEventTypeLeftMouseDragged, end, 1);
+    tabMouse(win, NSEventTypeLeftMouseUp, end, 1);
+    check(win.firstResponder == source, @"拖动后焦点跟随原会话");
+}
 static void workspaceTest(Config *cfg) {
     TabHoverTestWindow *win = [[TabHoverTestWindow alloc] initWithContentRect:NSMakeRect(0, 0, 840, 500)
                                                 styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable
@@ -814,11 +828,35 @@ static void workspaceTest(Config *cfg) {
           @"左右分屏继承当前目录");
     [rightPane.session send:[@"cd /\r" dataUsingEncoding:NSUTF8StringEncoding]];
     check(waitFor(5, ^BOOL { return [rightPane.session.workingDirectory isEqual:@"/"]; }), @"右侧分屏独立切换目录");
+    NSPoint grip = [rightPane convertPoint:NSMakePoint(NSMidX(rightPane.bounds), NSHeight(rightPane.bounds)-6) toView:nil];
+    tabMouse(win, NSEventTypeLeftMouseDown, grip, 2);
+    tabMouse(win, NSEventTypeLeftMouseUp, grip, 2);
+    NSTextField *paneField = [ws valueForKey:@"paneTitleField"];
+    NSTextView *paneEditor = (NSTextView *)paneField.currentEditor;
+    check(paneEditor != nil, @"双击顶部手柄原位编辑分屏标题");
+    [paneEditor insertText:@"编译 · Build" replacementRange:NSMakeRange(NSNotFound, 0)];
+    [paneEditor doCommandBySelector:@selector(insertNewline:)];
+    check([rightPane.paneTitle isEqual:@"编译 · Build"] && win.firstResponder == rightPane, @"保存标题后回到原终端");
+    dragPaneTo(rightPane, first, .5, .5);
+    check(rightPane.superview.subviews.firstObject == rightPane, @"拖到中央交换分屏");
+    dragPaneTo(rightPane, first, .5, .9);
+    check(!((NSSplitView *)rightPane.superview).vertical && rightPane.superview.subviews.firstObject == rightPane,
+          @"拖到上边缘改成上下分屏");
+    dragPaneTo(rightPane, first, .9, .5);
+    check(((NSSplitView *)rightPane.superview).vertical && rightPane.superview.subviews.lastObject == rightPane,
+          @"拖到右边缘恢复左右分屏");
+    verifyShellInput(win);
     shortcut(menu, win, @"D", NSEventModifierFlagCommand | NSEventModifierFlagShift, 2);
     Terminal *bottom = (Terminal *)win.firstResponder;
     check(waitFor(3, ^BOOL { return [bottom.session.workingDirectory isEqual:@"/"]; }),
           @"嵌套分屏从活动分屏继承最新目录");
     check(bottom != rightPane && rightPane != first, @"保存前已建立嵌套布局");
+    dragPaneTo(bottom, first, .5, .5);
+    check(bottom.superview.subviews.firstObject == bottom && first.superview == rightPane.superview,
+          @"跨层换位保留嵌套结构");
+    dragPaneTo(bottom, first, .5, .5);
+    check(bottom.superview == rightPane.superview && bottom.superview.subviews.lastObject == bottom,
+          @"交换后仍能拖回原位置");
     [ws saveLayout:nil];
     [ws restoreLayout:nil];
     Terminal *restored = (Terminal *)win.firstResponder;
@@ -827,6 +865,7 @@ static void workspaceTest(Config *cfg) {
     check(restored != bottom && [outer isKindOfClass:NSSplitView.class] && outer.vertical &&
           !inner.vertical && inner.subviews.lastObject == restored, @"恢复嵌套布局和活动分屏");
     Terminal *restoredLeft = outer.subviews.firstObject;
+    check([((Terminal *)inner.subviews.firstObject).paneTitle isEqual:@"编译 · Build"], @"恢复独立的分屏标题");
     check(waitFor(4, ^BOOL {
         return [restoredLeft.session.workingDirectory isEqual:first.session.workingDirectory] &&
                [restored.session.shell isEqual:bottom.session.shell];

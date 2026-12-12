@@ -23,41 +23,48 @@ inline std::string utf8(const std::wstring &s) {
         WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), result.data(), size, nullptr, nullptr);
     return result;
 }
-enum Action { Window, Tab, Horizontal, Vertical, Close, Next, Copy, Paste, Settings, Rename, FindOutput, SaveLayout, RestoreLayout, RemoteHosts, RemoteFiles, SplitLeft, SplitUp, PreviousTab, FirstTab, LastTab = FirstTab + 8, PreviousPane, NextPane, LargerFont, SmallerFont, ActionCount };
+enum Action { Window, Tab, Horizontal, Vertical, Close, Next, Copy, Paste, Settings, Rename, FindOutput, SaveLayout, RestoreLayout, RemoteHosts, RemoteFiles, SplitLeft, SplitUp, PreviousTab, FirstTab, LastTab = FirstTab + 8, PreviousPane, NextPane, LargerFont, SmallerFont, CloseTab, NextMatch, PreviousMatch, MinimizeWindow, QuitApp, RenamePane, ActionCount };
 struct Binding {
     const wchar_t *id, *label, *key;
+    const wchar_t *legacy = nullptr;
 };
-static const Binding actions[] = {{L"window", L"新建窗口", L"Ctrl+Shift+N"},
-                                  {L"tab", L"新建标签", L"Ctrl+Shift+T"},
-                                  {L"horizontal", L"左右分屏", L"Ctrl+Shift+D"},
-                                  {L"vertical", L"上下分屏", L"Ctrl+Shift+E"},
-                                  {L"close", L"关闭面板", L"Ctrl+Shift+W"},
-                                  {L"next", L"下一个标签", L"Ctrl+Tab"},
-                                  {L"copy", L"复制", L"Ctrl+Shift+C"},
-                                  {L"paste", L"粘贴", L"Ctrl+Shift+V"},
+static const Binding actions[] = {{L"window", L"新建窗口", L"Ctrl+N", L"Ctrl+Shift+N"},
+                                  {L"tab", L"新建标签页", L"Ctrl+T", L"Ctrl+Shift+T"},
+                                  {L"horizontal", L"左右分屏", L"Ctrl+D", L"Ctrl+Shift+D"},
+                                  {L"vertical", L"上下分屏", L"Ctrl+Shift+D", L"Ctrl+Shift+E"},
+                                  {L"close", L"关闭当前分屏", L"Ctrl+W", L"Ctrl+Shift+W"},
+                                  {L"next", L"下一个标签", L"Ctrl+Alt+]", L"Ctrl+Tab"},
+                                  {L"copy", L"复制", L"Ctrl+C", L"Ctrl+Shift+C"},
+                                  {L"paste", L"粘贴", L"Ctrl+V", L"Ctrl+Shift+V"},
                                   {L"settings", L"设置", L"Ctrl+,"},
-                                  {L"rename", L"标签改名", L"F2"},
-                                  {L"find", L"搜索历史输出", L"Ctrl+Shift+F"},
+                                  {L"rename", L"标签改名", L"Ctrl+Shift+R", L"F2"},
+                                  {L"find", L"搜索历史输出", L"Ctrl+F", L"Ctrl+Shift+F"},
                                   {L"save-layout", L"保存当前布局", L"Ctrl+Shift+S"},
                                   {L"restore-layout", L"恢复已存布局", L"Ctrl+Shift+O"},
                                   {L"remote-hosts", L"远程主机", L""},
                                   {L"remote-files", L"远程文件", L""},
                                   {L"split-left", L"向左分屏", L""},
                                   {L"split-up", L"向上分屏", L""},
-                                  {L"previous", L"上一个标签", L"Ctrl+Shift+Tab"},
-                                  {L"tab-1", L"第 1 个标签", L"Alt+1"},
-                                  {L"tab-2", L"第 2 个标签", L"Alt+2"},
-                                  {L"tab-3", L"第 3 个标签", L"Alt+3"},
-                                  {L"tab-4", L"第 4 个标签", L"Alt+4"},
-                                  {L"tab-5", L"第 5 个标签", L"Alt+5"},
-                                  {L"tab-6", L"第 6 个标签", L"Alt+6"},
-                                  {L"tab-7", L"第 7 个标签", L"Alt+7"},
-                                  {L"tab-8", L"第 8 个标签", L"Alt+8"},
-                                  {L"tab-9", L"最后一个标签", L"Alt+9"},
-                                  {L"previous-pane", L"上一个分屏", L"Ctrl+Shift+["},
-                                  {L"next-pane", L"下一个分屏", L"Ctrl+Shift+]"},
+                                  {L"previous", L"上一个标签", L"Ctrl+Alt+[", L"Ctrl+Shift+Tab"},
+                                  {L"tab-1", L"第 1 个标签", L"Ctrl+1", L"Alt+1"},
+                                  {L"tab-2", L"第 2 个标签", L"Ctrl+2", L"Alt+2"},
+                                  {L"tab-3", L"第 3 个标签", L"Ctrl+3", L"Alt+3"},
+                                  {L"tab-4", L"第 4 个标签", L"Ctrl+4", L"Alt+4"},
+                                  {L"tab-5", L"第 5 个标签", L"Ctrl+5", L"Alt+5"},
+                                  {L"tab-6", L"第 6 个标签", L"Ctrl+6", L"Alt+6"},
+                                  {L"tab-7", L"第 7 个标签", L"Ctrl+7", L"Alt+7"},
+                                  {L"tab-8", L"第 8 个标签", L"Ctrl+8", L"Alt+8"},
+                                  {L"tab-9", L"最后一个标签", L"Ctrl+9", L"Alt+9"},
+                                  {L"previous-pane", L"上一个分屏", L"Ctrl+[", L"Ctrl+Shift+["},
+                                  {L"next-pane", L"下一个分屏", L"Ctrl+]", L"Ctrl+Shift+]"},
                                   {L"larger-font", L"放大字号", L"Ctrl++"},
-                                  {L"smaller-font", L"缩小字号", L"Ctrl+-"}};
+                                  {L"smaller-font", L"缩小字号", L"Ctrl+-"},
+                                  {L"close-tab", L"关闭当前标签页", L"Ctrl+Shift+W"},
+                                  {L"find-next", L"下一个匹配项", L"Ctrl+G"},
+                                  {L"find-previous", L"上一个匹配项", L"Ctrl+Shift+G"},
+                                  {L"minimize", L"最小化", L"Ctrl+M"},
+                                  {L"quit", L"退出 xst", L"Ctrl+Q"},
+                                  {L"rename-pane", L"设置分屏标题", L""}};
 static_assert(sizeof(actions) / sizeof(actions[0]) == ActionCount);
 enum class OptionGroup { Appearance, Palette, Terminal, Shortcuts };
 struct Option {
@@ -78,6 +85,7 @@ inline std::vector<Option> options() {
                                  {L"cursor-blink", L"光标闪烁", L"true"},
                                  {L"cursor", L"光标（bar / underline / block）", L"bar"},
                                  {L"close-behavior", L"关闭终端窗口时", L"close"},
+                                 {L"tray-icon", L"显示托盘图标", L"true"},
                                  {L"opacity", L"不透明度（20–100%）", L"95"},
                                  {L"image", L"背景图片路径", L""},
                                  {L"dark-background", L"背景", L"#1E1E2E", OptionGroup::Palette},
@@ -97,6 +105,11 @@ inline std::vector<Option> options() {
     return items;
 }
 using Values = std::map<std::wstring, std::wstring>;
+inline void normalizeTraySettings(Values &v) {
+    if (v.at(L"close-behavior") != L"tray") v[L"close-behavior"] = L"close";
+    if (v.at(L"close-behavior") == L"tray" || v.at(L"tray-icon") != L"false")
+        v[L"tray-icon"] = L"true";
+}
 inline std::filesystem::path settingsPath() {
     if (auto dir = _wgetenv(L"XST_CONFIG_DIR"); dir && *dir)
         return std::filesystem::path(dir) / L"settings.ini";
@@ -111,6 +124,7 @@ inline Values loadSettings() {
     Values v;
     for (const auto &o : options())
         v[o.key] = o.value;
+    bool aligned=false;
     std::set<std::wstring> configured;
     std::ifstream f(settingsPath(), std::ios::binary);
     for (std::string line; std::getline(f, line);) {
@@ -120,20 +134,32 @@ inline Values loadSettings() {
         if (pos == line.npos)
             continue;
         auto name = wide(line.data(), int(pos));
+        if (name==L"shortcut-layout") aligned=line.substr(pos+1)=="2";
         if (v.count(name)) {
             v[name] = wide(line.data() + pos + 1, int(line.size() - pos - 1));
             if (name.rfind(L"key.", 0) == 0) configured.insert(name);
         }
     }
+    normalizeTraySettings(v);
     if (v[L"appearance"] != L"light") v[L"appearance"] = L"dark";
     if (v[L"appIcon"] != L"classic")
         v[L"appIcon"] = L"cursor-cat";
-    // Keep bindings chosen before these actions existed.
-    for (int i = FindOutput; i < ActionCount; ++i) {
-        auto key = std::wstring(L"key.") + actions[i].id;
-        if (!configured.count(key) && std::any_of(configured.begin(), configured.end(),
-            [&](const auto &old) { return !_wcsicmp(v[old].c_str(), v[key].c_str()); }))
-            v[key].clear();
+    // Old files persisted the defaults too. Reserve explicit overrides first,
+    // then assign free defaults in order (Ctrl+Shift+D changed direction).
+    for (const auto &a : actions) {
+        auto key = std::wstring(L"key.") + a.id;
+        if (!aligned && a.legacy && !_wcsicmp(v[key].c_str(), a.legacy))
+            configured.erase(key);
+    }
+    auto available = [&](const wchar_t *binding) {
+        return binding && *binding && std::none_of(configured.begin(), configured.end(),
+            [&](const auto &name) { return !_wcsicmp(v[name].c_str(), binding); });
+    };
+    for (const auto &a : actions) {
+        auto key = std::wstring(L"key.") + a.id;
+        if (configured.count(key)) continue;
+        v[key] = available(a.key) ? a.key : available(a.legacy) ? a.legacy : L"";
+        configured.insert(key);
     }
     return v;
 }
@@ -155,10 +181,21 @@ inline bool writeAtomic(const std::filesystem::path &path, const std::string &by
 }
 inline bool saveSettings(const Values &v) {
     std::ostringstream stream;
+    stream << "shortcut-layout=2\n";
     for (const auto &[name, value] : v)
         stream << utf8(name) << '=' << utf8(value) << '\n';
     return writeAtomic(settingsPath(), stream.str());
 }
+// Some IMEs return VK_PROCESSKEY again instead of the original punctuation.
+// Use the active keyboard layout, not a hard-coded US physical key position.
+inline bool imeComma(UINT original, LPARAM keyData) {
+    if (original == VK_OEM_COMMA) return true;
+    if (original && original != VK_PROCESSKEY) return false;
+    UINT scan = (keyData >> 16) & 0xff;
+    if (keyData & (1L << 24)) scan |= 0xe000;
+    return scan && MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, GetKeyboardLayout(0)) == VK_OEM_COMMA;
+}
+
 inline std::wstring keyName(WPARAM vk) {
     std::wstring name;
     if (GetKeyState(VK_CONTROL) < 0)
@@ -181,6 +218,20 @@ inline std::wstring keyName(WPARAM vk) {
     if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9'))
         return name + wchar_t(vk);
     return {};
+}
+
+inline int shortcutAction(const Values &values, const std::wstring &name, bool hasSelection) {
+    if (name.empty()) return -1;
+    for (int i = 0; i < ActionCount; ++i) {
+        if (_wcsicmp(name.c_str(),values.at(std::wstring(L"key.") + actions[i].id).c_str())) continue;
+        // Preserve the shell's interrupt even when Ctrl+C is the copy shortcut.
+        if (i==Copy && name==L"Ctrl+C" && !hasSelection) return -1;
+        return i;
+    }
+    if ((name==L"Ctrl+=" || name==L"Ctrl+Shift+=") &&
+        !_wcsicmp(values.at(L"key.larger-font").c_str(),actions[LargerFont].key)) return LargerFont;
+    if (name==actions[Paste].legacy && !_wcsicmp(values.at(L"key.paste").c_str(),actions[Paste].key)) return Paste;
+    return -1;
 }
 
 inline std::wstring settingProblem(const std::wstring &key, const std::wstring &value) {
@@ -216,7 +267,7 @@ inline bool validShortcuts(const Values &values) {
     std::set<std::wstring> assigned;
     for (int i = 0; i < ActionCount; ++i) {
         auto value = values.at(std::wstring(L"key.") + actions[i].id);
-        if (value.empty() && i >= FindOutput) continue;
+        if (value.empty()) continue;
         std::transform(value.begin(), value.end(), value.begin(),
                        [](wchar_t c) { return wchar_t(towupper(c)); });
         if (!assigned.insert(value).second)

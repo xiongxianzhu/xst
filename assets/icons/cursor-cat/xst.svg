@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 256 256" role="img" aria-labelledby="title">
   <title id="title">xst · 光标猫</title>
   <defs>
     <linearGradient id="fur" gradientUnits="userSpaceOnUse" x1="176" y1="45" x2="87" y2="211">
@@ -38,9 +38,9 @@
       Q180.2 131.1 175.7 134.2 Q173.8 135.4 171.8 134 Q168 131.3 165.8 128.7 Q165.4 128 165.8 127.2 Z"/>
   </defs>
   <g transform="translate(-11 -3) scale(1.09)">
-    <use href="#head" fill="url(#fur)"/>
-    <use href="#head" fill="url(#sunlight)"/>
-    <use href="#head" fill="url(#ice)"/>
+    <use xlink:href="#head" fill="url(#fur)"/>
+    <use xlink:href="#head" fill="url(#sunlight)"/>
+    <use xlink:href="#head" fill="url(#ice)"/>
     <path d="M129 103 Q130.7 100.3 133.5 102 L149.1 110.8
       Q153.1 113.1 149.4 115.9 L133.8 127 Q131.2 128.7 129.4 126
       L128.3 124.2 Q127.1 122.3 129.2 120.8 L139.7 113.7

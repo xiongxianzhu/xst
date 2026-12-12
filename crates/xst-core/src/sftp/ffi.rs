@@ -104,6 +104,16 @@ extern "C" fn xst_sftp_open_auth(
     client
 }
 #[unsafe(no_mangle)]
+extern "C" fn xst_sftp_set_progress(
+    s: *mut XSftp,
+    callback: Option<ProgressCallback>,
+    context: *mut c_void,
+) {
+    if let Ok(client) = session(s) {
+        client.progress = callback.map(|f| (f, context));
+    }
+}
+#[unsafe(no_mangle)]
 extern "C" fn xst_sftp_close(s: *mut XSftp) {
     if !s.is_null() {
         drop(unsafe { Box::from_raw(s) });

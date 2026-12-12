@@ -20,6 +20,7 @@
 
 ## UI/UX
 
+- 所有 UI/UX 设计与实现都必须遵循项目根目录的 [DESIGN.md](DESIGN.md)。凡涉及 UI/UX 的改动，必须在同一次变更中同步更新 `DESIGN.md` 的相关规范和验收要求，确保文档与实际界面一致。
 - xst 全应用只允许终端分屏分隔线使用可见边框。输入框、按钮、菜单项、卡片和不同区域均用背景色、填充色或明暗差区分边界。默认、悬停、按下、选中和键盘聚焦状态都遵循此规则，键盘焦点用清晰的颜色变化提示。
 - 避免不必要的辅助标签与说明，让布局本身发挥解释作用。
 - macOS 菜单栏使用透明底的单色模板图标，由系统适配菜单栏背景和选中状态。参见 [Apple 菜单栏设计指南](https://developer.apple.com/design/human-interface-guidelines/the-menu-bar#Menu-bar-extras)。
