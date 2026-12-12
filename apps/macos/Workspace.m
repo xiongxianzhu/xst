@@ -88,7 +88,7 @@ static const NSTimeInterval MinimumCommandDuration = 10;
         return;
     if (self.unseenCompletion) {
         [self.ink setFill];
-        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(12, floor(NSMidY(r) - 3), 6, 6)] fill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(12, floor(NSMidY(self.bounds) - 3), 6, 6)] fill];
     }
     if (self.hint.length) {
         NSDictionary *small = @{
