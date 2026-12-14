@@ -18,11 +18,44 @@
 
 ## 界面预览
 
-![fish 的 Starship 提示符与自定义窗口背景](assets/screenshots/wallpaper.png)
+macOS · **Catppuccin Mocha** · fish + Starship · MesloLGS NF
 
-| Catppuccin 深色 · 多标签与左右分屏 | GitHub 深色 · 多标签 |
+终端背景不透明度为 90%，仅首图启用背景图，强度为 12%。玻璃透出的光色来自后方的模拟窗口。项目、主机和命令输出均为示例。点击截图可查看原图。
+
+[![带自定义背景图的 xst 终端，显示 fish 欢迎语和 Starship 提示符](assets/screenshots/terminal-wallpaper.webp)](assets/screenshots/terminal-wallpaper.webp)
+
+| 单窗口 · 系统信息 | 多标签 · Git 历史 |
 | --- | --- |
-| [![左侧查看源码，右侧运行 Rust 测试](assets/screenshots/split.png)](assets/screenshots/split.png) | [![GitHub 深色主题下查看文档目录和 Git 分支状态](assets/screenshots/tabs.png)](assets/screenshots/tabs.png) |
+| [![无背景图的 Catppuccin 终端显示 fastfetch 示例输出](assets/screenshots/terminal.webp)](assets/screenshots/terminal.webp) | [![四个标签页中选中 atlas，查看分支合并记录](assets/screenshots/terminal-tabs.webp)](assets/screenshots/terminal-tabs.webp) |
+
+### 三分屏工作区
+
+左侧浏览 Rust 源码，右上运行单元测试，右下查看 Git 工作区状态。
+
+[![在同一个标签页内嵌套左右和上下分屏，分别显示代码、测试和版本管理](assets/screenshots/terminal-panes.webp)](assets/screenshots/terminal-panes.webp)
+
+### SSH 与 SFTP
+
+| SSH · 预发布环境 | SFTP · 远程文件 |
+| --- | --- |
+| [![在模拟 SSH 会话中查看预发布环境的容器状态](assets/screenshots/ssh.webp)](assets/screenshots/ssh.webp) | [![在远程文件窗口浏览 /srv/atlas 并选中 releases 目录](assets/screenshots/sftp.webp)](assets/screenshots/sftp.webp) |
+
+| 远程主机 | 编辑连接 |
+| --- | --- |
+| [![设置中保存的四台示例主机](assets/screenshots/settings-hosts.webp)](assets/screenshots/settings-hosts.webp) | [![玻璃弹窗内的主机地址、端口和认证方式](assets/screenshots/settings-edit.webp)](assets/screenshots/settings-edit.webp) |
+
+### 设置
+
+| 应用图标与字体 | Catppuccin 配色 |
+| --- | --- |
+| [![在外观设置中选择幻彩光标猫和 MesloLGS NF 字体](assets/screenshots/settings-appearance.webp)](assets/screenshots/settings-appearance.webp) | [![Catppuccin 主题的界面颜色和 ANSI 调色板](assets/screenshots/settings-colors.webp)](assets/screenshots/settings-colors.webp) |
+
+<details>
+<summary>查看快捷键设置</summary>
+
+[![在快捷键设置中查看窗口与应用的按键绑定](assets/screenshots/settings-shortcuts.webp)](assets/screenshots/settings-shortcuts.webp)
+
+</details>
 
 ## 功能特性
 
@@ -55,7 +88,9 @@
 - **密码**　新建时留空会在连接时询问。填写后保存在 macOS 钥匙串或 Windows 凭据管理器中，配置与布局均不保存明文密码。编辑同一连接时留空保留原密码，修改地址、用户名或端口后需重新填写，留空则改为连接时输入。
 - 通过设置切回私钥认证或删除主机会移除对应的已存密码。
 
-macOS 通过标签栏文件夹按钮或「文件 → SFTP 文件…」打开文件列表，复用已认证的 SSH 连接。Windows 需要系统 OpenSSH 客户端，通过「远程文件」单独认证，也支持交互式 SFTP、输入路径跳转和新建目录。
+macOS 通过标签栏文件夹按钮或「文件 → SFTP 文件…」打开文件列表，复用已认证的 SSH 连接。Windows 需要系统 OpenSSH 客户端，通过「远程文件」单独认证，也支持交互式 SFTP。
+
+两端都可以在顶部输入绝对或相对路径，按回车跳转，按 Esc 恢复当前路径。列表按名称、类型、字节展示。底部可新建目录、上传文件或目录、下载、重命名和删除。macOS 远程文件窗口跟随应用配色，macOS 26 及以上使用液态玻璃。
 
 在同一远程文件窗口中，把文件或文件夹拖到目录行即可移动，Windows 也可拖到左上角的「上层」按钮。移动直接在服务器上完成，同名时保留原文件。拖到本地则下载副本。上传和下载时，底部显示当前文件或目录名。百分比按当前文件计算，悬停可查看完整源路径。
 
@@ -65,7 +100,7 @@ macOS 通过标签栏文件夹按钮或「文件 → SFTP 文件…」打开文�
 
 ### 外观与设置
 
-- **外观**　可调整字体、配色、光标、背景图和透明度。默认图标为幻彩光标猫，可在「设置 → 外观」切换为经典 `>_`。macOS 的透明度作用于背景，Windows 的透明度作用于整个窗口。
+- **外观**　可调整字体、配色、光标、背景图和透明度。默认图标为幻彩光标猫，可从终端右键菜单打开「设置」，在「外观」切换为经典 `>_`。macOS 的透明度只作用于背景。深浅主题下，半透明终端使用液态玻璃（macOS 26 起）或磨砂，0% 完全透明，100% 使用实色。Windows 的透明度作用于整个窗口。
 - **界面字体**　菜单、设置和分屏标题优先使用本机的 PingFang SC（苹方简体）。未安装时，Windows 优先回退到微软雅黑 UI，macOS 回退到系统字体。更改终端等宽字体不会改变界面字体。
 - **设置与更新**　侧栏搜索支持按名称定位配置项，快捷键页可录入自定义组合键。通过「帮助 → 检查更新」或「设置 → 关于」检查新版本。
 - **macOS 后台下载**　点击「后台下载」后，标题栏圆环显示下载进度。点击圆环可查看详细进度，关闭详情后下载继续。校验通过后可选择稍后重启。
@@ -108,7 +143,7 @@ Windows 有选区时 Ctrl+C 复制，无选区时仍向前台程序发送中断�
 
 ## 从源码运行
 
-**macOS** 需要支持 Rust 2024 Edition 的工具链和 Xcode Command Line Tools。在仓库根目录运行：
+**macOS** 需要支持 Rust 2024 Edition 的工具链和包含 Swift 6.2 或更高版本的 Xcode Command Line Tools。在仓库根目录运行：
 
 ```bash
 ./scripts/macos.sh run
