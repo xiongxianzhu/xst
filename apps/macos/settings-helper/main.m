@@ -2,6 +2,7 @@
 #import "Shortcuts.h"
 #import "Language.h"
 #import "Settings.h"
+#import "SSHPassword.h"
 #import <fcntl.h>
 #import <unistd.h>
 @interface SettingsPanelApp : NSObject <NSApplicationDelegate, NSWindowDelegate>
@@ -201,6 +202,7 @@
 @end
 int main(int argc, const char **argv) {
     @autoreleasepool {
+        if (argc == 2 && getenv("XST_SSH_ACCOUNT")) return XSSHAskPass(@(argv[1]));
         if (argc != 4 || strcmp(argv[1], "--settings-panel") != 0)
             return 2;
         __attribute__((objc_precise_lifetime)) SettingsPanelApp *app;

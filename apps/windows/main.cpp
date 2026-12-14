@@ -305,6 +305,7 @@ struct PanePreview {
     }
 };
 struct PaneLift {
+    bool active = false;
     RECT source{};
     POINT grab{}, pointer{};
     ULONGLONG started = 0;
@@ -376,7 +377,7 @@ struct Workspace {
     int thumbGrabOffset = 0;
     Node *divider = nullptr;
     int dividerGrabOffset = 0;
-    uint64_t movingPane = 0;
+    uint64_t pressedPane = 0;
     PanePreview panePreview;
     PaneLift lift;
     RECT findBounds{};
@@ -869,8 +870,8 @@ struct Workspace {
         return {mid-half,r.top,mid+half,r.top+pad};
     }
     void cancelPaneMove() {
-        if (!movingPane) return;
-        movingPane=0;
+        if (!pressedPane) return;
+        pressedPane=0;
         lift={};
         panePreview={};
         if (GetCapture()==hwnd) ReleaseCapture();
@@ -880,7 +881,15 @@ struct Workspace {
         if (pages.empty()) return cancelPaneMove();
         auto &tab=page();
         Node *target=at(tab.root.get(),x,y);
-        if (tab.active->id!=movingPane) return cancelPaneMove();
+        if (tab.active->id!=pressedPane) return cancelPaneMove();
+        double scale=GetDpiForWindow(hwnd)/96.;
+        if (!lift.active) {
+            if (drop) return cancelPaneMove();
+            if (!paneDragThresholdReached(x-lift.grab.x, y-lift.grab.y, scale)) return;
+            lift.active=true;
+            lift.started=paneMotionEnabled()?GetTickCount64():0;
+            SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));
+        }
         if (!drop && (x!=lift.pointer.x || y!=lift.pointer.y)) {
             lift.pointer={x,y};
             InvalidateRect(hwnd,nullptr,FALSE);
@@ -895,7 +904,6 @@ struct Workspace {
             return;
         }
         RECT r=target->bounds;
-        double scale=GetDpiForWindow(hwnd)/96.;
         auto zone=paneDropZone((x-r.left)/scale,(y-r.top)/scale,(r.right-r.left)/scale,(r.bottom-r.top)/scale);
         if (!drop) {
             if (zone==PaneLeft) r.right=(r.left+r.right)/2;
@@ -1233,7 +1241,7 @@ struct Workspace {
                 } else if (!IsRectEmpty(&grip)) {
                     float cx=(grip.left+grip.right)*.5f,cy=grip.top+pad*.5f;
                     float radius=pad*.14f;
-                    brush->SetColor(D2D1::ColorF(foreground,movingPane==p.id ? .95f : .62f));
+                    brush->SetColor(D2D1::ColorF(foreground,lift.active && pressedPane==p.id ? .95f : .62f));
                     for (int i=-1;i<=1;++i)
                         canvas->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx+i*pad*.6f,cy),radius,radius),brush.Get());
                 }
@@ -1252,7 +1260,7 @@ struct Workspace {
                 canvas->FillRectangle(D2D1::RectF(r.left,r.top,r.right,r.bottom),brush.Get());
             }
             // Keep the tint behind the floating pane so its text and colors stay intact.
-            if (movingPane) lift.draw(canvas.Get(),brush.Get(),page().root->bounds,pad,background);
+            if (lift.active) lift.draw(canvas.Get(),brush.Get(),page().root->bounds,pad,background);
         }
         if (FAILED(canvas->EndDraw())) {
             cancelPaneMove();
@@ -2184,7 +2192,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (!GetCursorPos(&pt) || !ScreenToClient(w, &pt)) break;
         updateDirectoryHover(w, ws, pt, (GetKeyState(VK_CONTROL) & 0x8000) != 0);
         auto hit = ws->divider ? ws->divider : at(ws->page().root.get(), pt.x, pt.y);
-        if (ws->movingPane || inside(ws->paneGrip(hit),pt.x,pt.y)) {
+        if (ws->lift.active || inside(ws->paneGrip(hit),pt.x,pt.y)) {
             SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));
             return TRUE;
         }
@@ -2233,11 +2241,9 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
                 if (ws->page().root->pane) {ReleaseCapture();return 0;}
-                ws->movingPane=p.id;
+                ws->pressedPane=p.id;
                 ws->lift.source=n->bounds;
                 ws->lift.grab=ws->lift.pointer={x,y};
-                ws->lift.started=paneMotionEnabled()?GetTickCount64():0;
-                SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));
                 InvalidateRect(w,nullptr,FALSE);
                 return 0;
             }
@@ -2270,7 +2276,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSELEAVE:
     case WM_MOUSEMOVE: {
-        if (ws->movingPane) {
+        if (ws->pressedPane) {
             if (m==WM_MOUSEMOVE) ws->movePaneAt(x,y,false);
             return 0;
         }
@@ -2311,7 +2317,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_LBUTTONUP:
-        if (ws->movingPane) {
+        if (ws->pressedPane) {
             ws->movePaneAt(x,y,true);
             return 0;
         }
@@ -2529,7 +2535,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
         bool terminalKey = !wcscmp(cls,L"xst-terminal") &&
                            (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN);
         auto ws = terminalKey ? reinterpret_cast<Workspace *>(GetWindowLongPtr(root,GWLP_USERDATA)) : nullptr;
-        if (ws && ws->movingPane && msg.wParam==VK_ESCAPE) {
+        if (ws && ws->pressedPane && msg.wParam==VK_ESCAPE) {
             ws->cancelPaneMove();
             continue;
         }

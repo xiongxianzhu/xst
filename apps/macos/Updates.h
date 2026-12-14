@@ -7,6 +7,8 @@
 @property(nonatomic, readonly) NSString *availableTag;
 @property(nonatomic, readonly) NSString *availabilityText;
 @property(nonatomic, readonly) NSString *availabilitySymbol;
+// nil when the server has not supplied a total or the transfer is no longer downloading.
+@property(nonatomic, readonly) NSNumber *downloadPercent;
 - (void)startMonitoring;
 - (void)stopMonitoring;
 - (void)showAvailableRelease;

@@ -80,8 +80,8 @@ cp "$contents"/Resources/{DockPrompt,DockCursorCat,MenuPromptTemplate*,MenuCurso
 sips -z 80 80 assets/xst.png --out "$helper/Contents/Resources/ClassicPreview.png" >/dev/null
 sips -z 80 80 assets/icons/cursor-cat/xst.png --out "$helper/Contents/Resources/CursorCatPreview.png" >/dev/null
 xcrun clang -arch "$arch" -fobjc-arc -O2 -Wl,-dead_strip -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" -Iapps/macos \
-  apps/macos/settings-helper/main.m apps/macos/{Settings,RemoteHostsView,Config,Language,Shortcuts,Session,Wallpaper,XSTWindow,CapsuleField}.m \
-  -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa -framework CoreText -framework QuartzCore -o "$helper/Contents/MacOS/xst-settings"
+  apps/macos/settings-helper/main.m apps/macos/{Settings,RemoteHostsView,SSHPassword,Config,Language,Shortcuts,Session,Wallpaper,XSTWindow,CapsuleField}.m \
+  -framework UniformTypeIdentifiers -framework ImageIO -framework Cocoa -framework CoreText -framework QuartzCore -framework Security -o "$helper/Contents/MacOS/xst-settings"
 xcrun clang -arch "$arch" -fobjc-arc -O2 -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" apps/macos/install-update.m \
   -framework Foundation -framework Security -o "$contents/Helpers/xst-install"
 codesign --force --sign - "$contents/Helpers/xst-install"

@@ -94,7 +94,7 @@ static void capsuleInput(C::Control const &control) {
     auto padding=control.Padding();
     padding.Left=std::max(padding.Left,12.);
     padding.Right=std::max(padding.Right,12.);
-    if (control.try_as<C::TextBox>() || control.try_as<C::PasswordBox>() || control.try_as<C::NumberBox>()) {
+    if (control.try_as<C::TextBox>() || control.try_as<C::PasswordBox>()) {
         control.VerticalContentAlignment(X::VerticalAlignment::Center);
         padding.Top=std::max(padding.Top,6.);
         padding.Bottom=std::max(padding.Bottom,2.);
@@ -2628,48 +2628,31 @@ class GlassSettings final : public SettingsView {
         put(r, box);
     }
     void sizePicker(const wchar_t *label) {
-        C::NumberBox box;
+        constexpr int first = 9, last = 36;
+        C::ComboBox box;
         capsuleInput(box);
-        constexpr double inset=4, side=28;
-        box.MinHeight(side+2*inset);
-        box.Padding({12,8,4,4});
-        box.Minimum(6); box.Maximum(72); box.SmallChange(1); box.LargeChange(1);
-        box.AcceptsExpression(false);
-        box.SpinButtonPlacementMode(C::NumberBoxSpinButtonPlacementMode::Inline);
-        box.Value(std::clamp(_wtoi(draft.at(L"size").c_str()),6,72));
-        X::Automation::AutomationProperties::SetName(box,label);
-        box.Loaded([](auto const &sender,auto &&) {
-            auto control=sender.template as<C::NumberBox>();
-            control.ApplyTemplate();
-            auto tree=M::VisualTreeHelper::GetChild(control,0).template as<X::FrameworkElement>();
-            // The inline template reserves 72 DIP at the trailing end.
-            // Two 28 DIP circles, 4 DIP gap, 4 DIP trailing inset and 8 DIP before.
-            for (auto part : {L"UpSpinButton",L"DownSpinButton"}) {
-                auto button=tree.FindName(part).template try_as<C::Control>();
-                if (!button) continue;
-                button.MinWidth(side); button.MinHeight(side);
-                button.Width(side); button.Height(side);
-                button.VerticalAlignment(X::VerticalAlignment::Center);
-                button.Margin({std::wstring_view(part)==L"UpSpinButton" ? 8. : 0.,inset,inset,inset});
-                button.CornerRadius({side/2,side/2,side/2,side/2});
-            }
-            if(auto edit=tree.FindName(L"InputBox").template try_as<C::TextBox>()) {
-                roundInputGlyph(edit,L"DeleteButton");
-                edit.BeforeTextChanging([](auto &&,auto const &args) {
-                    args.Cancel(std::wstring_view(args.NewText()).find_first_not_of(L"0123456789")!=std::wstring_view::npos);
-                });
-            }
-        });
-        box.ValueChanged(whileOpen([this](auto const &sender,auto const &args) {
-            auto control=sender.template as<C::NumberBox>();
-            if (!std::isfinite(args.NewValue())) { control.Value(_wtoi(draft.at(L"size").c_str())); return; }
-            int size=std::clamp(int(std::round(args.NewValue())),6,72);
-            if (args.NewValue()!=size) control.Value(size);
-            draft[L"size"]=std::to_wstring(size);
+        box.IsEditable(false);
+        box.IsTextSearchEnabled(false);
+        box.MinHeight(36);
+        box.HorizontalAlignment(X::HorizontalAlignment::Stretch);
+        X::Automation::AutomationProperties::SetName(box, label);
+        for (int size = first; size <= last; ++size)
+            box.Items().Append(box_value(hstring(std::to_wstring(size))));
+        int current = std::clamp(_wtoi(draft.at(L"size").c_str()), 6, 72);
+        if (current >= first && current <= last)
+            box.SelectedIndex(current - first);
+        else
+            // Shortcuts and older settings can specify a size outside the picker.
+            box.PlaceholderText(hstring(std::to_wstring(current)));
+        box.SelectionChanged(whileOpen([this](auto const &sender, auto &&) {
+            int index = sender.template as<C::ComboBox>().SelectedIndex();
+            if (index < 0) return;
+            int size = first + index;
+            draft[L"size"] = std::to_wstring(size);
             commit();
-            if (fontSample) fontSample.FontSize(size*96./72.);
+            if (fontSample) fontSample.FontSize(size * 96. / 72.);
         }));
-        put(row(label),box);
+        put(row(label), box);
     }
     void presetPicker(const wchar_t *label) {
         struct Preset { const wchar_t *name,*mode,*roles[8]; };

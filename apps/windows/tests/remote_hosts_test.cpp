@@ -59,6 +59,10 @@ int wmain(int argc, wchar_t **argv) {
               "reserve existing custom choices");
         custom[L"key.tab"]=L"Ctrl+Shift+T";
         check(saveSettings(custom) && loadSettings()==custom, "preserve intentional legacy keys after save");
+        check(!paneDragThresholdReached(3,2,1) && paneDragThresholdReached(-4,0,1) &&
+              !paneDragThresholdReached(0,5,1.5) && paneDragThresholdReached(0,6,1.5) &&
+              !paneDragThresholdReached(7,0,2) && paneDragThresholdReached(6,6,2),
+              "pane drag starts at four logical units across display scales");
         check(paneDropZone(100,100,200,200)==PaneSwap && paneDropZone(1,100,200,200)==PaneLeft &&
               paneDropZone(199,100,200,200)==PaneRight && paneDropZone(100,4,200,200)==PaneTop &&
               paneDropZone(100,198,200,200)==PaneBottom && paneDropZone(1,1,60,60)==PaneSwap,

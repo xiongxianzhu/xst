@@ -3,6 +3,8 @@
 #import "Shortcuts.h"
 #import "App.h"
 #import "AppInfo.h"
+#import "Motion.h"
+#import "CapsuleField.h"
 #import "Settings.h"
 #import "RemoteHostsView.h"
 #import "Updates.h"
@@ -155,6 +157,19 @@ static void updateTests(void) {
     if (previous) [defaults setObject:previous forKey:key]; else [defaults removeObjectForKey:key];
     [network finishTasksAndInvalidate];
 }
+static void capsuleAlignmentTest(void) {
+    for (NSString *value in @[@"开发机", @"192.0.2.21", @"root", @"22", @"", @"#3388FF"]) {
+        NSTextField *field = [XSTCapsuleField fieldWithText:value];
+        field.placeholderString = @"使用 SSH 配置";
+        for (CGFloat height = 24; height <= 32; height += 4) {
+            field.frame = NSMakeRect(0, 0, 280, height);
+            NSRect text = [field.cell drawingRectForBounds:field.bounds];
+            check(NSHeight(text) == field.intrinsicContentSize.height &&
+                  fabs(NSMidY(text) - NSMidY(field.bounds)) <= .5,
+                  @"胶囊输入框按原生单行高度居中显示中文、地址、数字和占位提示");
+        }
+    }
+}
 static void savedRemoteHostsTest(void) {
     NSURL *dir = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
     Config *config = [[Config alloc] initWithDirectory:dir];
@@ -162,6 +177,34 @@ static void savedRemoteHostsTest(void) {
     NSDictionary *profile = @{@"id": identifier, @"name": @"开发机", @"host": @"dev.example.test",
                               @"user": @"developer", @"port": @2222, @"identityFile": @"~/test-key"};
     [config setValueAt:@[@"remoteHosts"] value:@[profile]];
+    NSMutableDictionary *environment = [NSMutableDictionary dictionary];
+    NSArray *keyArgs = XSSHArguments(profile, @"/tmp/xst-test/socket", environment);
+    check([keyArgs containsObject:@"-i"] && !environment[@"SSH_ASKPASS"], @"旧主机仍使用 OpenSSH 私钥");
+    NSMutableDictionary *passwordHost = [profile mutableCopy];
+    passwordHost[@"passwordRef"] = @"prompt";
+    check(XRemoteHostError(passwordHost) != nil, @"拒绝私钥与密码引用并存");
+    [passwordHost removeObjectForKey:@"identityFile"];
+    NSArray *promptArgs = XSSHArguments(passwordHost, @"/tmp/xst-test/socket", environment);
+    check(!XRemoteHostError(passwordHost) && !XSSHPasswordAccount(passwordHost) &&
+          [promptArgs containsObject:@"-oPreferredAuthentications=password"] && ![promptArgs containsObject:@"-i"] &&
+          !environment[@"SSH_ASKPASS"], @"密码留空时由终端询问");
+    passwordHost[@"passwordRef"] = @"invalid";
+    check(XRemoteHostError(passwordHost) != nil, @"拒绝无效凭据引用");
+    passwordHost[@"passwordRef"] = NSUUID.UUID.UUIDString;
+    NSString *account = XSSHPasswordAccount(passwordHost);
+    NSArray *storedArgs = XSSHArguments(passwordHost, @"/tmp/xst-test/socket", environment);
+    check(!XRemoteHostError(passwordHost) && [environment[@"XST_SSH_ACCOUNT"] isEqual:account] &&
+          [environment[@"SSH_ASKPASS_REQUIRE"] isEqual:@"force"] &&
+          [environment[@"SSH_ASKPASS"] hasSuffix:@"/Contents/MacOS/xst-settings"] &&
+          [storedArgs containsObject:@"-oNumberOfPasswordPrompts=1"] && ![storedArgs containsObject:@"-i"] &&
+          [storedArgs containsObject:@"/tmp/xst-test/socket"], @"已存密码使用辅助进程并保留 SFTP 控制连接");
+    for (NSString *key in @[@"host", @"user", @"port", @"id"]) {
+        NSMutableDictionary *changed = [passwordHost mutableCopy];
+        changed[key] = [key isEqual:@"port"] ? @22 : NSUUID.UUID.UUIDString;
+        check(![XSSHPasswordAccount(changed) isEqual:account], @"账号、地址、端口或主机标识变更时密码不可复用");
+    }
+    passwordHost[@"password"] = @"invalid";
+    check(XRemoteHostError(passwordHost) != nil, @"不允许配置明文密码");
     NSMutableDictionary *bad = [profile mutableCopy];
     bad[@"host"] = @"invalid host";
     [config setValueAt:@[@"remoteHosts"] value:@[bad]];
@@ -178,6 +221,16 @@ static void savedRemoteHostsTest(void) {
     __block NSString *chosen = nil;
     hosts.connect = ^(NSString *value) { chosen = value; };
     NSButton *button = hosts.hostButtons.firstObject;
+    NSStackView *hostRow = (NSStackView *)button.superview;
+    NSButton *more = hostRow.arrangedSubviews.lastObject;
+    check(hosts.arrangedSubviews.firstObject == hosts.addButton && [hosts.addButton.title isEqual:@"添加主机"] &&
+          hostRow.arrangedSubviews.count == 2 && button.image && [button.toolTip isEqual:@"developer@dev.example.test · 2222"],
+          @"添加主机在列表上方，整行连接区保留地址与端口");
+    check([[more.menu.itemArray valueForKey:@"title"] isEqual:@[@"编辑", @"删除"]] &&
+          [more.menu.itemArray.firstObject.identifier isEqual:identifier] &&
+          [more.menu.itemArray.lastObject.identifier isEqual:identifier] &&
+          more.menu.itemArray.firstObject.target == hosts && more.menu.itemArray.lastObject.target == hosts,
+          @"更多菜单的编辑和删除均绑定当前主机");
     check([button.title isEqual:@"开发机"] && [button sendAction:button.action to:button.target] &&
           [chosen isEqual:identifier], @"点击保存的主机通过持久 ID 请求正确目标");
     [NSFileManager.defaultManager removeItemAtURL:dir error:nil];
@@ -213,7 +266,7 @@ static void settingsUpdateChecks(void) {
             updates.result = nil;
             [updates setValue:fixture[2] forKey:@"transferTag"];
             [updates checkWithReply:^(NSString *message, NSString *tag) {
-                check([message containsString:@"正在准备更新"] && [tag isEqual:fixture[2]], @"显示已有下载状态");
+                check([message containsString:@"正在校验更新"] && [tag isEqual:fixture[2]], @"显示已有下载状态");
                 replies++;
             }];
             check(replies == 4 && !updates.result, @"查询传输状态不重复请求或弹窗");
@@ -253,6 +306,53 @@ static BOOL redOrBlueRow(CALayer *layer, BOOL red) {
     CGContextDrawImage(c, CGRectMake(0, 0, 1, 1), image);
     CGContextRelease(c);
     return pixel[3] == 255 && pixel[red ? 0 : 2] > 240 && pixel[red ? 2 : 0] < 16;
+}
+@interface ResizeProbe : Session
+@property(nonatomic) NSUInteger changes;
+@end
+@implementation ResizeProbe
+- (void)resizeCols:(int)cols rows:(int)rows { self.changes++; }
+@end
+static void liveResizeTest(Config *config) {
+    ResizeProbe *session = [ResizeProbe new];
+    Terminal *term = [[Terminal alloc] initWithConfig:config session:session];
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 540, 320)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+    win.releasedWhenClosed = NO;
+    win.contentView = term;
+    [win center];
+    [win makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    [win makeFirstResponder:term];
+    [term consume:[@"stable row\r\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    check(waitFor(3, ^BOOL { return win.keyWindow && firstPaintedRow(term) && [term valueForKey:@"caret"]; }),
+          @"缩放前终端与光标已显示");
+    for (NSAppearanceName mode in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
+        win.appearance = [NSAppearance appearanceNamed:mode];
+        pump(.1);
+        id pixels = firstPaintedRow(term).contents;
+        id caret = [term valueForKey:@"caret"];
+        int cols = term.cols, rows = term.rows;
+        session.changes = 0;
+        [term viewWillStartLiveResize];
+        for (int i = 0; i < 20; ++i) {
+            [win setContentSize:NSMakeSize(290 + i * 9, 170 + i * 4)];
+            [win.contentView layoutSubtreeIfNeeded];
+            pump(.01);
+            check(term.cols == cols && term.rows == rows && session.changes == 0 &&
+                  firstPaintedRow(term).contents == pixels && [term valueForKey:@"caret"] == caret,
+                  @"连续缩放复用原行图像和光标，不逐帧通知 shell");
+        }
+        [term consume:[@"live output\r\n" dataUsingEncoding:NSUTF8StringEncoding]];
+        pump(.04);
+        check(paintedRowAt(term, 1) != nil, @"缩放中仍实时显示终端输出");
+        [win setContentSize:[mode isEqual:NSAppearanceNameAqua] ? NSMakeSize(380, 215) : NSMakeSize(540, 320)];
+        [term viewDidEndLiveResize];
+        check(session.changes == 1 && term.cols != cols && term.rows != rows &&
+              firstPaintedRow(term) && win.firstResponder == term && [term valueForKey:@"caret"],
+              @"缩放结束仅提交一次网格变化并保留画面和焦点");
+    }
+    [win close];
 }
 static void compositionStabilityTest(Config *config) {
     Terminal *term = [[Terminal alloc] initWithConfig:config session:[Session new]];
@@ -389,7 +489,13 @@ static void shellTest(NSString *path, Config *config, NSURL *dir) {
     [term unmarkText];
     [term setMarkedText:@"曲尾" selectedRange:NSMakeRange(2, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
     NSRect first = [term firstRectForCharacterRange:NSMakeRange(0, 0) actualRange:NULL];
+    int beforeCols = term.cols, beforeRows = term.rows;
+    [term viewWillStartLiveResize];
+    [win setContentSize:NSMakeSize(500, 230)];
     [win setContentSize:NSMakeSize(650, 330)];
+    check(term.cols == beforeCols && term.rows == beforeRows && term.hasMarkedText,
+          @"拖动窗口时保留原有网格和输入法组合文字");
+    [term viewDidEndLiveResize];
     [config setValueAt:@[ @"font", @"size" ] value:@16];
     pump(.15);
     NSRect after = [term firstRectForCharacterRange:NSMakeRange(0, 0) actualRange:NULL];
@@ -502,12 +608,30 @@ static void verifyShellInput(NSWindow *window) {
     check(waitFor(4, ^BOOL { return [readFile(probe) isEqual:@"ok\n"]; }), @"当前终端直接接受键盘输入并执行命令");
     [NSFileManager.defaultManager removeItemAtPath:probe error:nil];
 }
+static void checkSearchInsets(NSSearchField *field) {
+    [field.window.contentView layoutSubtreeIfNeeded];
+    NSImageView *icon = nil;
+    for (NSView *view in field.superview.subviews)
+        if ([view isKindOfClass:NSImageView.class]) icon = (NSImageView *)view;
+    NSText *editor = field.currentEditor;
+    NSRect text = [editor convertRect:NSIntersectionRect(editor.visibleRect, editor.bounds) toView:field.superview];
+    check(icon && editor && NSMaxX(icon.frame) + 4 <= NSMinX(text) &&
+          fabs(NSMidY(icon.frame) - NSMidY(field.frame)) <= 1 &&
+          ![(NSSearchFieldCell *)field.cell searchButtonCell] && [(NSSearchFieldCell *)field.cell cancelButtonCell],
+          @"搜索图标、编辑区和原生清空操作独立，不遮挡占位文字与光标");
+}
+static NSData *buttonSnapshot(NSButton *button) {
+    NSBitmapImageRep *rep = [button bitmapImageRepForCachingDisplayInRect:button.bounds];
+    [button cacheDisplayInRect:button.bounds toBitmapImageRep:rep];
+    return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+}
 static void searchPanelTest(Config *cfg) {
-    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 295, 180)
+    NSWindow *win = [[NSClassFromString(@"TerminalWindow") alloc] initWithContentRect:NSMakeRect(0, 0, 295, 180)
                                                styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
     win.releasedWhenClosed = NO;
     [NSApp activateIgnoringOtherApps:YES];
     Workspace *ws = [[Workspace alloc] initWithConfig:cfg shell:@"/bin/sh"];
+    [win setValue:ws forKey:@"workspace"];
     win.contentView = ws;
     [win makeKeyAndOrderFront:nil];
     [ws newTab:nil];
@@ -519,6 +643,7 @@ static void searchPanelTest(Config *cfg) {
     for (NSAppearanceName appearance in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
         win.appearance = [NSAppearance appearanceNamed:appearance];
         [win makeKeyAndOrderFront:nil];
+        check(waitFor(2, ^BOOL { return win.keyWindow && NSApp.active; }), @"搜索测试窗口获得焦点");
         menuAction(menu, @"搜索历史输出…");
         NSSearchField *field = [ws valueForKey:@"searchField"];
         NSTextField *counter = [ws valueForKey:@"matchCount"];
@@ -529,6 +654,7 @@ static void searchPanelTest(Config *cfg) {
         check([(NSBox *)bar cornerRadius] == 18 && well.cornerRadius == 14 &&
               fabs(NSMinX(inner) - 4) < 1 && fabs(NSHeight(inner) - 28) < 1,
               @"搜索栏内外圆角同心，输入区内缩四点");
+        checkSearchInsets(field);
         check(field.focusRingType == NSFocusRingTypeNone, @"搜索输入框聚焦时关闭系统粗边框");
         check(!win.attachedSheet && field.currentEditor == win.firstResponder && first.cols == cols && first.rows == rows &&
               NSContainsRect(ws.bounds, bar.frame) && NSMaxX(bar.frame) >= NSMaxX(ws.bounds)-6 &&
@@ -536,7 +662,35 @@ static void searchPanelTest(Config *cfg) {
         NSTextView *editor = (NSTextView *)field.currentEditor;
         [editor selectAll:nil];
         [editor insertText:@"find-test-output" replacementRange:editor.selectedRange];
+        checkSearchInsets(field);
         check([counter.stringValue isEqual:@"2/2"], @"显示当前项和匹配总数");
+        [ws layoutSubtreeIfNeeded];
+        NSPoint input = [field convertPoint:NSMakePoint(NSMidX(field.searchTextBounds), NSMidY(field.searchTextBounds)) toView:nil];
+        NSPoint clear = [field convertPoint:NSMakePoint(NSMidX(field.cancelButtonBounds), NSMidY(field.cancelButtonBounds)) toView:nil];
+        check([ws searchCursorAtWindowPoint:input] == NSCursor.IBeamCursor &&
+              [ws searchCursorAtWindowPoint:clear] == NSCursor.arrowCursor &&
+              [ws searchCursorAtWindowPoint:[well convertPoint:NSMakePoint(12, 14) toView:nil]] == NSCursor.arrowCursor &&
+              ![ws searchCursorAtWindowPoint:NSMakePoint(8, 8)], @"仅搜索文字区显示 I 形光标，清空与放大镜显示箭头");
+        tabMouse(win, NSEventTypeMouseMoved, input, 0);
+        check(NSCursor.currentCursor == NSCursor.IBeamCursor, @"搜索框文字区鼠标显示 I 形");
+        NSStackView *stack = (NSStackView *)counter.superview;
+        for (NSView *item in stack.arrangedSubviews) {
+            if (item == well) continue;
+            NSPoint center = [item convertPoint:NSMakePoint(NSMidX(item.bounds), NSMidY(item.bounds)) toView:nil];
+            tabMouse(win, NSEventTypeMouseMoved, center, 0);
+            check(NSCursor.currentCursor == NSCursor.arrowCursor && field.currentEditor == win.firstResponder,
+                  @"计数、匹配导航和关闭按钮显示箭头且不改变输入焦点");
+            if (![item isKindOfClass:NSButton.class]) continue;
+            NSButton *action = (NSButton *)item;
+            [action mouseExited:[NSEvent new]];
+            NSData *rest = buttonSnapshot(action);
+            [action mouseEntered:[NSEvent new]];
+            check(NSEqualSizes(action.bounds.size, NSMakeSize(28, 28)) && !action.bordered &&
+                  ![rest isEqual:buttonSnapshot(action)] && field.currentEditor == win.firstResponder,
+                  @"搜索操作悬停时出现圆形底色且保留输入焦点");
+            [action mouseExited:[NSEvent new]];
+            check([rest isEqual:buttonSnapshot(action)], @"移出后清除搜索按钮底色");
+        }
         [editor doCommandBySelector:@selector(moveUp:)];
         check([counter.stringValue isEqual:@"1/2"], @"向上切换命中");
         [[ws valueForKey:@"nextMatch"] performClick:nil];
@@ -572,11 +726,6 @@ static void moveTabPointer(TabHoverTestWindow *win, Workspace *ws, NSPoint point
 static void pointAtTab(TabHoverTestWindow *win, Workspace *ws, NSButton *button) {
     moveTabPointer(win, ws, tabCenter(button));
 }
-static NSData *tabIconSnapshot(NSButton *button) {
-    NSBitmapImageRep *rep = [button bitmapImageRepForCachingDisplayInRect:button.bounds];
-    [button cacheDisplayInRect:button.bounds toBitmapImageRep:rep];
-    return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-}
 static void tabHoverTest(Config *cfg) {
     TabHoverTestWindow *win = [[TabHoverTestWindow alloc] initWithContentRect:NSMakeRect(0, 0, 290, 180)
         styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
@@ -591,16 +740,49 @@ static void tabHoverTest(Config *cfg) {
     [ws layoutSubtreeIfNeeded];
     NSScrollView *scroll = [ws valueForKey:@"strip"];
     NSClipView *clip = scroll.contentView;
-    NSVisualEffectView *glass = [ws valueForKey:@"tabHoverGlass"];
+    NSView *glass = [ws valueForKey:@"selectedGlass"];
     NSArray *tabs = [[ws valueForKey:@"tabs"] valueForKey:@"button"];
+    NSView *material = [glass valueForKey:@"material"];
+    check(glass.layer.masksToBounds && glass.layer.cornerRadius == 15 && glass.layer.borderWidth == 0 &&
+          NSContainsRect(material.frame, NSInsetRect(glass.bounds, -1, -1)), @"玻璃边缘和投影裁切到可见区域之外");
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        check([material isKindOfClass:NSGlassEffectView.class] && ((NSGlassEffectView *)material).style == NSGlassEffectViewStyleClear,
+              @"选中标签使用系统清透玻璃");
+    } else
+#endif
+    {
+        check([material isKindOfClass:NSVisualEffectView.class], @"旧系统使用单层磨砂材质");
+    }
+    NSButton *selected = tabs.lastObject;
+    NSRect titleFrame = [[tabs[0] valueForKey:@"titleView"] frame];
+    NSString *originalTheme = cfg.values[@"appearance"];
+    check(NSContainsRect(clip.bounds, selected.frame) && ![[selected valueForKey:@"showsHint"] boolValue],
+          @"窄窗口优先显示完整选中标签，收起快捷键");
+    BOOL solid = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency ||
+                 NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast;
+    check(glass.hidden == solid &&
+          scroll.borderType == NSNoBorder && !selected.bordered && selected.focusRingType == NSFocusRingTypeNone,
+          @"当前标签选中底色稳定，标签栏与焦点无描边");
     NSButton *close = [tabs[0] valueForKey:@"closeButton"];
     NSButton *add = [ws valueForKey:@"add"];
     NSResponder *focus = win.firstResponder;
+    [win setContentSize:NSMakeSize(1439, 180)];
+    [ws layoutSubtreeIfNeeded];
+    check(NSWidth(scroll.documentView.frame) == NSWidth(clip.bounds) &&
+          NSMaxX(selected.frame) == NSWidth(clip.bounds) - 8 &&
+          NSMinX(add.frame) == NSMaxX(scroll.frame) + 4 && NSWidth(add.frame) == 32,
+          @"宽窗口四个标签填满可用区域，余数不产生空白或滚动");
+    [win setContentSize:NSMakeSize(290, 180)];
+    [ws layoutSubtreeIfNeeded];
     NSWindow *other = [[NSWindow alloc] initWithContentRect:win.frame styleMask:NSWindowStyleMaskTitled
                                                  backing:NSBackingStoreBuffered defer:NO];
     other.releasedWhenClosed = NO;
     for (NSAppearanceName mode in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
         win.appearance = [NSAppearance appearanceNamed:mode];
+        [cfg setValueAt:@[@"appearance"] value:[mode isEqual:NSAppearanceNameAqua] ? @"light" : @"dark"];
+        [ws applyConfig];
+        win.backgroundColor = XColor(cfg.colors[@"background"]);
         [clip scrollToPoint:NSZeroPoint];
         NSPoint targetPoint = [win convertPointToScreen:tabCenter(tabs[0])];
         check(waitFor(3, ^BOOL {
@@ -611,9 +793,9 @@ static void tabHoverTest(Config *cfg) {
             NSButton *target = tabs[index.unsignedIntegerValue];
             NSButton *first = tabs[0];
             [clip scrollToPoint:NSMakePoint(NSMinX(target.frame) - NSMinX(first.frame), 0)];
-            check(!glass.hidden && glass.blendingMode == NSVisualEffectBlendingModeWithinWindow &&
-                  NSMidX(glass.frame) == NSMidX(target.frame) &&
-                  glass.layer.cornerRadius == NSHeight(glass.frame) / 2, @"滚动时毛玻璃胶囊跟随悬停标签");
+            check(NSMidX(glass.frame) == NSMidX(selected.frame) && NSHeight(glass.frame) == 30 &&
+                  NSEqualRects(titleFrame, [[first valueForKey:@"titleView"] frame]),
+                  @"滚动悬停不移动选中标签的玻璃底层，关闭按钮不挤动标题");
             for (NSButton *button in tabs) {
                 BOOL expected = button == target;
                 check([[button valueForKey:@"hover"] boolValue] == expected &&
@@ -623,15 +805,20 @@ static void tabHoverTest(Config *cfg) {
                        NSStringFromRect(clip.bounds), NSStringFromPoint(win.testMouse)]);
             }
         }
-        NSData *closeRest = tabIconSnapshot(close);
-        NSData *addRest = tabIconSnapshot(add);
+        NSView *hoverFill = [tabs[0] valueForKey:@"fill"];
+        check(waitFor(1, ^BOOL {
+            return hoverFill.alphaValue > 0 && (glass.hidden || hoverFill.alphaValue < .5) &&
+                   [[tabs[1] valueForKey:@"fill"] alphaValue] == 0;
+        }), @"快速悬停仅保留最后一个标签的淡色填充");
+        NSData *closeRest = buttonSnapshot(close);
+        NSData *addRest = buttonSnapshot(add);
         pointAtTab(win, ws, close);
-        check(closeRest && ![closeRest isEqual:tabIconSnapshot(close)] &&
-              [addRest isEqual:tabIconSnapshot(add)], @"只有鼠标下的关闭按钮显示圆形底色");
+        check(closeRest && ![closeRest isEqual:buttonSnapshot(close)] &&
+              [addRest isEqual:buttonSnapshot(add)], @"只有鼠标下的关闭按钮显示圆形底色");
         pointAtTab(win, ws, tabs[0]);
-        check([closeRest isEqual:tabIconSnapshot(close)], @"鼠标离开关闭按钮时立即清除圆形底色");
+        check([closeRest isEqual:buttonSnapshot(close)], @"鼠标离开关闭按钮时立即清除圆形底色");
         pointAtTab(win, ws, add);
-        check(glass.hidden && close.hidden && ![addRest isEqual:tabIconSnapshot(add)], @"移到加号时只高亮新标签按钮");
+        check(![[tabs[0] valueForKey:@"hover"] boolValue] && close.hidden && ![addRest isEqual:buttonSnapshot(add)], @"移到加号时只高亮新标签按钮");
         [other makeKeyAndOrderFront:nil];
         check(waitFor(3, ^BOOL { return other.keyWindow; }) &&
               ![[add valueForKey:@"hover"] boolValue], @"其他窗口获得焦点时清除加号的悬停状态");
@@ -639,9 +826,10 @@ static void tabHoverTest(Config *cfg) {
         [win makeKeyAndOrderFront:nil];
         check(waitFor(3, ^BOOL { return win.keyWindow; }), @"悬停测试窗口重新获得焦点");
         moveTabPointer(win, ws, NSMakePoint(10, 10));
-        check([addRest isEqual:tabIconSnapshot(add)], @"鼠标离开加号时立即清除圆形底色");
+        check([addRest isEqual:buttonSnapshot(add)], @"鼠标离开加号时立即清除圆形底色");
         check(win.firstResponder == focus, @"滚动标签栏保留输入焦点");
     }
+    [cfg setValueAt:@[@"appearance"] value:originalTheme];
     verifyShellInput(win);
     [other close];
     [ws stop];
@@ -756,12 +944,91 @@ static void paneContextMenuTest(void) {
 }
 static void dragPaneTo(Terminal *source, Terminal *target, CGFloat x, CGFloat y) {
     NSWindow *win = source.window;
-    NSPoint start = [source convertPoint:NSMakePoint(NSMidX(source.bounds), NSMaxY(source.bounds) - 6) toView:nil];
+    // Occluded terminals release their backing layers. Only drag after the
+    // test window is visible and AppKit has restored both surfaces.
+    [win.contentView layoutSubtreeIfNeeded];
+    if (!win.keyWindow) {
+        [win makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+    check(waitFor(3, ^BOOL {
+        return win.keyWindow && (win.occlusionState & NSWindowOcclusionStateVisible) &&
+               firstPaintedRow(source) && firstPaintedRow(target);
+    }), @"拖动窗口可见且两侧终端已绘制");
+    pump(.05);
+    NSPoint start = [source convertPoint:NSMakePoint(NSMidX(source.bounds), NSMaxY(source.bounds) - (source.paneTitle.length ? 14 : 6)) toView:nil];
     NSPoint end = [target convertPoint:NSMakePoint(NSWidth(target.bounds) * x, NSHeight(target.bounds) * y) toView:nil];
+    Workspace *workspace = (Workspace *)win.contentView;
+    NSRect original = source.frame, destination = target.frame;
     tabMouse(win, NSEventTypeLeftMouseDown, start, 1);
+    check(![workspace valueForKey:@"paneBadge"], @"单击和双击手柄不会显示胶囊");
+    tabMouse(win, NSEventTypeLeftMouseDragged, NSMakePoint(start.x + 4, start.y), 1);
+    check([workspace valueForKey:@"paneBadge"] && ![workspace valueForKey:@"panePreview"],
+          @"达到四点门槛后显示胶囊，仍在原分屏时不显示落点");
+    NSPoint middle = [target convertPoint:NSMakePoint(NSMidX(target.bounds), NSMidY(target.bounds)) toView:nil];
+    tabMouse(win, NSEventTypeLeftMouseDragged, middle, 1);
+    NSView *initialPreview = [workspace valueForKey:@"panePreview"];
+    CAAnimationGroup *entry = (CAAnimationGroup *)[initialPreview.layer animationForKey:@"xst.drop"];
+    check(XMotionEnabled() ? entry.animations.count == 1 && fabs(entry.duration - .12) < .001 : !entry,
+          @"进入目标时仅淡入高亮，减少动效时立即显示");
     tabMouse(win, NSEventTypeLeftMouseDragged, end, 1);
+    NSView *preview = [workspace valueForKey:@"panePreview"];
+    CAAnimationGroup *move = (CAAnimationGroup *)[preview.layer animationForKey:@"xst.drop"];
+    check(preview == initialPreview && fabs(preview.layer.opacity - .18) < .001 &&
+          (!XMotionEnabled() || move.animations.count == ((x == .5 && y == .5) ? 1 : 3)),
+          @"同一分屏内从中央移到边缘时复用高亮层并过渡位置和尺寸");
+    NSView *badge = [workspace valueForKey:@"paneBadge"];
+    NSRect region = [preview convertRect:preview.bounds toView:target];
+    NSRect expected = target.bounds;
+    if (x != .5) expected.size.width /= 2;
+    if (y != .5) expected.size.height /= 2;
+    if (x > .5) expected.origin.x += expected.size.width;
+    if (y > .5) expected.origin.y += expected.size.height;
+    check(preview && NSContainsRect(target.bounds, region) &&
+          fabs(NSMidX(region)-NSMidX(expected)) <= 1 && fabs(NSMidY(region)-NSMidY(expected)) <= 1 &&
+          fabs(NSWidth(region)-NSWidth(expected)+8) <= 1 && fabs(NSHeight(region)-NSHeight(expected)+8) <= 1 &&
+          preview.layer.borderWidth == 0 && ![preview hitTest:preview.frame.origin],
+          @"中央高亮整个目标，四边仅高亮目标对应半区");
+    check(badge && NSHeight(badge.frame) == 30 && NSWidth(badge.frame) <= 220 &&
+          NSContainsRect(badge.superview.bounds, badge.frame) && ![badge hitTest:badge.frame.origin] &&
+          NSEqualRects(source.frame, original) && NSEqualRects(target.frame, destination),
+          @"玻璃胶囊跟手且不越界，拖动期间不改变真实终端尺寸");
+    NSRect startRect = [source convertRect:source.bounds toView:workspace];
     tabMouse(win, NSEventTypeLeftMouseUp, end, 1);
+    [workspace layoutSubtreeIfNeeded];
+    check(![workspace valueForKey:@"panePreview"] && ![workspace valueForKey:@"paneBadge"], @"松手移除高亮和胶囊");
+    NSRect finalRect = [source convertRect:source.bounds toView:workspace];
+    CAAnimation *placement = [source.layer animationForKey:@"xst.place"];
+    check((XMotionEnabled() && !NSEqualRects(startRect, finalRect)) ? placement && fabs(placement.duration - .20) < .001 : !placement,
+          @"确认换位后分屏从原位置过渡，原位或减少动效时立即完成");
     check(win.firstResponder == source, @"拖动后焦点跟随原会话");
+}
+static NSTextView *editPaneByDoubleClick(Workspace *ws, Terminal *pane) {
+    NSRect beforeEdit = pane.frame;
+    NSPoint point = [pane convertPoint:NSMakePoint(NSMidX(pane.bounds), NSMaxY(pane.bounds) - (pane.paneTitle.length ? 14 : 6)) toView:nil];
+    for (NSInteger clicks = 1; clicks <= 2; clicks++) {
+        tabMouse(pane.window, NSEventTypeLeftMouseDown, point, clicks);
+        if (clicks == 1) {
+            tabMouse(pane.window, NSEventTypeLeftMouseDragged, NSMakePoint(point.x + 3, point.y + 1), clicks);
+            tabMouse(pane.window, NSEventTypeLeftMouseDragged, NSMakePoint(point.x - 2, point.y), clicks);
+            check(![ws valueForKey:@"paneBadge"] && ![ws valueForKey:@"panePreview"],
+                  @"双击时轻微往返抖动不触发拖动反馈");
+        }
+        tabMouse(pane.window, NSEventTypeLeftMouseUp, point, clicks);
+    }
+    pump(.05);
+    NSTextField *field = [ws valueForKey:@"paneTitleField"];
+    NSTextView *editor = (NSTextView *)field.currentEditor;
+    NSBox *well = [ws valueForKey:@"paneTitleWell"];
+    check(NSEqualRects(beforeEdit, pane.frame), @"编辑标题不改变分屏宽度或位置");
+    NSRect editRect = [editor convertRect:editor.bounds toView:pane];
+    check(well.borderWidth == 0 && NSHeight(well.frame) == 24 &&
+          fabs(NSMidY(editRect) - NSMidY(pane.paneTitleRect)) <= 1, @"编辑文字、光标与分屏标题垂直居中");
+    check(editor && pane.window.firstResponder == editor && NSContainsRect(pane.bounds, well.frame),
+          @"双击手柄或标题后原位编辑，输入框保持焦点且位于分屏内");
+    check([editor.string isEqual:pane.paneTitle ?: @""] && NSEqualRanges(editor.selectedRange, NSMakeRange(0, editor.string.length)),
+          @"默认全选已有分屏标题");
+    return editor;
 }
 static void workspaceTest(Config *cfg) {
     TabHoverTestWindow *win = [[TabHoverTestWindow alloc] initWithContentRect:NSMakeRect(0, 0, 840, 500)
@@ -814,6 +1081,10 @@ static void workspaceTest(Config *cfg) {
         [first setFrameSize:NSMakeSize(size.width - 48, size.height)];
         check(first.cols == originalCols, @"后台布局过渡保留终端列数");
         menuAction(menu, @"上一个标签页");
+        NSView *glass = [ws valueForKey:@"selectedGlass"];
+        check(firstPaintedRow(first) && ![glass.layer animationForKey:@"xst.reveal"] &&
+              win.firstResponder == first && !rightNeighbor.window,
+              @"连续切换时新标签首帧已有终端内容，选中玻璃不重复淡入");
         uint64_t origin = [first boundaryAtPoint:NSMakePoint(0, NSMaxY(first.bounds))];
         [first setValue:@(origin) forKey:@"anchor"];
         [first setValue:@(origin + first.cols + 3) forKey:@"head"];
@@ -828,23 +1099,63 @@ static void workspaceTest(Config *cfg) {
           @"左右分屏继承当前目录");
     [rightPane.session send:[@"cd /\r" dataUsingEncoding:NSUTF8StringEncoding]];
     check(waitFor(5, ^BOOL { return [rightPane.session.workingDirectory isEqual:@"/"]; }), @"右侧分屏独立切换目录");
-    NSPoint grip = [rightPane convertPoint:NSMakePoint(NSMidX(rightPane.bounds), NSHeight(rightPane.bounds)-6) toView:nil];
-    tabMouse(win, NSEventTypeLeftMouseDown, grip, 2);
-    tabMouse(win, NSEventTypeLeftMouseUp, grip, 2);
-    NSTextField *paneField = [ws valueForKey:@"paneTitleField"];
-    NSTextView *paneEditor = (NSTextView *)paneField.currentEditor;
-    check(paneEditor != nil, @"双击顶部手柄原位编辑分屏标题");
+    NSAppearance *originalAppearance = win.appearance;
+    NSSize originalSize = win.contentView.bounds.size;
+    [win setContentSize:NSMakeSize(340, 220)];
+    [win.contentView layoutSubtreeIfNeeded];
+    win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    NSTextView *paneEditor = editPaneByDoubleClick(ws, rightPane);
     [paneEditor insertText:@"编译 · Build" replacementRange:NSMakeRange(NSNotFound, 0)];
     [paneEditor doCommandBySelector:@selector(insertNewline:)];
     check([rightPane.paneTitle isEqual:@"编译 · Build"] && win.firstResponder == rightPane, @"保存标题后回到原终端");
+    win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    paneEditor = editPaneByDoubleClick(ws, rightPane);
+    [paneEditor insertText:@"取消修改" replacementRange:NSMakeRange(NSNotFound, 0)];
+    [paneEditor doCommandBySelector:@selector(cancelOperation:)];
+    check([rightPane.paneTitle isEqual:@"编译 · Build"] && win.firstResponder == rightPane, @"Esc 保留原分屏标题并恢复焦点");
+    paneEditor = editPaneByDoubleClick(ws, rightPane);
+    [paneEditor insertText:@"  " replacementRange:NSMakeRange(NSNotFound, 0)];
+    [paneEditor doCommandBySelector:@selector(insertNewline:)];
+    check(!rightPane.paneTitle.length, @"清空分屏标题恢复三点手柄");
+    paneEditor = editPaneByDoubleClick(ws, rightPane);
+    [paneEditor insertText:@"  编译 · Build  " replacementRange:NSMakeRange(NSNotFound, 0)];
+    [paneEditor doCommandBySelector:@selector(insertNewline:)];
     dragPaneTo(rightPane, first, .5, .5);
     check(rightPane.superview.subviews.firstObject == rightPane, @"拖到中央交换分屏");
-    dragPaneTo(rightPane, first, .5, .9);
-    check(!((NSSplitView *)rightPane.superview).vertical && rightPane.superview.subviews.firstObject == rightPane,
-          @"拖到上边缘改成上下分屏");
-    dragPaneTo(rightPane, first, .9, .5);
-    check(((NSSplitView *)rightPane.superview).vertical && rightPane.superview.subviews.lastObject == rightPane,
-          @"拖到右边缘恢复左右分屏");
+    NSSplitView *pair = (NSSplitView *)rightPane.superview;
+    NSView *sourceSurface = [rightPane valueForKey:@"renderer"], *targetSurface = [first valueForKey:@"renderer"];
+    // Each half is smaller than the minimum for a new split, but the pair fits.
+    [win setContentSize:NSMakeSize(270, 150)];
+    [win.contentView layoutSubtreeIfNeeded];
+    pump(.1);
+    const NSPoint drops[] = {
+        {.9, .5}, {.1, .5},  // left/right -> left/right
+        {.5, .9},            // left/right -> top/bottom
+        {.5, .1}, {.5, .9},  // top/bottom -> top/bottom
+        {.1, .5}, {.9, .5}   // top/bottom -> left/right, then reorder again
+    };
+    for (NSUInteger i = 0; i < sizeof drops / sizeof drops[0]; i++) {
+        NSPoint point = drops[i];
+        BOOL side = point.x != .5;
+        win.appearance = [NSAppearance appearanceNamed:side ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
+        dragPaneTo(rightPane, first, point.x, point.y);
+        pump(.05);
+        NSRect a = [rightPane convertRect:rightPane.bounds toView:ws];
+        NSRect b = [first convertRect:first.bounds toView:ws];
+        check(rightPane.superview == pair && first.superview == pair && pair.vertical == side &&
+              (side ? (NSMidX(a) < NSMidX(b)) == (point.x < .5) : (NSMidY(a) > NSMidY(b)) == (point.y > .5)) &&
+              !NSIntersectsRect(a, b) && fabs(NSWidth(a)-NSWidth(b)) <= 1 && fabs(NSHeight(a)-NSHeight(b)) <= 1,
+              @"四边停靠切换左右与上下布局，按落点等分并排");
+        check([rightPane valueForKey:@"renderer"] == sourceSurface && [first valueForKey:@"renderer"] == targetSurface &&
+              firstPaintedRow(rightPane) && firstPaintedRow(first) && [rightPane.paneTitle isEqual:@"编译 · Build"],
+              @"切换方向保留两侧终端画面及分屏标题");
+    }
+    win.appearance = originalAppearance;
+    [win setContentSize:originalSize];
+    [win.contentView layoutSubtreeIfNeeded];
+    [win makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    check(waitFor(3, ^BOOL { return win.keyWindow && win.firstResponder == rightPane; }), @"恢复窗口尺寸后原终端接收快捷键");
     verifyShellInput(win);
     shortcut(menu, win, @"D", NSEventModifierFlagCommand | NSEventModifierFlagShift, 2);
     Terminal *bottom = (Terminal *)win.firstResponder;
@@ -902,9 +1213,35 @@ static void workspaceTest(Config *cfg) {
     NSButton *left = tabButtons.firstObject, *right = tabButtons.lastObject;
     NSPoint start = tabCenter(right), end = tabCenter(left);
     end.x -= 3;
+    NSRect originalTab = right.frame;
+    tabMouse(win, NSEventTypeLeftMouseDown, start, 1);
+    tabMouse(win, NSEventTypeLeftMouseDragged, NSMakePoint(start.x - 3, start.y), 1);
+    check(![ws valueForKey:@"tabBadge"], @"轻微抖动不启动标签拖动");
+    tabMouse(win, NSEventTypeLeftMouseDragged, end, 1);
+    NSView *badge = [ws valueForKey:@"tabBadge"], *highlight = [ws valueForKey:@"tabPreview"];
+    check(badge && highlight && NSEqualRects(originalTab, right.frame) && right.tag == 1 &&
+          NSContainsRect(ws.bounds, badge.frame) && NSMidX(highlight.frame) == NSMidX(left.frame) &&
+          ![badge hitTest:badge.frame.origin] && ![highlight hitTest:highlight.frame.origin],
+          @"标签保持原位，跟手胶囊和目标高亮不拦截输入");
+    check([ws cancelTabDrag], @"取消进行中的标签拖动");
+    tabMouse(win, NSEventTypeLeftMouseUp, end, 1);
+    check(right.tag == 1 && !badge.superview && !highlight.superview && win.firstResponder == other,
+          @"取消后松手不排序、不残留浮层且保持终端焦点");
+    tabMouse(win, NSEventTypeLeftMouseDown, start, 1);
+    tabMouse(win, NSEventTypeLeftMouseDragged, end, 1);
+    tabMouse(win, NSEventTypeLeftMouseUp, NSMakePoint(10, 10), 1);
+    check(right.tag == 1 && ![ws valueForKey:@"tabBadge"], @"在标签区外松手取消排序");
     tabMouse(win, NSEventTypeLeftMouseDown, start, 1);
     tabMouse(win, NSEventTypeLeftMouseDragged, end, 1);
     tabMouse(win, NSEventTypeLeftMouseUp, end, 1);
+    CAAnimation *slide = [right.layer animationForKey:@"xst.place"];
+    check(XMotionEnabled() ? slide && fabs(slide.duration - .20) < .001 && [left.layer animationForKey:@"xst.place"] :
+                             !slide, @"标签松手后被移动项和让位项同步过渡");
+    NSButton *addTab = [ws valueForKey:@"add"];
+    NSRect lastTab = [left convertRect:left.bounds toView:ws];
+    check(fabs(NSWidth(right.frame) - NSWidth(left.frame)) <= 1 &&
+          fabs(NSMinX(addTab.frame) - NSMaxX(lastTab) - 12) <= 1 &&
+          NSMaxX(addTab.frame) == NSWidth(ws.bounds) - 8, @"两个标签均分整栏并给右侧加号留出独立空间");
     check(right.tag == 0 && NSMinX(right.frame) < NSMinX(left.frame) && win.firstResponder == other,
           @"拖动排序保留会话");
     menuAction(menu, @"上一个标签页");
@@ -981,6 +1318,11 @@ static void settingsSearchTest(Settings *panel) {
     [NSApp activateIgnoringOtherApps:YES];
     [window makeKeyAndOrderFront:nil];
     NSSearchField *field = [panel valueForKey:@"settingsSearch"];
+    NSView *well = [field valueForKey:@"well"];
+    NSView *navigation = [panel valueForKey:@"navigation"];
+    [window.contentView layoutSubtreeIfNeeded];
+    check(NSHeight(well.frame) == 32 && NSMinY(well.frame) - NSMaxY(navigation.frame) == 12 &&
+          NSMinY(navigation.frame) >= 0, @"最小设置窗口保留 32 pt 搜索框和完整侧栏导航");
     check(![panel valueForKey:@"resultsTable"], @"首次输入查询时才创建搜索结果列表");
     NSScrollView *content = [panel valueForKey:@"scroll"];
     NSEvent *find = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
@@ -989,6 +1331,7 @@ static void settingsSearchTest(Settings *panel) {
     check([window performKeyEquivalent:find] && field.currentEditor &&
           field.focusRingType == NSFocusRingTypeNone,
           @"⌘F 聚焦设置搜索，保留编辑光标并隐藏系统粗焦点框");
+    checkSearchInsets(field);
     void (^query)(NSString *) = ^(NSString *term) {
         [field selectText:nil];
         [(NSTextView *)field.currentEditor insertText:term replacementRange:NSMakeRange(NSNotFound, 0)];
@@ -1138,14 +1481,14 @@ static void commandAlertTest(Config *cfg, NSURL *dir) {
         win.appearance = [NSAppearance appearanceNamed:[mode isEqual:@"dark"] ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
         win.backgroundColor = XColor(cfg.colors[@"background"]);
         [ws applyConfig];
-        NSData *rest = tabIconSnapshot(source);
+        NSData *rest = buttonSnapshot(source);
         second.commandFinished(10);
         first.commandFinished(9.99);
         check(![[current valueForKey:@"unseenCompletion"] boolValue] &&
               ![[source valueForKey:@"unseenCompletion"] boolValue], @"当前标签和短命令保持安静");
         first.commandFinished(10);
         check([source.accessibilityLabel containsString:@"命令已结束"] && rest &&
-              ![rest isEqual:tabIconSnapshot(source)] && win.firstResponder == second &&
+              ![rest isEqual:buttonSnapshot(source)] && win.firstResponder == second &&
               app.attentionRequests == requests, @"小窗口后台标签显示标记并保持当前输入焦点");
         menuAction(menu, @"上一个标签页");
         check(![[source valueForKey:@"unseenCompletion"] boolValue], @"查看原标签清除标记");
@@ -1202,6 +1545,7 @@ static BOOL showsDockIcon(NSView *view, NSString *style) {
     return NO;
 }
 @interface Updates (RestartChecks)
+- (void)sampleDownload;
 - (void)updateReadyWithConsent:(NSFileHandle *)consent;
 @end
 static NSButton *waitForSheetButton(NSWindow *host, NSString *title) {
@@ -1280,7 +1624,7 @@ static void restartPromptTest(void) {
 
     [updates setValue:@"v0.2.0" forKey:@"transferTag"];
     [updates check];
-    waitForSheetButton(host, @"好");
+    waitForSheetButton(host, @"关闭");
     NSPipe *prepared = [NSPipe pipe];
     [updates updateReadyWithConsent:prepared.fileHandleForWriting];
     waitForSheetButton(host, @"立即重启");
@@ -1363,6 +1707,61 @@ static BOOL dockShowsIcon(NSString *style) {
         total += abs((int)pixels[0][i] - pixels[1][i]);
     return total < 3 * sizeof pixels[0];
 }
+@interface DownloadFixture : NSObject
+@property(nonatomic) int64_t countOfBytesReceived, countOfBytesExpectedToReceive;
+@end
+@implementation DownloadFixture
+@end
+static void downloadProgressTest(App *app, NSWindow *window) {
+    Updates *updates = [app valueForKey:@"updates"];
+    DownloadFixture *task = [DownloadFixture new];
+    [updates setValue:@"v0.2.0" forKey:@"transferTag"];
+    [updates setValue:task forKey:@"download"];
+    NSResponder *focus = window.firstResponder;
+    NSSize size = [window contentRectForFrameRect:window.frame].size;
+    [window setContentSize:NSMakeSize(290, 182)];
+    NSAppearance *appearance = window.appearance;
+    for (NSAppearanceName mode in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
+        window.appearance = [NSAppearance appearanceNamed:mode];
+        task.countOfBytesReceived = 1024;
+        task.countOfBytesExpectedToReceive = -1;
+        [updates sampleDownload];
+        check(!updates.downloadPercent && ![updates.availabilityText containsString:@"%"], @"未知总量不显示虚假百分比");
+        task.countOfBytesReceived = 0;
+        task.countOfBytesExpectedToReceive = 4096;
+        [updates sampleDownload];
+        check([updates.downloadPercent isEqual:@0], @"已知总量且尚未收到数据时显示零进度");
+        task.countOfBytesReceived = 1024;
+        [updates sampleDownload];
+        pump(.1);
+        NSTitlebarAccessoryViewController *accessory = [window valueForKey:@"releaseAccessory"];
+        NSButton *button = (NSButton *)accessory.view;
+        NSData *quarter = buttonSnapshot(button);
+        check([button.accessibilityLabel containsString:@"25%"] && !NSIsEmptyRect(button.visibleRect), @"小窗口显示下载进度");
+        task.countOfBytesReceived = 3072;
+        [updates sampleDownload];
+        pump(.1);
+        check([button.toolTip containsString:@"75%"] && quarter && ![quarter isEqual:buttonSnapshot(button)] &&
+              window.firstResponder == focus, @"圆环随下载变化并保持终端焦点");
+    }
+    [updates showAvailableRelease];
+    NSButton *close = waitForSheetButton(window, @"关闭");
+    NSProgressIndicator *bar = [updates valueForKey:@"progressBar"];
+    check(!bar.indeterminate && bar.doubleValue == 75, @"详情同步当前下载进度");
+    task.countOfBytesReceived = 4096;
+    [updates sampleDownload];
+    check(bar.doubleValue == 100, @"打开的详情实时更新");
+    [close performClick:nil];
+    check(waitFor(3, ^BOOL { return !window.attachedSheet; }) && updates.downloadPercent.intValue == 100,
+          @"关闭详情保留后台下载");
+    [updates setValue:nil forKey:@"download"];
+    [updates setValue:nil forKey:@"transferTag"];
+    [updates sampleDownload];
+    window.appearance = appearance;
+    [window setContentSize:size];
+    [window makeKeyAndOrderFront:nil];
+    NSLog(@"PASS 后台下载圆环、详情与终端焦点");
+}
 static void dockTest(Config *cfg) {
     [cfg setValueAt:@[@"appIcon"] value:@"classic"];
     App *app = [[FixtureApp alloc] initWithConfig:cfg];
@@ -1374,6 +1773,7 @@ static void dockTest(Config *cfg) {
           @"中文菜单顺序");
     check(waitFor(3, ^BOOL { return [NSApp.keyWindow.contentView respondsToSelector:@selector(updateBackground)]; }), @"终端窗口已完成显示");
     NSWindow *first = NSApp.keyWindow;
+    downloadProgressTest(app, first);
     check(dockShowsIcon(@"classic"), @"启动时使用已保存的经典图标");
     Config *preferences = [[Config alloc] initWithDirectory:cfg.fileURL.URLByDeletingLastPathComponent];
     [preferences setValueAt:@[@"menuBarExtra"] value:@YES];
@@ -1735,6 +2135,7 @@ int main(void) {
         updateTests();
         settingsUpdateChecks();
         settingsUpdatePipeTest(cfg);
+        capsuleAlignmentTest();
         savedRemoteHostsTest();
         BOOL valid;
         XCompareRelease(@"v1.2.beta", @"0.1.0", &valid);
@@ -1766,6 +2167,7 @@ int main(void) {
                           return !cfg.errorMessage && [cfg.values isEqual:defaults];
                       }),
               @"原子替换恢复");
+        liveResizeTest(cfg);
         compositionStabilityTest(cfg);
         clipboardSelectionTest(cfg);
         presetTest(cfg);
@@ -1778,9 +2180,35 @@ int main(void) {
         check([iconChoices.firstObject.identifier isEqual:@"cursor-cat"] &&
               iconChoices.firstObject.image && iconChoices.lastObject.image &&
               iconChoices.firstObject.state == NSControlStateValueOn, @"两张预览卡默认选中幻彩光标猫");
+        NSImageView *sidebarLogo = [settings valueForKey:@"sidebarLogo"];
+        check(!sidebarLogo.image.isTemplate &&
+              [sidebarLogo.image.TIFFRepresentation isEqual:iconChoices.firstObject.image.TIFFRepresentation] &&
+              !sidebarLogo.contentTintColor && XMenuIcon(@"cursor-cat").isTemplate,
+              @"侧栏复用彩色猫预览，菜单栏仍使用独立的单色模板");
+        NSButton *classicChoice = iconChoices.lastObject;
+        NSRect originalChoiceFrame = classicChoice.frame;
+        NSResponder *originalFocus = preferences.firstResponder;
+        [classicChoice mouseEntered:[NSEvent new]];
+        check(classicChoice.layer.borderWidth == 0 && classicChoice.focusRingType == NSFocusRingTypeNone &&
+              CGColorGetAlpha(classicChoice.layer.backgroundColor) > 0 &&
+              iconChoices.firstObject.state == NSControlStateValueOn && preferences.firstResponder == originalFocus &&
+              [cfg.values[@"appIcon"] isEqual:@"cursor-cat"], @"悬停只改变底色，不切换图标或抢占焦点");
+        [classicChoice mouseExited:[NSEvent new]];
+        check(NSEqualRects(originalChoiceFrame, classicChoice.frame) && [preferences makeFirstResponder:classicChoice],
+              @"图标选项悬停前后位置稳定并支持键盘聚焦");
         for (NSButton *choice in iconChoices.reverseObjectEnumerator) {
+            NSImageView *preview = [choice valueForKey:@"preview"];
+            NSPoint center = [preview convertPoint:NSMakePoint(NSMidX(preview.bounds), NSMidY(preview.bounds))
+                                             toView:choice.superview];
+            check([choice hitTest:center] == choice, @"点击预览图仍命中整个图标选项");
             [choice performClick:nil];
+            CAKeyframeAnimation *pulse = (CAKeyframeAnimation *)[preview.layer animationForKey:@"xst.icon"];
+            check(![sidebarLogo.layer animationForKey:@"xst.icon"] &&
+                  (XMotionEnabled() ? pulse.values.count == 3 && fabs(pulse.duration - .18) < .001 : !pulse),
+                  @"只在选项内的图标播放缩放反馈");
             [settings refresh];
+            check([sidebarLogo.image.TIFFRepresentation isEqual:choice.image.TIFFRepresentation],
+                  @"切换图标后侧栏与当前选项一致");
             Config *reopened = [[Config alloc] initWithDirectory:dir];
             check([reopened.values[@"appIcon"] isEqual:choice.identifier] && choice.state == NSControlStateValueOn,
                   @"图标预览卡保存选择，重新读取一致");
@@ -1788,8 +2216,41 @@ int main(void) {
         for (NSString *mode in @[@"light", @"dark"]) {
             [cfg setValueAt:@[@"appearance"] value:mode];
             [settings refresh];
-            check([XHex(preferences.backgroundColor) isEqual:XHex(XColor(cfg.colors[@"background"]))],
-                  @"设置窗口随终端主题更新背景");
+            NSView *backdrop = [settings valueForKey:@"backdrop"];
+            BOOL solid = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency ||
+                         NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast;
+            NSView *selection = [settings valueForKey:@"selectionGlass"];
+            NSButton *active = [settings valueForKey:@"navButtons"][settings.selectedPage];
+            check(selection.hidden == solid && selection.layer.borderWidth == 0 &&
+                  NSEqualRects(selection.frame, [active convertRect:active.bounds toView:selection.superview]) &&
+                  ![selection hitTest:NSMakePoint(NSMidX(selection.frame), NSMidY(selection.frame))],
+                  @"侧栏选中玻璃与当前分类对齐且不拦截点击");
+            NSView *veil = [settings valueForKey:@"veil"];
+            CGFloat expectedAlpha = [mode isEqual:@"dark"] ? .42 : .50;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+            if (@available(macOS 26.0, *)) {
+                check([backdrop isKindOfClass:NSGlassEffectView.class] &&
+                      ((NSGlassEffectView *)backdrop).style == NSGlassEffectViewStyleRegular &&
+                      ((NSGlassEffectView *)backdrop).contentView == veil, @"设置窗口使用常规液态玻璃，保留局部透光");
+            } else
+#endif
+            {
+                check([backdrop isKindOfClass:NSVisualEffectView.class] &&
+                      ((NSVisualEffectView *)backdrop).blendingMode == NSVisualEffectBlendingModeBehindWindow,
+                      @"旧系统设置窗口使用桌面磨砂");
+            }
+            check(backdrop.alphaValue == 1 && NSEqualRects(veil.frame, backdrop.bounds) &&
+                  fabs(CGColorGetAlpha(veil.layer.backgroundColor) - expectedAlpha) < .01,
+                  @"设置窗口保持完整磨砂，只在主题底色上调整透明度");
+            check(backdrop.hidden == solid && preferences.opaque == solid && preferences.alphaValue == 1 &&
+                  NSContainsRect(backdrop.frame, preferences.contentView.bounds) &&
+                  NSContainsRect(preferences.contentLayoutRect, [[settings valueForKey:@"rail"] frame]),
+                  @"设置背景覆盖标题栏，侧栏避开窗口按钮，控件保持不透明");
+            check(solid ? [XHex(preferences.backgroundColor) isEqual:XHex(XColor(cfg.colors[@"background"]))] :
+                  preferences.backgroundColor.alphaComponent == 0, @"设置窗口使用透明背景或主题实色回退");
+            for (NSBox *surface in [settings valueForKey:@"groupSurfaces"])
+                check(surface.borderWidth == 0 && (solid ? surface.fillColor.alphaComponent == 1 :
+                      surface.fillColor.alphaComponent < 1), @"设置分组无边框，透明效果跟随系统");
         }
         [cfg setValueAt:@[@"appearance"] value:@"system"];
         [settings refresh];

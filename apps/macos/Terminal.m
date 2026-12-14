@@ -2,6 +2,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import "Language.h"
 #import "Terminal.h"
+#import "../common/pane_drop.h"
 #import "xst_core.h"
 #import <CoreText/CoreText.h>
 
@@ -186,7 +187,7 @@ typedef struct {
     HistoryScroller *_scroller;
     uint32_t _firstSlot;
     BOOL _paintedSelection;
-    BOOL _hasFocus, _force, _suspended;
+    BOOL _hasFocus, _force, _suspended, _liveResize;
     NSMutableArray<CALayer *> *_rowLayers;
     TerminalSurface *_renderer;
     TerminalCaret *_caret;
@@ -195,10 +196,10 @@ typedef struct {
     uint64_t _anchor, _head, _paintOrigin;
     NSTimer *_selectionTimer;
     BOOL _selecting;
-    BOOL _draggingPane;
+    enum { GripIdle, GripPressed, GripDragging } _gripState;
     CAShapeLayer *_paneGrip;
     CATextLayer *_paneCaption;
-    NSPoint _dragPoint;
+    NSPoint _gripOrigin, _dragPoint;
     int _paintingRow;
     dispatch_source_t _blink;
     pid_t _sshPID;
@@ -263,8 +264,9 @@ typedef struct {
     return YES;
 }
 - (void)cancelPaneDrag {
-    if (!_draggingPane) return;
-    _draggingPane = NO;
+    BOOL dragging = _gripState == GripDragging;
+    _gripState = GripIdle;
+    if (!dragging) return;
     if (_paneDrag) _paneDrag(nil);
     [NSCursor.arrowCursor set];
 }
@@ -319,22 +321,6 @@ typedef struct {
     CGFloat half = MIN(32, NSMidX(self.bounds) - Pad);
     return NSMakeRect(NSMidX(self.bounds) - half, NSMaxY(self.bounds) - Pad, half * 2, Pad);
 }
-- (CGImageRef)copyPaneImage {
-    if (!_renderer.layer) return NULL;
-    [_renderer displayIfNeeded];
-    CGFloat scale = self.window.backingScaleFactor ?: 1;
-    CGSize size = _renderer.layer.bounds.size;
-    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef context = CGBitmapContextCreate(NULL, ceil(size.width * scale), ceil(size.height * scale),
-                                                 8, 0, space, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
-    CGColorSpaceRelease(space);
-    if (!context) return NULL;
-    CGContextScaleCTM(context, scale, scale);
-    [_renderer.layer renderInContext:context];
-    CGImageRef image = CGBitmapContextCreateImage(context);
-    CGContextRelease(context);
-    return image;
-}
 - (void)updatePaneGrip {
     NSRect grip = self.paneGripRect;
     if (_paneTitle.length) {
@@ -377,8 +363,8 @@ typedef struct {
 }
 - (void)updateDirectoryCursor:(NSEventModifierFlags)flags {
     NSPoint point = [self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
-    if (_draggingPane || NSPointInRect(point, self.paneGripRect)) {
-        [(_draggingPane ? NSCursor.closedHandCursor : NSCursor.openHandCursor) set];
+    if (_gripState == GripDragging || NSPointInRect(point, self.paneGripRect)) {
+        [(_gripState == GripDragging ? NSCursor.closedHandCursor : NSCursor.openHandCursor) set];
         return;
     }
     BOOL command = self.window.keyWindow && (flags & NSEventModifierFlagCommand);
@@ -404,9 +390,8 @@ typedef struct {
             return;
         }
         if (![self.superview isKindOfClass:NSSplitView.class] || self.superview.subviews.count < 2) return;
-        _draggingPane = YES;
-        [NSCursor.closedHandCursor set];
-        _paneDrag(event);
+        _gripOrigin = event.locationInWindow;
+        _gripState = GripPressed;
         return;
     }
     if (event.modifierFlags & NSEventModifierFlagCommand) {
@@ -574,7 +559,13 @@ typedef struct {
     else [self showScroller];
 }
 - (void)mouseDragged:(NSEvent *)event {
-    if (_draggingPane) {
+    if (_gripState == GripPressed) {
+        NSPoint position = event.locationInWindow;
+        if (!paneDragThresholdReached(position.x - _gripOrigin.x, position.y - _gripOrigin.y, 1)) return;
+        _gripState = GripDragging;
+        [NSCursor.closedHandCursor set];
+    }
+    if (_gripState == GripDragging) {
         if (_paneDrag) _paneDrag(event);
         return;
     }
@@ -591,8 +582,10 @@ typedef struct {
     [_renderer setNeedsDisplay:YES];
 }
 - (void)mouseUp:(NSEvent *)event {
-    if (_draggingPane) {
-        _draggingPane = NO;
+    if (_gripState != GripIdle) {
+        BOOL dragging = _gripState == GripDragging;
+        _gripState = GripIdle;
+        if (!dragging) return;
         [NSCursor.arrowCursor set];
         if (_paneDrag) _paneDrag(event);
         return;
@@ -729,6 +722,7 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
     [super viewDidMoveToWindow];
     _suspended = NO;
     if (!self.window) {
+        _liveResize = NO;
         [self cancelPaneDrag];
         [self endSelectionDrag];
         [self hideScroller];
@@ -978,13 +972,36 @@ static void CopyBytes(void *ctx, const uint8_t *p, size_t len) {
     [self updateSize];
     [self resetBlink];
 }
+- (void)viewWillStartLiveResize {
+    [super viewWillStartLiveResize];
+    _liveResize = YES;
+}
+- (void)viewDidEndLiveResize {
+    [super viewDidEndLiveResize];
+    _liveResize = NO;
+    [self updateSize];
+    [self prepareVisibleFrame];
+}
 - (void)setFrameSize:(NSSize)size {
+    BOOL changed = !NSEqualSizes(self.frame.size, size);
     [super setFrameSize:size];
-    if (_grid && _cw > 0) {
-        [self updateSize];
-        if (self.inLiveResize || [NSRunLoop.currentRunLoop.currentMode isEqual:NSEventTrackingRunLoopMode])
-            [_renderer displayIfNeeded];
+    if (!changed || !_grid || _cw <= 0 || !self.window) return;
+    if (_liveResize) {
+        // Keep the row images and shell grid stable while the window moves.
+        // Output still updates normally. Only the viewport and input anchor move.
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (_caret) _caret.frame = self.caretFrameInRenderer;
+        [self updateMarkedView];
+        [self updateInputAnchor];
+        [_renderer setNeedsDisplay:YES];
+        [_renderer displayIfNeeded];
+        [CATransaction commit];
+        return;
     }
+    [self updateSize];
+    if ([NSRunLoop.currentRunLoop.currentMode isEqual:NSEventTrackingRunLoopMode])
+        [_renderer displayIfNeeded];
 }
 - (void)updateSize {
     // A detached tab has no backing scale. Resizing the live grid at a fallback
@@ -1189,6 +1206,10 @@ static void MeasureCell(void *ctx, uint32_t x, const uint8_t *p, size_t n, uint8
     layer.bounds = CGRectMake(0, 0, width / scale, height / scale);
     return YES;
 }
+- (void)prepareVisibleFrame {
+    // AppKit can defer updateLayer until the next run-loop turn after reattachment.
+    if (_force || !_rowLayers.count) [self paintTerminal];
+}
 - (void)paintTerminal {
     if (!_grid || !_renderer || _suspended || !self.window || self.window.miniaturized || NSApp.hidden) return;
     NSString *directory = _session.remoteHost || _session.foregroundSSH ? nil : (_session.workingDirectory ?: _session.initialDirectory);
@@ -1238,7 +1259,7 @@ static void MeasureCell(void *ctx, uint32_t x, const uint8_t *p, size_t n, uint8
     _force = !complete;
 }
 - (void)keyDown:(NSEvent *)e {
-    if (_draggingPane && e.keyCode == 53) {
+    if (_gripState != GripIdle && e.keyCode == 53) {
         [self cancelPaneDrag];
         return;
     }

@@ -13,6 +13,7 @@
 #import "Session.h"
 
 static char SettingsAppearanceContext;
+static const CGFloat SettingsSearchTop = 70;
 
 static NSString *const RecommendedFamily = @"MesloLGS Nerd Font Mono";
 static NSString *const MesloDownload =
@@ -86,23 +87,66 @@ static NSString *const MesloDownload =
 }
 @end
 
+// Share the transparent artwork between the sidebar and the icon picker.
+// Only the classic glyph follows the label colour.
+static NSImage *SettingsMark(NSString *style) {
+    BOOL classic = [style isEqual:@"classic"];
+    NSImage *image = [NSBundle.mainBundle imageForResource:classic ? @"ClassicPreview" : @"CursorCatPreview"];
+    image.template = classic;
+    return image;
+}
+
 @interface IconChoiceButton : NSButton
+@property(nonatomic, strong) NSImageView *preview;
+@property(nonatomic, strong) NSColor *accent;
 @end
 @implementation IconChoiceButton {
     NSTrackingArea *_pointerArea;
+    BOOL _hover;
 }
 - (BOOL)isFlipped { return YES; }
+- (NSView *)hitTest:(NSPoint)point {
+    NSView *hit = [super hitTest:point];
+    return hit == _preview ? self : hit;
+}
 - (BOOL)acceptsFirstResponder { return YES; }
+- (void)updateFill {
+    if (!_accent) return;
+    BOOL selected = self.state == NSControlStateValueOn;
+    BOOL focus = self.window.keyWindow && self.window.firstResponder == self;
+    BOOL hover = self.window.keyWindow && _hover;
+    CGFloat strength = selected ? .17 : 0;
+    if (focus) strength += .12;
+    if (self.highlighted) strength += .10;
+    else if (hover) strength += .055;
+    NSColor *color = selected || focus ? _accent : NSColor.labelColor;
+    CGColorRef fill = [color colorWithAlphaComponent:strength].CGColor;
+    CALayer *layer = self.layer;
+    if (CGColorEqualToColor(layer.backgroundColor, fill)) return;
+    if (XMotionEnabled() && self.window.visible && !self.highlighted) {
+        CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"backgroundColor"];
+        fade.fromValue = (__bridge id)(layer.presentationLayer ?: layer).backgroundColor;
+        fade.toValue = (__bridge id)fill;
+        fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+        fade.duration = .12;
+        [layer addAnimation:fade forKey:@"xst.iconChoice"];
+    } else {
+        [layer removeAnimationForKey:@"xst.iconChoice"];
+    }
+    layer.backgroundColor = fill;
+}
+- (void)mouseEntered:(NSEvent *)event { _hover = YES; [self updateFill]; }
+- (void)mouseExited:(NSEvent *)event { _hover = NO; [self updateFill]; }
 - (BOOL)becomeFirstResponder {
+    BOOL accepted = [super becomeFirstResponder];
     self.needsDisplay = YES;
-    return [super becomeFirstResponder];
+    return accepted;
 }
 - (BOOL)resignFirstResponder {
+    BOOL resigned = [super resignFirstResponder];
     self.needsDisplay = YES;
-    return [super resignFirstResponder];
+    return resigned;
 }
-- (void)mouseEntered:(NSEvent *)event { self.needsDisplay = YES; }
-- (void)mouseExited:(NSEvent *)event { self.needsDisplay = YES; }
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if (!_pointerArea) {
@@ -113,27 +157,8 @@ static NSString *const MesloDownload =
 }
 - (void)drawRect:(NSRect)dirty {
     BOOL selected = self.state == NSControlStateValueOn;
-    NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:10 yRadius:10];
-    if (selected) {
-        BOOL dark = [[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
-        [(dark ? [NSColor colorWithSRGBRed:65/255.0 green:70/255.0 blue:78/255.0 alpha:1] : NSColor.whiteColor) setFill];
-        [shape fill];
-    }
-    BOOL focused = self.window.keyWindow && self.window.firstResponder == self;
-    if (focused || self.highlighted || (self.window.keyWindow && NSPointInRect([self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil], self.visibleRect))) {
-        [[NSColor.labelColor colorWithAlphaComponent:focused ? .16 : (self.highlighted ? .11 : .055)] setFill];
-        [shape fill];
-    }
+    [self updateFill];
     CGFloat center = NSMidX(self.bounds);
-    NSRect icon = NSMakeRect(center - 20, 9, 40, 40);
-    CGContextRef context = NSGraphicsContext.currentContext.CGContext;
-    if (self.image.isTemplate) CGContextBeginTransparencyLayer(context, NULL);
-    [self.image drawInRect:icon fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
-    if (self.image.isTemplate) {
-        [NSColor.labelColor setFill];
-        NSRectFillUsingOperation(icon, NSCompositingOperationSourceIn);
-        CGContextEndTransparencyLayer(context);
-    }
     NSDictionary *attrs = @{NSFontAttributeName:XInterfaceFont(13, selected ? NSFontWeightSemibold : NSFontWeightRegular),
                             NSForegroundColorAttributeName:NSColor.labelColor};
     NSSize size = [self.title sizeWithAttributes:attrs];
@@ -160,12 +185,15 @@ static NSString *const MesloDownload =
 }
 - (void)drawRect:(NSRect)dirty {
     BOOL focused = self.window.firstResponder == self;
-    if (self.current || focused || self.highlighted) {
-        CGFloat opacity = self.highlighted ? .22 : (focused ? .16 : .10);
+    BOOL solid = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency ||
+                 NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast;
+    if ((self.current && solid) || focused || self.highlighted) {
+        CGFloat opacity = self.highlighted ? .16 : (solid ? .18 : .05);
         [[NSColor.labelColor colorWithAlphaComponent:opacity] setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:7 yRadius:7] fill];
+        CGFloat radius = NSHeight(self.bounds) / 2;
+        [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:radius yRadius:radius] fill];
     }
-    NSColor *ink = self.current ? NSColor.labelColor : NSColor.secondaryLabelColor;
+    NSColor *ink = self.current ? NSColor.labelColor : [NSColor.labelColor colorWithAlphaComponent:.78];
     NSImageSymbolConfiguration *style = [NSImageSymbolConfiguration configurationWithPaletteColors:@[ ink ]];
     NSImage *image = [self.symbol imageWithSymbolConfiguration:style];
     CGFloat factor = MIN(17 / MAX(1, image.size.width), 17 / MAX(1, image.size.height));
@@ -247,6 +275,9 @@ static NSString *const MesloDownload =
     NSMutableIndexSet *_loadedPages;
     NSStackView *_navigation;
     NSView *_rail;
+    NSView *_backdrop;
+    XSTSelectionGlass *_selectionGlass;
+    NSView *_veil;
     SidebarDivider *_divider;
     CGFloat _preferredSidebarWidth;
     NSMutableArray<NSView *> *_pages;
@@ -286,7 +317,7 @@ static NSString *const MesloDownload =
     button.bordered = NO;
     button.tag = _pages.count;
     button.wantsLayer = YES;
-    button.layer.cornerRadius = 6;
+    button.layer.cornerRadius = 18;
     [button.heightAnchor constraintEqualToConstant:36].active = YES;
     [_navigation addArrangedSubview:button];
     [button.widthAnchor constraintEqualToAnchor:_navigation.widthAnchor].active = YES;
@@ -430,7 +461,8 @@ static NSControl *FocusableSetting(NSView *view) {
 }
 - (void)installSearchInRail:(NSView *)rail {
     _searchIndex = [NSMutableArray array];
-    XSTSearchWell *well = [[XSTSearchWell alloc] initWithFrame:NSMakeRect(12, NSHeight(rail.bounds) - 98, 150, 24)];
+    CGFloat y = NSHeight(rail.bounds) - SettingsSearchTop - XSTSettingsFieldHeight;
+    XSTSearchWell *well = [[XSTSearchWell alloc] initWithFrame:NSMakeRect(12, y, NSWidth(rail.bounds) - 24, XSTSettingsFieldHeight)];
     well.autoresizingMask = NSViewMinYMargin | NSViewWidthSizable;
     _settingsSearch = well.field;
     _settingsSearch.placeholderString = XText(@"搜索设置", @"Search settings");
@@ -544,7 +576,7 @@ static NSControl *FocusableSetting(NSView *view) {
     return MAX(144, MIN(maximum, round(width)));
 }
 - (void)resizeDocument:(NSNotification *)notification {
-    NSSize size = self.window.contentView.bounds.size;
+    NSSize size = self.window.contentLayoutRect.size;
     CGFloat width = [self constrainedSidebarWidth:_preferredSidebarWidth];
     _rail.frame = NSMakeRect(0, 0, width, size.height);
     _scroll.frame = NSMakeRect(width, 30, size.width - width, size.height - 30);
@@ -555,6 +587,8 @@ static NSControl *FocusableSetting(NSView *view) {
     NSSize viewport = _scroll.contentSize;
     [_canvas setFrameSize:NSMakeSize(viewport.width, NSHeight(_canvas.frame))];
     [self.window.contentView layoutSubtreeIfNeeded];
+    NSButton *selected = _navButtons[_selectedPage];
+    _selectionGlass.frame = [selected convertRect:selected.bounds toView:_rail];
     CGFloat height = ceil(_sections[_selectedPage].fittingSize.height + 56);
     [_canvas setFrameSize:NSMakeSize(viewport.width, MAX(viewport.height, height))];
 }
@@ -676,7 +710,9 @@ static NSControl *FocusableSetting(NSView *view) {
     }
     [super observeValueForKeyPath:path ofObject:object change:change context:context];
 }
+- (void)displayOptionsChanged:(NSNotification *)note { [self refresh]; }
 - (void)dealloc {
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
     [NSApp removeObserver:self forKeyPath:@"effectiveAppearance" context:&SettingsAppearanceContext];
     if (_keyMonitor)
         [NSEvent removeMonitor:_keyMonitor];
@@ -690,12 +726,12 @@ static NSControl *FocusableSetting(NSView *view) {
     label.font = XInterfaceFont(12, NSFontWeightSemibold);
     label.textColor = NSColor.secondaryLabelColor;
     [_section addArrangedSubview:label];
-    [_section setCustomSpacing:9 afterView:label];
+    [_section setCustomSpacing:8 afterView:label];
     NSBox *surface = [NSBox new];
     surface.boxType = NSBoxCustom;
     surface.titlePosition = NSNoTitle;
     surface.borderWidth = 0;
-    surface.cornerRadius = 9;
+    surface.cornerRadius = 12;
     [_groupSurfaces addObject:surface];
     surface.contentViewMargins = NSZeroSize;
     [_section addArrangedSubview:surface];
@@ -703,7 +739,7 @@ static NSControl *FocusableSetting(NSView *view) {
     _content = [NSStackView new];
     _content.orientation = NSUserInterfaceLayoutOrientationVertical;
     _content.alignment = NSLayoutAttributeLeading;
-    _content.spacing = 9;
+    _content.spacing = 8;
     _content.translatesAutoresizingMaskIntoConstraints = NO;
     [surface.contentView addSubview:_content];
     [NSLayoutConstraint activateConstraints:@[
@@ -996,10 +1032,11 @@ static NSControl *FocusableSetting(NSView *view) {
 - (void)selectAppIcon:(IconChoiceButton *)button {
     BOOL changed = ![_config.values[@"appIcon"] isEqual:button.identifier];
     [_config setValueAt:@[ @"appIcon" ] value:button.identifier];
-    if (!changed || ![_config.values[@"appIcon"] isEqual:button.identifier] || !XMotionEnabled()) return;
-    // Pulse only the sidebar preview, never the radio button or its hit area.
-    _sidebarLogo.wantsLayer = YES;
-    CALayer *layer = _sidebarLogo.layer;
+    if (!changed || ![_config.values[@"appIcon"] isEqual:button.identifier]) return;
+    for (IconChoiceButton *choice in _iconChoices)
+        [choice.preview.layer removeAnimationForKey:@"xst.icon"];
+    if (!XMotionEnabled()) return;
+    CALayer *layer = button.preview.layer;
     CGFloat dx = (.5 - layer.anchorPoint.x) * NSWidth(layer.bounds);
     CGFloat dy = (.5 - layer.anchorPoint.y) * NSHeight(layer.bounds);
     CAKeyframeAnimation *pulse = [CAKeyframeAnimation animationWithKeyPath:@"transform"];
@@ -1012,19 +1049,15 @@ static NSControl *FocusableSetting(NSView *view) {
     pulse.values = frames;
     pulse.keyTimes = @[@0, @0.65, @1];
     pulse.duration = .18;
-    CAMediaTimingFunction *ease = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    CAMediaTimingFunction *ease = [CAMediaTimingFunction functionWithControlPoints:.2 :0 :.3 :1];
     pulse.timingFunctions = @[ease, ease];
     [layer addAnimation:pulse forKey:@"xst.icon"];
 }
 - (void)buildAppIconChoices {
     [self group:XText(@"应用图标", @"App icon")];
     NSStackView *choices = [NSStackView new];
-    choices.spacing = 4;
+    choices.spacing = 8;
     choices.distribution = NSStackViewDistributionFillEqually;
-    choices.edgeInsets = NSEdgeInsetsMake(4, 4, 4, 4);
-    choices.wantsLayer = YES;
-    choices.layer.cornerRadius = 13;
-    choices.layer.backgroundColor = [NSColor colorWithSRGBRed:.35 green:.39 blue:.43 alpha:.08].CGColor;
     [choices setAccessibilityRole:NSAccessibilityRadioGroupRole];
     [choices setAccessibilityLabel:XText(@"应用图标", @"App icon")];
     for (NSString *style in @[@"cursor-cat", @"classic"]) {
@@ -1032,11 +1065,25 @@ static NSControl *FocusableSetting(NSView *view) {
         IconChoiceButton *button = [IconChoiceButton buttonWithTitle:name target:self action:@selector(selectAppIcon:)];
         [button setButtonType:NSButtonTypeRadio];
         button.identifier = style;
+        button.wantsLayer = YES;
+        button.layer.cornerRadius = 10;
         button.bordered = NO;
         button.focusRingType = NSFocusRingTypeNone;
-        BOOL classic = [style isEqual:@"classic"];
-        button.image = [NSBundle.mainBundle imageForResource:classic ? @"ClassicPreview" : @"CursorCatPreview"];
-        if (classic) button.image.template = YES;
+        button.image = SettingsMark(style);
+        NSImageView *preview = [NSImageView imageViewWithImage:button.image];
+        preview.contentTintColor = button.image.isTemplate ? NSColor.labelColor : nil;
+        preview.imageScaling = NSImageScaleProportionallyUpOrDown;
+        preview.wantsLayer = YES;
+        preview.translatesAutoresizingMaskIntoConstraints = NO;
+        [preview setAccessibilityElement:NO];
+        [button addSubview:preview];
+        button.preview = preview;
+        [NSLayoutConstraint activateConstraints:@[
+            [preview.widthAnchor constraintEqualToConstant:40],
+            [preview.heightAnchor constraintEqualToConstant:40],
+            [preview.centerXAnchor constraintEqualToAnchor:button.centerXAnchor],
+            [preview.topAnchor constraintEqualToAnchor:button.topAnchor constant:9]
+        ]];
         [button setAccessibilityElement:YES];
         [button setAccessibilityRole:NSAccessibilityRadioButtonRole];
         [button setAccessibilityLabel:name];
@@ -1199,7 +1246,7 @@ static NSControl *FocusableSetting(NSView *view) {
     XOpenProjectRepository();
 }
 - (void)buildRemoteHosts {
-    [self group:XText(@"已保存的主机", @"Saved hosts")];
+    [self group:XText(@"SSH 主机连接", @"SSH Connections")];
     _remoteHosts = [[RemoteHostsView alloc] initWithConfig:_config];
     __weak Settings *weak = self;
     _remoteHosts.connect = ^(NSString *identifier) {
@@ -1208,7 +1255,7 @@ static NSControl *FocusableSetting(NSView *view) {
     };
     [_content addArrangedSubview:_remoteHosts];
     [_remoteHosts.widthAnchor constraintEqualToAnchor:_content.widthAnchor].active = YES;
-    [self indexSetting:_remoteHosts.addButton.title view:_remoteHosts.addButton keys:@[@"remoteHosts", @"SSH", @"SFTP"]];
+    [self indexSetting:_remoteHosts.addButton.title view:_remoteHosts.addButton keys:@[@"remoteHosts", @"SSH", @"SFTP", XText(@"已保存的主机", @"Saved hosts")]];
 }
 - (void)refreshRemoteHosts {
     if (![_remoteHosts refresh]) return;
@@ -1283,20 +1330,53 @@ static NSControl *FocusableSetting(NSView *view) {
 - (instancetype)initWithConfig:(Config *)cfg page:(SettingsPage)page {
     NSWindow *w = [[SettingsWindow alloc] initWithContentRect:NSMakeRect(0, 0, 776, 560)
                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                                                        NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
+                                                        NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable |
+                                                        NSWindowStyleMaskFullSizeContentView
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
     if (!(self = [super initWithWindow:w]))
         return nil;
     _config = cfg;
     _controls = [NSMutableArray array];
-    w.contentMinSize = NSMakeSize(736, 375);
+    CGFloat titleHeight = NSHeight(w.frame) - NSHeight(w.contentLayoutRect);
+    [w setContentSize:NSMakeSize(776, 560 + titleHeight)];
+    w.contentMinSize = NSMakeSize(736, 375 + titleHeight);
     w.collectionBehavior |= NSWindowCollectionBehaviorFullScreenNone;
     w.title = XText(@"xst 设置", @"xst Settings");
     [w center];
     _groupSurfaces = [NSMutableArray array];
     w.titlebarAppearsTransparent = YES;
     w.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    // Keep the system blur at full strength. Only the theme overlay is translucent.
+    _veil = [NSView new];
+    _veil.wantsLayer = YES;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        // Keep the glass rim outside the window. Regular glass diffuses text
+        // while retaining local highlights from the desktop behind the window.
+        NSGlassEffectView *glass = [[NSGlassEffectView alloc] initWithFrame:NSInsetRect(w.contentView.bounds, -10, -10)];
+        glass.style = NSGlassEffectViewStyleRegular;
+        glass.cornerRadius = 0;
+        _veil.frame = glass.bounds;
+        glass.contentView = _veil;
+        _backdrop = glass;
+    } else
+#endif
+    {
+        NSVisualEffectView *frost = [[NSVisualEffectView alloc] initWithFrame:w.contentView.bounds];
+        frost.material = NSVisualEffectMaterialMenu;
+        frost.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        frost.state = NSVisualEffectStateActive;
+        _veil.frame = frost.bounds;
+        _veil.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [frost addSubview:_veil];
+        _backdrop = frost;
+    }
+    _backdrop.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [_backdrop setAccessibilityElement:NO];
+    [w.contentView addSubview:_backdrop];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(displayOptionsChanged:)
+        name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
     _hexValues = [NSMutableDictionary dictionary];
     _sections = [NSMutableArray array];
     _loadedPages = [NSMutableIndexSet indexSet];
@@ -1308,7 +1388,6 @@ static NSControl *FocusableSetting(NSView *view) {
     rail.autoresizingMask = NSViewHeightSizable;
     [w.contentView addSubview:rail];
     _sidebarLogo = [NSImageView new];
-    _sidebarLogo.contentTintColor = NSColor.labelColor;
     _sidebarLogo.imageScaling = NSImageScaleProportionallyUpOrDown;
     _sidebarLogo.frame = NSMakeRect(24, 504, 26, 26);
     _sidebarLogo.autoresizingMask = NSViewMinYMargin;
@@ -1319,13 +1398,15 @@ static NSControl *FocusableSetting(NSView *view) {
     [brand setFrameOrigin:NSMakePoint(59, round(NSMidY(_sidebarLogo.frame) - NSHeight(brand.frame) / 2))];
     brand.autoresizingMask = NSViewMinYMargin;
     [rail addSubview:brand];
+    _selectionGlass = [XSTSelectionGlass new];
+    [rail addSubview:_selectionGlass];
     _navigation = [NSStackView new];
     _navigation.orientation = NSUserInterfaceLayoutOrientationVertical;
-    _navigation.spacing = 5;
+    _navigation.spacing = 4;
     _navigation.translatesAutoresizingMaskIntoConstraints = NO;
     [rail addSubview:_navigation];
     [NSLayoutConstraint activateConstraints:@[
-        [_navigation.topAnchor constraintEqualToAnchor:rail.topAnchor constant:111],
+        [_navigation.topAnchor constraintEqualToAnchor:rail.topAnchor constant:SettingsSearchTop + XSTSettingsFieldHeight + 12],
         [_navigation.leadingAnchor constraintEqualToAnchor:rail.leadingAnchor constant:12],
         [_navigation.trailingAnchor constraintEqualToAnchor:rail.trailingAnchor constant:-12]
     ]];
@@ -1447,10 +1528,13 @@ static NSControl *FocusableSetting(NSView *view) {
     NSString *style = _config.values[@"appIcon"];
     if (![_shownAppIcon isEqual:style]) {
         _shownAppIcon = [style copy];
-        _sidebarLogo.image = XMenuIcon(style);
+        _sidebarLogo.image = SettingsMark(style);
+        _sidebarLogo.contentTintColor = _sidebarLogo.image.isTemplate ? NSColor.labelColor : nil;
         if (_aboutLogo) _aboutLogo.image = XAppIcon(style, 72);
     }
     for (IconChoiceButton *choice in _iconChoices) {
+        choice.accent = XColor(_config.colors[@"accent"]);
+        choice.needsDisplay = YES;
         choice.state = [choice.identifier isEqual:style] ? NSControlStateValueOn : NSControlStateValueOff;
         [choice setAccessibilityValue:@(choice.state)];
     }
@@ -1459,9 +1543,17 @@ static NSControl *FocusableSetting(NSView *view) {
     CGFloat brightness = .2126 * ground.redComponent + .7152 * ground.greenComponent + .0722 * ground.blueComponent;
     BOOL dark = brightness < .48;
     self.window.appearance = [NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
-    self.window.backgroundColor = ground;
-    NSColor *raised = [ground blendedColorWithFraction:dark ? .065 : .045
-                                               ofColor:dark ? NSColor.whiteColor : NSColor.blackColor];
+    NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+    BOOL solid = workspace.accessibilityDisplayShouldReduceTransparency || workspace.accessibilityDisplayShouldIncreaseContrast;
+    self.window.opaque = solid;
+    self.window.backgroundColor = solid ? ground : NSColor.clearColor;
+    _backdrop.hidden = solid;
+    NSColor *accent = XColor(colors[@"accent"]);
+    [_selectionGlass applyInk:XColor(colors[@"foreground"]) accent:accent dark:dark];
+    NSColor *wash = [ground blendedColorWithFraction:dark ? .055 : .045 ofColor:accent];
+    _veil.layer.backgroundColor = [wash colorWithAlphaComponent:dark ? .42 : .50].CGColor;
+    NSColor *raised = [ground blendedColorWithFraction:dark ? .075 : .045 ofColor:XColor(colors[@"foreground"])];
+    if (!solid) raised = [XColor(colors[@"foreground"]) colorWithAlphaComponent:dark ? .075 : .055];
     for (NSBox *group in _groupSurfaces) group.fillColor = raised;
     NSString *mode = _config.themeName;
     if (_preset && ![_presetMode isEqual:mode]) {

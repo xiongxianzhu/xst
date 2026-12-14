@@ -97,6 +97,12 @@ static BOOL Number(id v, double lo, double hi) {
 NSString *XSSHDestination(NSDictionary *profile) {
     return [profile[@"user"] length] ? [NSString stringWithFormat:@"%@@%@", profile[@"user"], profile[@"host"]] : profile[@"host"];
 }
+NSString *XSSHPasswordAccount(NSDictionary *profile) {
+    NSString *ref = profile[@"passwordRef"];
+    if (!ref.length || [ref isEqual:@"prompt"]) return nil;
+    return [NSString stringWithFormat:@"%@/%@/%ld/%@", profile[@"id"], ref,
+            (long)[profile[@"port"] integerValue], XSSHDestination(profile)];
+}
 NSString *XRemoteHostError(NSDictionary *p) {
     if (![p isKindOfClass:NSDictionary.class] || ![p[@"id"] isKindOfClass:NSString.class] ||
         ![[NSUUID alloc] initWithUUIDString:p[@"id"]]) return @"remoteHosts.id";
@@ -120,6 +126,10 @@ NSString *XRemoteHostError(NSDictionary *p) {
     if (key && (![key isKindOfClass:NSString.class] || (key.length && (!key.stringByExpandingTildeInPath.isAbsolutePath ||
         [key rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound))))
         return XText(@"私钥文件需要使用绝对路径或 ~/ 路径。", @"Use an absolute or ~/ path for the identity file.");
+    NSString *ref = p[@"passwordRef"];
+    if (p[@"password"] || (ref && (key.length || ![ref isKindOfClass:NSString.class] ||
+        (![ref isEqual:@"prompt"] && ![[NSUUID alloc] initWithUUIDString:ref]))))
+        return XText(@"请在设置中选择密码或私钥，配置文件不能包含明文密码。", @"Choose a password or key in Settings. Plaintext passwords are not allowed.");
     return nil;
 }
 static NSString *Validate(id v) {

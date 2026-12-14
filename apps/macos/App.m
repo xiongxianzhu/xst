@@ -63,8 +63,22 @@
     [self makeKeyAndOrderFront:nil];
 }
 - (void)sendEvent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown && event.keyCode == 53 && [_workspace cancelTabDrag]) return;
     [super sendEvent:event];
-    if (event.type != NSEventTypeFlagsChanged || !self.keyWindow) return;
+    if (!self.keyWindow) return;
+    // The underlying terminal also receives tracking events over the search bar.
+    // Resolve the topmost control after AppKit has dispatched those events.
+    if (event.type == NSEventTypeMouseMoved || event.type == NSEventTypeCursorUpdate ||
+        event.type == NSEventTypeMouseEntered || event.type == NSEventTypeLeftMouseUp ||
+        event.type == NSEventTypeFlagsChanged) {
+        NSPoint point = event.type == NSEventTypeFlagsChanged ? self.mouseLocationOutsideOfEventStream : event.locationInWindow;
+        NSCursor *cursor = [_workspace searchCursorAtWindowPoint:point];
+        if (cursor) {
+            [cursor set];
+            return;
+        }
+    }
+    if (event.type != NSEventTypeFlagsChanged) return;
     NSView *content = self.contentView;
     NSView *hit = [content hitTest:[content.superview convertPoint:self.mouseLocationOutsideOfEventStream fromView:nil]];
     if ([hit isKindOfClass:Terminal.class]) [(Terminal *)hit updateDirectoryCursor:event.modifierFlags];
@@ -529,8 +543,33 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
 - (void)openFile:(id)sender {
     [_config openFile];
 }
+static NSImage *DownloadRing(CGFloat fraction) {
+    NSImage *image = [NSImage imageWithSize:NSMakeSize(16, 16) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+        NSBezierPath *track = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(rect, 1.5, 1.5)];
+        track.lineWidth = 2.5;
+        [[NSColor.blackColor colorWithAlphaComponent:0.25] setStroke];
+        [track stroke];
+        if (fraction <= 0) return YES;
+        [NSColor.blackColor setStroke];
+        if (fraction >= 1) {
+            [track stroke];
+            return YES;
+        }
+        NSBezierPath *arc = [NSBezierPath bezierPath];
+        [arc appendBezierPathWithArcWithCenter:NSMakePoint(8, 8) radius:6.5
+                                   startAngle:90 endAngle:90 - 360 * fraction clockwise:YES];
+        arc.lineWidth = track.lineWidth;
+        [arc stroke];
+        return YES;
+    }];
+    image.template = YES;
+    return image;
+}
 - (void)refreshReleaseButtons {
     NSString *tag = _updates.availableTag;
+    NSNumber *percent = _updates.downloadPercent;
+    NSImage *image = percent ? DownloadRing(percent.doubleValue / 100) :
+        [NSImage imageWithSystemSymbolName:_updates.availabilitySymbol accessibilityDescription:nil];
     for (TerminalWindow *win in _windows) {
         if (!tag) {
             if (win.releaseAccessory) {
@@ -553,7 +592,7 @@ static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
         }
         NSButton *button = (NSButton *)win.releaseAccessory.view;
         button.contentTintColor = XColor(_config.colors[@"accent"]);
-        button.image = [NSImage imageWithSystemSymbolName:_updates.availabilitySymbol accessibilityDescription:nil];
+        button.image = image;
         button.toolTip = _updates.availabilityText;
         [button setAccessibilityLabel:button.toolTip];
     }

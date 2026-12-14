@@ -4,6 +4,8 @@
 - (instancetype)initWithConfig:(Config *)config shell:(NSString *)shell;
 @property(nonatomic, copy) void (^empty)(void);
 - (NSMenu *)sessionMenu;
+- (NSCursor *)searchCursorAtWindowPoint:(NSPoint)point;
+- (BOOL)cancelTabDrag;
 - (void)newTab:(id)sender;
 - (void)openRemoteHost:(NSDictionary *)profile;
 - (void)openRemoteFiles:(id)sender;

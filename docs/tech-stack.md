@@ -137,11 +137,17 @@ python3 scripts/bench-macos-memory.py --xst-only --workload distinct --rounds 2
 
 远程标签通过系统 OpenSSH 建立交互式 SSH 会话；两端的文件窗口在后台串行使用共享 Rust SFTP v3 客户端。macOS 在每个 SSH 会话的私有目录中创建控制套接字，文件传输复用该会话；Windows 使用系统 OpenSSH 的独立子进程。文件名以协议字段传输，上传完成后才发布到所选目标路径。[SFTP 实现](../crates/xst-core/src/sftp/mod.rs) · [C 接口](../crates/xst-core/include/xst_core.h)
 
-应用图标由配置项 `appIcon` 控制。`cursor-cat` 为默认的幻彩光标猫，`classic` 为经典终端提示符。缺少该项的旧配置采用默认图标。macOS 主程序与设置助手均打包两套图像，程序坞使用彩色图标，菜单栏与设置侧栏由 AppKit 为单色模板着色。Windows 在可执行文件中嵌入两套图标资源，按选择更新窗口图标。[光标猫素材](../assets/icons/cursor-cat) · [经典图标](../assets/xst.svg)
+应用图标由配置项 `appIcon` 控制。`cursor-cat` 为默认的幻彩光标猫，`classic` 为经典终端提示符。缺少该项的旧配置采用默认图标。macOS 主程序与设置助手均打包两套图像，程序坞和设置侧栏保留幻彩光标猫的彩色图像，菜单栏由 AppKit 为单色模板着色。Windows 在可执行文件中嵌入两套图标资源，按选择更新窗口图标。[光标猫素材](../assets/icons/cursor-cat) · [经典图标](../assets/xst.svg)
 
 macOS 标题栏与正文共用透明窗口，主题底色和背景图在同一图层组内合成。背景不透明度默认 94%，可调范围为 0% 到 100%。文字、光标与搜索栏独立绘制。设置通过应用菜单或 ⌘, 打开。
 
 设置支持系统等宽字体与用户字体、字号、光标形状与颜色、独立明暗调色板。ANSI 16 色可编辑，程序显式请求的 RGB 内容使用原色。Core Text 按显示缩放和窗口色彩空间绘制脏行。每行的位图只延伸到最后一个有文字、背景色或选区的单元格，空行无需位图。Core Animation 在滚屏时移动已有图层，终端隐藏后释放行位图。启动、更新源和配置路径见 [README](../README.md)。
+
+### macOS SSH 认证
+
+远程主机未设置 `passwordRef` 时沿用私钥与 OpenSSH 配置。值为 `prompt` 时在终端输入密码，UUID 则引用当前用户钥匙串中的凭据。引用与主机 ID、地址、用户名和端口绑定。保存新密码时先创建独立凭据，配置写入成功后删除旧凭据，写入失败时回收新凭据。
+
+[Session.m](../apps/macos/Session.m) 仅向系统 SSH 传递凭据引用和辅助程序路径。由 [设置助手](../apps/macos/settings-helper/main.m) 处理 OpenSSH 的密码询问，[SSHPassword.m](../apps/macos/SSHPassword.m) 校验调用进程并访问钥匙串。主机指纹确认仍交给用户，SFTP 继续复用已认证的控制套接字。布局只记录主机 ID。
 
 ## 从空目录到公开预览
 

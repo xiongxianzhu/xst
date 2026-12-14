@@ -51,6 +51,10 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
     NSString *_repo, *_version;
     NSURLSession *_network;
     NSURLSessionDownloadTask *_download;
+    NSTimer *_progressTimer;
+    int64_t _received, _expected;
+    __weak NSTextField *_progressLabel;
+    __weak NSProgressIndicator *_progressBar;
     NSString *_transferTag;
     NSFileHandle *_consent;
     NSAlert *_pendingAlert, *_shownAlert;
@@ -143,6 +147,7 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
     _monitoring = NO;
     _manual = NO;
     [_checkReplies removeAllObjects];
+    [self stopDownloadProgress];
     [_download cancel];
     _download = nil;
     _transferTag = nil;
@@ -176,17 +181,73 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
     return !_transferTag && [tag isEqual:_state[@"ignored"]] ? nil : tag;
 }
 - (NSString *)availabilitySymbol {
+    if (_transferTag && !_download && !_consent) return @"checkmark.shield";
     return _consent ? @"arrow.clockwise.circle.fill" : (_transferTag ? @"arrow.down.circle.fill" : @"arrow.down.circle");
 }
+- (NSNumber *)downloadPercent {
+    if (!_download || _expected <= 0) return nil;
+    return @((NSInteger)MIN(100.0, 100.0 * _received / _expected));
+}
 - (NSString *)availabilityText {
+    if (_download) {
+        NSNumber *percent = self.downloadPercent;
+        NSString *amount = percent ? [NSString stringWithFormat:@"%@%%", percent] :
+            [NSByteCountFormatter stringFromByteCount:_received countStyle:NSByteCountFormatterCountStyleFile];
+        return [NSString stringWithFormat:XText(@"正在下载 %@ · %@", @"Downloading %@ · %@"), _transferTag, amount];
+    }
     NSString *format = _consent ? XText(@"重启更新到 %@", @"Restart to update to %@") :
-        (_transferTag ? XText(@"正在准备更新 %@", @"Preparing update %@") : XText(@"发现新版本 %@", @"New version %@"));
+        (_transferTag ? XText(@"正在校验更新 %@", @"Verifying update %@") : XText(@"发现新版本 %@", @"New version %@"));
     return [NSString stringWithFormat:format, self.availableTag ?: @""];
+}
+- (void)refreshProgress {
+    if (_progressLabel) {
+        _progressLabel.stringValue = self.availabilityText;
+        NSNumber *percent = self.downloadPercent;
+        _progressBar.indeterminate = !percent;
+        if (percent) {
+            [_progressBar stopAnimation:nil];
+            _progressBar.doubleValue = percent.doubleValue;
+        } else {
+            [_progressBar startAnimation:nil];
+        }
+    }
+    if (_availabilityChanged) _availabilityChanged();
+}
+- (void)sampleDownload {
+    int64_t received = MAX(0, _download.countOfBytesReceived);
+    int64_t expected = _download.countOfBytesExpectedToReceive;
+    if (_received == received && _expected == expected) return;
+    NSNumber *previous = self.downloadPercent;
+    _received = received;
+    _expected = expected;
+    if (![previous isEqual:self.downloadPercent]) [self refreshProgress];
+}
+- (void)stopDownloadProgress {
+    [_progressTimer invalidate];
+    _progressTimer = nil;
+    _received = _expected = 0;
+}
+- (void)showProgress {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = XText(@"后台更新", @"Background Update");
+    NSView *view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 248, 42)];
+    NSTextField *label = [NSTextField labelWithString:@""];
+    label.frame = NSMakeRect(0, 20, 248, 20);
+    label.alignment = NSTextAlignmentCenter;
+    [view addSubview:label];
+    NSProgressIndicator *bar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0, 0, 248, 16)];
+    [view addSubview:bar];
+    alert.accessoryView = view;
+    _progressLabel = label;
+    _progressBar = bar;
+    [self refreshProgress];
+    [alert addButtonWithTitle:XText(@"关闭", @"Close")];
+    [self presentAlert:alert response:nil];
 }
 - (void)showAvailableRelease {
     if (_pendingAlert || _shownAlert) { [self presentPendingAlert]; return; }
     if (_consent) { [self confirmRestart]; return; }
-    if (_transferTag) { [self message:self.availabilityText detail:XText(@"下载和校验在后台进行。", @"Downloading and verifying in the background.") url:nil]; return; }
+    if (_transferTag) { [self showProgress]; return; }
     if (self.availableTag) [self presentTag:self.availableTag notes:_state[@"notes"] ?: @""];
 }
 - (BOOL)showReleaseForTag:(NSString *)tag {
@@ -294,7 +355,6 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://github.com/%@/releases/download/%@/%@", _repo, tag, file]];
     if (!_network) _network = NSURLSession.sharedSession;
     _transferTag = tag;
-    if (_availabilityChanged) _availabilityChanged();
     _download = [_network downloadTaskWithURL:url completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
         NSFileManager *fm = NSFileManager.defaultManager;
         NSURL *dir = [[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
@@ -303,8 +363,10 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
             [fm createDirectoryAtURL:dir withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:nil] &&
             [fm moveItemAtURL:location toURL:image error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
+            [self stopDownloadProgress];
             self->_download = nil;
             BOOL prepare = saved && self->_monitoring;
+            if (prepare) [self refreshProgress];
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                 NSFileHandle *consent = nil;
                 if (prepare) {
@@ -331,6 +393,11 @@ typedef void (^UpdateAlertResponse)(Updates *, NSModalResponse);
                 });
             });
         });
+    }];
+    [self refreshProgress];
+    __weak Updates *weak = self;
+    _progressTimer = [NSTimer scheduledTimerWithTimeInterval:0.15 repeats:YES block:^(NSTimer *timer) {
+        [weak sampleDownload];
     }];
     [_download resume];
 }

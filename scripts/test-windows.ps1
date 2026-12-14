@@ -106,6 +106,7 @@ public static class XstTestWindow {
         double scale=GetDpiForWindow(w)/96.0;
         var pos=(IntPtr)((int)(r.Right*.75+5*scale)+((int)Math.Round(41*scale)<<16));
         SendMessage(w,0x201,(IntPtr)1,pos);
+        SendMessage(w,0x200,(IntPtr)1,IntPtr.Add(pos,(int)Math.Round(2*scale)));
         SendMessage(w,0x202,IntPtr.Zero,pos);
         SendMessage(w,0x203,(IntPtr)1,pos);
         SendMessage(w,0x202,IntPtr.Zero,pos);
@@ -326,6 +327,22 @@ try {
     $search=$settings.FindFirst([Windows.Automation.TreeScope]::Descendants,$searchId)
     if (!$search) { throw '未找到设置搜索框' }
     $editType=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit)
+    $sizePicker=Find-Setting $settings '字号（pt）' ([Windows.Automation.ControlType]::ComboBox)
+    if ($sizePicker.FindFirst([Windows.Automation.TreeScope]::Descendants,$editType)) {
+        throw '字号选择器不应包含可编辑文本框'
+    }
+    $sizePopup=$sizePicker.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
+    foreach ($pt in 15,14) {
+        $sizePopup.Expand()
+        $sizeOption=Find-Setting $settings ([string]$pt) ([Windows.Automation.ControlType]::ListItem)
+        $sizeOption.GetCurrentPattern($selection).Select()
+        if ($sizePopup.Current.ExpandCollapseState -eq [Windows.Automation.ExpandCollapseState]::Expanded) {
+            $sizePopup.Collapse()
+        }
+        if ((Get-Content -Raw (Join-Path $runDir 'settings.ini')) -notmatch "(?m)^size=$pt\r?$") {
+            throw "选择字号 $pt 后未即时保存"
+        }
+    }
     $searchInput=$search.FindFirst([Windows.Automation.TreeScope]::Descendants,$editType)
     if (!$searchInput) { $searchInput=$search }
     $searchInput.SetFocus()

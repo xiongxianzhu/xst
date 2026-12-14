@@ -17,3 +17,4 @@
 NSArray<NSString *> *XShells(void);
 NSString *XDefaultShell(void);
 NSString *XTerminalTypeInDatabase(NSString *directory);
+NSArray<NSString *> *XSSHArguments(NSDictionary *profile, NSString *controlPath, NSMutableDictionary *environment);

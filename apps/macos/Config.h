@@ -15,6 +15,7 @@
 NSColor *XColor(NSString *hex);
 NSString *XHex(NSColor *color);
 NSString *XRemoteHostError(NSDictionary *profile);
+NSString *XSSHPasswordAccount(NSDictionary *profile);
 NSString *XSSHDestination(NSDictionary *profile);
 
 NSDictionary *XThemePresets(NSString *mode);

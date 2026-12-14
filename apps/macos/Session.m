@@ -44,6 +44,28 @@ static dispatch_queue_t PTYReadQueue(void) {
     });
     return queue;
 }
+NSArray<NSString *> *XSSHArguments(NSDictionary *profile, NSString *controlPath, NSMutableDictionary *environment) {
+    NSMutableArray *args = [@[@"ssh", @"-t", @"-M", @"-S", controlPath, @"-oControlPersist=no"] mutableCopy];
+    NSNumber *port = profile[@"port"];
+    if (port.integerValue) [args addObjectsFromArray:@[@"-p", port.stringValue]];
+    NSString *key = profile[@"identityFile"];
+    if (profile[@"passwordRef"]) {
+        [args addObjectsFromArray:@[@"-oPreferredAuthentications=password", @"-oPasswordAuthentication=yes"]];
+        [environment removeObjectsForKeys:@[@"SSH_ASKPASS", @"SSH_ASKPASS_REQUIRE", @"SSH_ASKPASS_PROMPT", @"XST_SSH_ACCOUNT"]];
+        NSString *account = XSSHPasswordAccount(profile);
+        if (account) {
+            environment[@"SSH_ASKPASS"] = [NSBundle.mainBundle.bundleURL
+                URLByAppendingPathComponent:@"Contents/Helpers/xst-settings.app/Contents/MacOS/xst-settings"].path;
+            environment[@"SSH_ASKPASS_REQUIRE"] = @"force";
+            environment[@"XST_SSH_ACCOUNT"] = account;
+            [args addObject:@"-oNumberOfPasswordPrompts=1"];
+        }
+    } else if (key.length) {
+        [args addObjectsFromArray:@[@"-i", key.stringByExpandingTildeInPath]];
+    }
+    [args addObjectsFromArray:@[@"--", XSSHDestination(profile)]];
+    return args;
+}
 @implementation Session {
     int _master;
     pid_t _pid;
@@ -88,23 +110,19 @@ static dispatch_queue_t PTYReadQueue(void) {
     }
     if (!env[@"LANG"])
         env[@"LANG"] = @"en_US.UTF-8";
+    NSString *program = remote ? @"/usr/bin/ssh" : shell;
+    NSArray<NSString *> *arguments;
+    if (remote) {
+        arguments = XSSHArguments(self.remoteHost, _controlPath, env);
+    } else {
+        NSString *login = [@"-" stringByAppendingString:shell.lastPathComponent];
+        arguments = initFish ? @[login, @"-i", @"-C", @"source \"$XST_FISH_INTEGRATION\"; set -e XST_FISH_INTEGRATION"] :
+                               @[login, @"-i"];
+    }
     char **envp = calloc(env.count + 1, sizeof(char *));
     NSUInteger i = 0;
     for (NSString *k in env)
         envp[i++] = strdup([[NSString stringWithFormat:@"%@=%@", k, env[k]] UTF8String]);
-    NSString *program = remote ? @"/usr/bin/ssh" : shell;
-    NSMutableArray<NSString *> *arguments;
-    if (remote) {
-        arguments = [@[@"ssh", @"-t", @"-M", @"-S", _controlPath, @"-oControlPersist=no"] mutableCopy];
-        NSNumber *port = self.remoteHost[@"port"];
-        if (port.integerValue) [arguments addObjectsFromArray:@[@"-p", port.stringValue]];
-        NSString *key = self.remoteHost[@"identityFile"];
-        if (key.length) [arguments addObjectsFromArray:@[@"-i", key.stringByExpandingTildeInPath]];
-        [arguments addObjectsFromArray:@[@"--", XSSHDestination(self.remoteHost)]];
-    } else {
-        arguments = [@[[@"-" stringByAppendingString:shell.lastPathComponent], @"-i"] mutableCopy];
-        if (initFish) [arguments addObjectsFromArray:@[@"-C", @"source \"$XST_FISH_INTEGRATION\"; set -e XST_FISH_INTEGRATION"]];
-    }
     char **argv = calloc(arguments.count + 1, sizeof(*argv));
     for (i = 0; i < arguments.count; i++) argv[i] = strdup(arguments[i].UTF8String);
     char *path = strdup(program.fileSystemRepresentation),
