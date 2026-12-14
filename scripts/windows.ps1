@@ -19,13 +19,16 @@ try {
     if ($version -notmatch '^\d+\.\d+\.\d+$') { throw '无效的 xst-core 版本' }
     "#define XST_VERSION L`"$version`"" | Set-Content -Encoding ascii (Join-Path $out 'xst_version.h')
     # Use the same named color roles as the macOS client at build time.
-    $presets = foreach ($line in Get-Content -Encoding utf8 apps/macos/CodexColors.inc) {
-        if ($line -notmatch '^@"([^"]+)":') { continue }
-        $presetName = $Matches[1]
-        foreach ($variant in [regex]::Matches($line, '@"(dark|light)":@\[(.*?)\]')) {
-            $roles = @([regex]::Matches($variant.Groups[2].Value, '@"(#[0-9A-Fa-f]{6}|)"') | ForEach-Object { 'L"' + $_.Groups[1].Value + '"' })
+    $themes = Get-Content -Raw -Encoding utf8 apps/common/colors.json | ConvertFrom-Json
+    $presets = foreach ($theme in $themes.PSObject.Properties) {
+        $presetName = $theme.Name
+        foreach ($variant in $theme.Value.PSObject.Properties) {
+            $roles = foreach ($color in $variant.Value) {
+                if ($color -notmatch '^(#[0-9A-Fa-f]{6}|)$') { throw "无效配色：$presetName" }
+                'L"' + $color + '"'
+            }
             if ($roles.Count -ne 8) { throw "配色方案格式错误：$presetName" }
-            '{L"' + $presetName + '", L"' + $variant.Groups[1].Value + '", {' + ($roles -join ',') + '}},'
+            '{L"' + $presetName + '", L"' + $variant.Name + '", {' + ($roles -join ',') + '}},'
         }
     }
     if (!$presets) { throw '配色预设为空' }

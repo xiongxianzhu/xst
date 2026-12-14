@@ -11,10 +11,12 @@ xst 用 Rust stable（Edition 2024）编写共享内核，第一版内核仅依�
 | 终端协议 | Rust 增量状态机 | 按字节解析 UTF-8、C0、ESC、CSI 和 OSC。跨读取边界保存状态，为控制字符串设置长度上限，遇到未知序列消费到终止符后继续解析 |
 | 屏幕模型 | Rust 行缓冲、有限回滚、脏行标记 | 维护主屏与备用屏、光标、样式、滚动区域和宽字符续格。按固定版本 Unicode 数据生成属性表，结合字素簇和约定的宽度策略处理中文、组合字符与 emoji |
 | 会话与绘制 | Rust 会话状态、可见行快照 | 内核产出单元格、样式和光标。平台根据网格定位字形，处理输入法预编辑、字体回退和显示缩放。跨语言边界批量传递行，明确快照生命周期 |
-| macOS | AppKit、Core Text、Core Animation、Unix PTY | 用薄 Objective-C 适配层对接系统 SDK，接入 NSTextInputClient，按字体、字号和缩放缓存字形。[Core Text](https://developer.apple.com/documentation/coretext) |
+| macOS | AppKit、Core Text、Core Animation、Unix PTY | Swift 6 实现主程序、设置助手与更新安装器。终端视图接入 NSTextInputClient，按字体、字号和缩放缓存字形。[Core Text](https://developer.apple.com/documentation/coretext) |
 | Windows 10 1809 及以上 x64 | C++/WinRT、WinUI 3、TSF、DirectWrite、Direct2D、ConPTY | Windows App SDK 2.7 的 XAML Islands 承载标签与设置，Composition 绘制玻璃高光；ConPTY 输入输出分开读写。Direct2D 承担硬件加速绘制。[ConPTY 会话](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session) |
 
-Unix 适配层负责创建 PTY、建立控制终端、设置窗口大小并回收子进程。Windows 适配层封装相同操作。Rust 侧持有会话句柄，断开、退出和关闭窗口走统一的资源回收路径。共享内核用 Cargo 构建。Rust 暴露窄 C ABI，原生前端通过不透明句柄创建会话、提交输入和读取快照。macOS 用 Xcode/Clang 构建 Objective-C 前端，Windows 用 MSVC 构建 C++ 前端。
+Unix 适配层负责创建 PTY、建立控制终端、设置窗口大小并回收子进程。Windows 适配层封装相同操作。Rust 侧持有会话句柄，断开、退出和关闭窗口走统一的资源回收路径。共享内核用 Cargo 构建。Rust 暴露窄 C ABI，原生前端通过不透明句柄创建会话、提交输入和读取快照。macOS 用 Swift 6 构建原生前端，Windows 用 MSVC 构建 C++ 前端。
+
+macOS 主程序和设置助手分别从 [Main.swift](../apps/macos/Main.swift) 和 [settings-helper/Main.swift](../apps/macos/settings-helper/Main.swift) 启动。两者共用 [窗口事件处理](../apps/macos/Windows.swift) 和 [设置通信](../apps/macos/SettingsPipe.swift)。[构建脚本](../scripts/compile-macos.sh) 使用 Swift 6 语言模式，按架构和目标隔离中间文件。[XstPlatform](../apps/macos/Platform/module.modulemap) 暴露 Rust C ABI、共享分屏几何计算和少量 Unix 系统调用。创建 PTY 后的子进程仅执行可直接调用的 C 函数，直至 `execve`。Swift 负责会话生命周期、AppKit 窗口、Core Text 绘制、设置和 [更新安装](../apps/macos/InstallUpdate.swift)。两个平台使用同一份 [配色数据](../apps/common/colors.json)。
 
 CI 采用 GitHub Actions，在 macOS 和 Windows runner 上分别执行 rustfmt、Clippy、cargo test 和本机前端构建。初始化工程时，把首个通过两端构建的 Rust stable 具体版本固定在 rust-toolchain.toml，提交 Cargo.lock。Edition 2024 指语言版本，编译器版本单独锁定。[Rust Edition Guide](https://doc.rust-lang.org/edition-guide/rust-2024/index.html)
 
@@ -139,7 +141,7 @@ python3 scripts/bench-macos-memory.py --xst-only --workload distinct --rounds 2
 
 应用图标由配置项 `appIcon` 控制。`cursor-cat` 为默认的幻彩光标猫，`classic` 为经典终端提示符。缺少该项的旧配置采用默认图标。macOS 主程序与设置助手均打包两套图像，程序坞和设置侧栏保留幻彩光标猫的彩色图像，菜单栏由 AppKit 为单色模板着色。Windows 在可执行文件中嵌入两套图标资源，按选择更新窗口图标。[光标猫素材](../assets/icons/cursor-cat) · [经典图标](../assets/xst.svg)
 
-macOS 标题栏与正文共用透明窗口，主题底色和背景图在同一图层组内合成。背景不透明度默认 94%，可调范围为 0% 到 100%。文字、光标与搜索栏独立绘制。设置通过应用菜单或 ⌘, 打开。
+macOS 标题栏与正文共用一层 [窗口材质](../apps/macos/Windows.swift)，半透明时使用系统常规液态玻璃或旧版磨砂，主题底色与背景图在其上独立合成。背景不透明度默认 94%，可调范围为 0% 到 100%。文字、光标与搜索栏独立绘制。设置通过应用菜单、终端右键菜单或 ⌘, 打开。
 
 设置支持系统等宽字体与用户字体、字号、光标形状与颜色、独立明暗调色板。ANSI 16 色可编辑，程序显式请求的 RGB 内容使用原色。Core Text 按显示缩放和窗口色彩空间绘制脏行。每行的位图只延伸到最后一个有文字、背景色或选区的单元格，空行无需位图。Core Animation 在滚屏时移动已有图层，终端隐藏后释放行位图。启动、更新源和配置路径见 [README](../README.md)。
 
@@ -147,7 +149,7 @@ macOS 标题栏与正文共用透明窗口，主题底色和背景图在同一�
 
 远程主机未设置 `passwordRef` 时沿用私钥与 OpenSSH 配置。值为 `prompt` 时在终端输入密码，UUID 则引用当前用户钥匙串中的凭据。引用与主机 ID、地址、用户名和端口绑定。保存新密码时先创建独立凭据，配置写入成功后删除旧凭据，写入失败时回收新凭据。
 
-[Session.m](../apps/macos/Session.m) 仅向系统 SSH 传递凭据引用和辅助程序路径。由 [设置助手](../apps/macos/settings-helper/main.m) 处理 OpenSSH 的密码询问，[SSHPassword.m](../apps/macos/SSHPassword.m) 校验调用进程并访问钥匙串。主机指纹确认仍交给用户，SFTP 继续复用已认证的控制套接字。布局只记录主机 ID。
+[Session.swift](../apps/macos/Session.swift) 仅向系统 SSH 传递凭据引用和辅助程序路径。由 [设置助手](../apps/macos/settings-helper/Main.swift) 处理 OpenSSH 的密码询问，[SSHPassword.swift](../apps/macos/SSHPassword.swift) 校验调用进程并访问钥匙串。主机指纹确认仍交给用户，SFTP 继续复用已认证的控制套接字。布局只记录主机 ID。
 
 ## 从空目录到公开预览
 

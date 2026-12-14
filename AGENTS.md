@@ -261,16 +261,16 @@ xst 是采用自研 Rust 内核的终端。共享内核位于 Cargo workspace，
 
 | 改动 | 入口与边界 |
 | --- | --- |
-| ANSI 解析、字符宽度、折行、历史与选区 | [Rust 内核](crates/xst-core/src/lib.rs)。修改导出的 `xst_*` 接口时，同步更新 [C 头文件](crates/xst-core/include/xst_core.h) 和 Objective-C 调用方。回调中的字节只在同步调用期间有效。 |
-| shell、输入与显示 | `Session.m` 管理 Unix PTY 和子进程；`Terminal.m` 处理 AppKit 输入法、网格尺寸、Core Text 绘制与 Core Animation 行图层显示。网格由 UI 线程串行访问。 |
-| 标签、分屏、菜单和快捷键 | `Workspace.m` 管理会话布局和输入焦点；`App.m` 管理窗口与主菜单。键位定义在 `Shortcuts.m`，设置与帮助使用同一份定义。 |
-| 设置与外观 | `Config.m` 管理默认值、校验和配置文件。设置界面在 `Settings.m`，由独立的 `xst-settings.app` 按需加载。主进程与设置助手通过 `SettingsProcess.m` 通信。 |
+| ANSI 解析、字符宽度、折行、历史与选区 | [Rust 内核](crates/xst-core/src/lib.rs)。修改导出的 `xst_*` 接口时，同步更新 [C 头文件](crates/xst-core/include/xst_core.h) 和 Swift、C++ 调用方。回调中的字节只在同步调用期间有效。 |
+| shell、输入与显示 | `Session.swift` 管理 Unix PTY 和子进程；`Terminal.swift` 处理 AppKit 输入法、网格尺寸、Core Text 绘制与 Core Animation 行图层显示。网格由 UI 线程串行访问。 |
+| 标签、分屏、菜单和快捷键 | `Workspace.swift` 管理会话布局和输入焦点；`App.swift` 管理应用生命周期，`Windows.swift` 处理窗口事件，`Menus.swift` 管理菜单。键位定义在 `Shortcuts.swift`，设置与帮助使用同一份定义。 |
+| 设置与外观 | `Config.swift` 管理默认值、校验和配置文件。设置界面在 `Settings.swift`，由独立的 `xst-settings.app` 按需加载。主进程与设置助手通过 `SettingsProcess.swift` 和 `SettingsPipe.swift` 通信，助手入口为 `settings-helper/Main.swift`。 |
 
-表中的 Objective-C 文件均位于 `apps/macos/`。界面文案沿用 `XText(中文, 英文)`。新增实现文件时，检查构建脚本与集成测试脚本中的显式编译列表，将文件加入使用它的目标。
+表中的 macOS 文件均位于 `apps/macos/`。界面文案沿用 `XText(中文, 英文)`。在 `scripts/compile-macos.sh` 维护主程序、设置助手和集成测试的源文件列表。Swift 通过 `apps/macos/Platform/module.modulemap` 导入 C 模块 `XstPlatform`，调用 Rust 内核和 Unix 系统接口。
 
 ## 环境与构建
 
-在仓库根目录运行命令。内核使用支持 Edition 2024 的 Rust 工具链。构建和运行 macOS 客户端还需 Xcode Command Line Tools 和 macOS SDK；应用的最低系统版本为 macOS 15。
+在仓库根目录运行命令。内核使用支持 Edition 2024 的 Rust 工具链。构建和运行 macOS 客户端还需包含 Swift 6.2 或更高版本的 Xcode Command Line Tools 和 macOS SDK；应用的最低系统版本为 macOS 15。
 
 | 用途 | 命令 | 产物或行为 |
 | --- | --- | --- |
@@ -285,6 +285,6 @@ xst 是采用自研 Rust 内核的终端。共享内核位于 Cargo workspace，
 - **Windows**：运行 `./scripts/test-windows.ps1` 构建并验证 ConPTY、设置、标签和嵌套分屏，使用临时配置目录。
 
 - **Rust 内核**：运行 `cargo fmt --all -- --check`、`cargo test --locked` 和 `cargo clippy --all-targets --locked -- -D warnings`。单元测试与内核实现同文件；用 `cargo test --locked <测试名>` 聚焦单个行为。
-- **macOS 客户端或 C ABI**：在 macOS 图形会话中运行 `./scripts/test-macos.sh`。脚本先构建应用，再运行 [AppKit/PTY 集成测试](apps/macos/tests/macos.m)。测试使用临时配置目录，启动真实 zsh，会在指定路径存在时测试 fish；可用 `XST_TEST_FISH` 指定 fish 路径。
+- **macOS 客户端或 C ABI**：在 macOS 图形会话中运行 `./scripts/test-macos.sh`。脚本先构建应用，再运行 [AppKit/PTY 集成测试](apps/macos/tests/macos.swift)。测试使用临时配置目录，启动真实 zsh，会在指定路径存在时测试 fish；可用 `XST_TEST_FISH` 指定 fish 路径。
 - **焦点与渲染**：复现标签切换或分屏关闭问题时，同时检查剩余终端的可见内容、光标以及键盘输入能否到达 shell。测试配置使用临时目录，保留用户正在运行的会话。
 - **内存**：使用 [macOS 内存基准脚本](scripts/bench-macos-memory.py) 时，记录窗口尺寸、会话数、输出量及采样状态，分别报告物理占用和 RSS。设置助手是独立进程，核对设置关闭后的内存时也要确认助手已经退出。

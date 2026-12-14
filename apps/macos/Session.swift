@@ -1,0 +1,287 @@
+import Foundation
+import Synchronization
+import XstPlatform
+
+func xShells() -> [String] {
+    setusershell()
+    defer { endusershell() }
+    var paths: [String] = []
+    while let shell = getusershell() {
+        if access(shell, X_OK) == 0 { paths.append(String(cString: shell)) }
+    }
+    return paths
+}
+func xDefaultShell() -> String {
+    guard let shell = getpwuid(getuid())?.pointee.pw_shell, shell.pointee != 0, access(shell, X_OK) == 0 else {
+        return "/bin/zsh"
+    }
+    return String(cString: shell)
+}
+func xTerminalTypeInDatabase(_ directory: String) -> String {
+    let path = directory + "/78/xterm-xst"
+    var info = stat()
+    return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && info.st_size > 0 && access(path, R_OK) == 0
+        ? "xterm-xst" : "xterm-256color"
+}
+func sshArguments(_ profile: [String: Any], _ control: String, _ environment: inout [String: String]) -> [String] {
+    var args = ["ssh", "-t", "-M", "-S", control, "-oControlPersist=no"]
+    if let port = profile["port"] as? Int, port != 0 { args += ["-p", String(port)] }
+    if profile["passwordRef"] != nil {
+        args += ["-oPreferredAuthentications=password", "-oPasswordAuthentication=yes"]
+        for key in ["SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "SSH_ASKPASS_PROMPT", "XST_SSH_ACCOUNT"] {
+            environment[key] = nil
+        }
+        if let account = sshPasswordAccount(profile) {
+            environment["SSH_ASKPASS"] =
+                Bundle.main.bundleURL.appendingPathComponent(
+                    "Contents/Helpers/xst-settings.app/Contents/MacOS/xst-settings"
+                ).path
+            environment["SSH_ASKPASS_REQUIRE"] = "force"
+            environment["XST_SSH_ACCOUNT"] = account
+            args.append("-oNumberOfPasswordPrompts=1")
+        }
+    } else if let key = profile["identityFile"] as? String, !key.isEmpty {
+        args += ["-i", (key as NSString).expandingTildeInPath]
+    }
+    return args + ["--", sshDestination(profile)]
+}
+
+@MainActor class Session {
+    var output: ((Data) -> Void)?
+    var ended: (() -> Void)?
+    var initialDirectory: String?
+    var remoteHost: [String: Any]?
+    private(set) var controlPath: String?
+    private(set) var shell = ""
+    private var master: Int32 = -1
+    private var pid: pid_t = 0
+    private var reader: DispatchSourceRead?
+    private static let reads = DispatchQueue(label: "xst.pty.read")
+    private let writes = DispatchQueue(label: "xst.pty.write")
+    private let closed = Atomic(false)
+    private var pendingWrites = 0
+
+    func start(_ shell: String, cols: Int, rows: Int) -> String? {
+        self.shell = shell
+        var env = ProcessInfo.processInfo.environment
+        let name = (shell as NSString).lastPathComponent
+        env["TERM"] = remoteHost == nil ? xTerminalTypeInDatabase("/usr/share/terminfo") : "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+        env["SHELL"] = shell
+        env["TERM_PROGRAM"] = "xst"
+        env["TERM_PROGRAM_VERSION"] = xAppVersion()
+        if env["LANG"] == nil { env["LANG"] = "en_US.UTF-8" }
+        var arguments = ["-" + name, "-i"]
+        if let remoteHost {
+            if let issue = xRemoteHostError(remoteHost) { return issue }
+            var template = Array("/tmp/xst-ssh.XXXXXXXX".utf8CString)
+            guard let folder = mkdtemp(&template) else { return String(cString: strerror(errno)) }
+            let control = String(cString: folder) + "/socket"
+            controlPath = control
+            arguments = sshArguments(remoteHost, control, &env)
+        } else if let hooks = Bundle.main.path(forResource: "shell-integration", ofType: nil) {
+            if name == "fish" {
+                env["XST_FISH_INTEGRATION"] = hooks + "/xst.fish"
+                arguments += ["-C", "source \"$XST_FISH_INTEGRATION\"; set -e XST_FISH_INTEGRATION"]
+            } else if name == "zsh" {
+                env["XST_ORIGINAL_ZDOTDIR"] = env["ZDOTDIR"]
+                env["ZDOTDIR"] = hooks
+            }
+        }
+        var argv = arguments.map { strdup($0) } + [nil]
+        var envp = env.map { strdup($0.key + "=" + $0.value) } + [nil]
+        defer { for value in argv + envp { free(value) } }
+        guard !argv.dropLast().contains(nil), !envp.dropLast().contains(nil) else {
+            return String(cString: strerror(ENOMEM))
+        }
+        var size = winsize(ws_row: UInt16(clamping: rows), ws_col: UInt16(clamping: cols), ws_xpixel: 0, ws_ypixel: 0)
+        pid = xst_spawn_pty(
+            &master, &size, remoteHost == nil ? shell : "/usr/bin/ssh", &argv, &envp, initialDirectory,
+            NSHomeDirectory())
+        guard pid > 0 else { return String(cString: strerror(errno)) }
+        guard fcntl(master, F_SETFD, FD_CLOEXEC) == 0,
+            fcntl(master, F_SETFL, fcntl(master, F_GETFL) | O_NONBLOCK) == 0
+        else {
+            let error = String(cString: strerror(errno))
+            stop()
+            return error
+        }
+        let fd = fcntl(master, F_DUPFD_CLOEXEC, 0)
+        guard fd >= 0 else {
+            let error = String(cString: strerror(errno))
+            stop()
+            return error
+        }
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: Self.reads)
+        reader = source
+        source.setCancelHandler { @Sendable in close(fd) }
+        source.setEventHandler { @Sendable [weak self] in
+            let (chunk, eof) = Self.readBatch(fd)
+            guard !chunk.isEmpty || eof else { return }
+            // At most one batch per PTY can wait for AppKit.
+            source.suspend()
+            DispatchQueue.main.async { [weak self] in
+                defer { source.resume() }
+                guard let self, !closed.load(ordering: .acquiring) else { return }
+                if !chunk.isEmpty { output?(chunk) }
+                if eof {
+                    stop()
+                    ended?()
+                }
+            }
+        }
+        source.resume()
+        return nil
+    }
+
+    nonisolated private static func readBatch(_ fd: Int32) -> (Data, Bool) {
+        var data = Data(count: 32768)
+        let start = DispatchTime.now().uptimeNanoseconds
+        var length = 0
+        let eof = data.withUnsafeMutableBytes { buffer -> Bool in
+            guard let base = buffer.baseAddress else { return true }
+            while length < buffer.count {
+                let n = read(fd, base + length, buffer.count - length)
+                if n > 0 {
+                    length += n
+                    continue
+                }
+                if n < 0 && errno == EINTR { continue }
+                guard n < 0 && errno == EAGAIN else { return true }
+                if length >= 1024 && DispatchTime.now().uptimeNanoseconds - start < 1_000_000 {
+                    var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    if poll(&p, 1, 1) > 0 { continue }
+                }
+                break
+            }
+            return false
+        }
+        data.count = length
+        return (data, eof)
+    }
+
+    var foregroundSSH: pid_t {
+        let group = master >= 0 ? tcgetpgrp(master) : -1
+        var name = [CChar](repeating: 0, count: 64)
+        guard group > 0, proc_name(group, &name, UInt32(name.count)) > 0, strcmp(name, "ssh") == 0 else { return 0 }
+        return group
+    }
+
+    func sshDestination(forPID pid: pid_t) -> String? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var count = 0
+        guard sysctl(&mib, 3, nil, &count, nil, 0) == 0, count > 4, count <= 4 * 1024 * 1024 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: count)
+        guard sysctl(&mib, 3, &buffer, &count, nil, 0) == 0, count > 4 else { return nil }
+        let argc = buffer.withUnsafeBytes { Int($0.loadUnaligned(as: Int32.self)) }
+        guard argc > 1, let end = buffer[4..<count].firstIndex(of: 0) else { return nil }
+        var tail = buffer[end..<count].drop(while: { $0 == 0 })
+        var skip = true
+        var options = true
+        for _ in 0..<argc {
+            guard let zero = tail.firstIndex(of: 0) else { break }
+            let bytes = tail[..<zero]
+            tail = tail[(zero + 1)...]
+            if skip {
+                skip = false
+                continue
+            }
+            guard let arg = String(bytes: bytes, encoding: .utf8) else { return nil }
+            if options && arg == "--" {
+                options = false
+                continue
+            }
+            if options && arg.hasPrefix("-") {
+                if let option = arg.dropFirst().firstIndex(where: { "BbcDEeFIiJLlmOoPpQRSWw".contains($0) }) {
+                    skip = arg.index(after: option) == arg.endIndex
+                }
+                continue
+            }
+            if arg.hasPrefix("ssh://") { return URL(string: arg)?.host }
+            let host = arg.components(separatedBy: "@").last ?? ""
+            return !host.isEmpty && host.count <= 255 && host.rangeOfCharacter(from: hostCharacters.inverted) == nil
+                ? host : nil
+        }
+        return nil
+    }
+
+    var workingDirectory: String? {
+        var info = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout.size(ofValue: info))
+        guard pid > 0, proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
+        return withUnsafeBytes(of: &info.pvi_cdir.vip_path) { bytes in
+            guard let path = bytes.bindMemory(to: CChar.self).baseAddress, path.pointee != 0 else { return nil }
+            return FileManager.default.string(withFileSystemRepresentation: path, length: strnlen(path, bytes.count))
+        }
+    }
+
+    func send(_ bytes: Data) {
+        guard !bytes.isEmpty, master >= 0 else { return }
+        let sent =
+            bytes.count <= 256 && pendingWrites == 0
+            ? bytes.withUnsafeBytes { max(0, write(master, $0.baseAddress, $0.count)) } : 0
+        guard sent < bytes.count else { return }
+        let fd = fcntl(master, F_DUPFD_CLOEXEC, 0)
+        guard fd >= 0 else { return }
+        pendingWrites += 1
+        writes.async { [self] in
+            defer {
+                close(fd)
+                DispatchQueue.main.async { self.pendingWrites -= 1 }
+            }
+            bytes.withUnsafeBytes { buffer in
+                guard let base = buffer.baseAddress else { return }
+                var offset = sent
+                while offset < buffer.count && !self.closed.load(ordering: .acquiring) {
+                    let n = write(fd, base + offset, buffer.count - offset)
+                    if n > 0 {
+                        offset += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else if n < 0 && errno == EAGAIN {
+                        var p = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                        poll(&p, 1, 50)
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    func resizeCols(_ cols: Int, rows: Int) {
+        var size = winsize(ws_row: UInt16(clamping: rows), ws_col: UInt16(clamping: cols), ws_xpixel: 0, ws_ypixel: 0)
+        if master >= 0 { xst_resize_pty(master, &size) }
+    }
+
+    func stop() {
+        if let controlPath {
+            unlink(controlPath)
+            rmdir((controlPath as NSString).deletingLastPathComponent)
+            self.controlPath = nil
+        }
+        guard !closed.exchange(true, ordering: .acquiringAndReleasing) else { return }
+        reader?.cancel()
+        reader = nil
+        if master >= 0 {
+            let group = tcgetpgrp(master)
+            if group > 0, pid > 0, getsid(group) == pid { kill(-group, SIGHUP) }
+            close(master)
+            master = -1
+        }
+        guard pid > 0 else { return }
+        let child = pid
+        pid = 0
+        kill(child, SIGHUP)
+        DispatchQueue.global(qos: .utility).async {
+            for _ in 0..<25 {
+                let result = waitpid(child, nil, WNOHANG)
+                if result == child || (result < 0 && errno == ECHILD) { return }
+                usleep(10000)
+            }
+            kill(child, SIGKILL)
+            while waitpid(child, nil, 0) < 0 && errno == EINTR {}
+        }
+    }
+    isolated deinit { stop() }
+}

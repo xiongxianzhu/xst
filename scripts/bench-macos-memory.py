@@ -9,87 +9,6 @@ import subprocess
 import tempfile
 import time
 
-# Use the SDK's struct layout. RSS includes shared resident pages; footprint
-# is the memory the kernel attributes to this process.
-PROBE = """
-#import <Cocoa/Cocoa.h>
-#include <libproc.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <termios.h>
-#include <unistd.h>
-// Wait for the terminal parser to reach the end of the byte stream.
-static int sync_terminal(void) {
-    struct termios saved, raw;
-    if (tcgetattr(STDIN_FILENO, &saved)) return 1;
-    raw = saved;
-    cfmakeraw(&raw);
-    raw.c_cc[VMIN] = 0;
-    raw.c_cc[VTIME] = 50;
-    if (tcsetattr(STDIN_FILENO, TCSANOW, &raw)) return 1;
-    char reply[64] = {0};
-    size_t used = 0;
-    if (write(STDOUT_FILENO, "\\033[6n", 4) == 4) {
-        while (used < sizeof(reply)-1) {
-            ssize_t n = read(STDIN_FILENO, reply + used, sizeof(reply)-1-used);
-            if (n <= 0) break;
-            used += (size_t)n;
-            if (memchr(reply, 'R', used)) break;
-        }
-    }
-    tcsetattr(STDIN_FILENO, TCSANOW, &saved);
-    unsigned row = 0, col = 0;
-    int end = 0;
-    if (sscanf(reply, "\\033[%u;%uR%n", &row, &col, &end) == 2 && row && col && end == (int)used)
-        return 0;
-    fprintf(stderr, "No valid cursor-position reply (%zu bytes received).\\n", used);
-    return 1;
-}
-int main(int argc, char **argv) {
-    struct rusage_info_v4 r;
-    if (argc == 2 && !strcmp(argv[1], "--sync-terminal")) return sync_terminal();
-    if (argc != 3) return 1;
-    BOOL hidden=strcmp(argv[2],"hidden")==0;
-    pid_t pid=atoi(argv[1]);
-    NSRunningApplication *app=[NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-    if(hidden && !app.hidden) {
-        [app hide];
-        for(int i=0;i<12 && !app.hidden;i++) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.05]];
-    }
-    if (!hidden && !app.active) {
-        [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-        for(int i=0;i<12 && !app.active;i++) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.05]];
-    }
-    NSArray *windows=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly,kCGNullWindowID));
-    int visible=0;
-    NSInteger windowNumber=0;
-    NSPoint center=NSZeroPoint;
-    for (NSDictionary *w in windows) {
-        NSDictionary *b=w[(id)kCGWindowBounds];
-        if ([w[(id)kCGWindowOwnerPID] intValue]==pid && [w[(id)kCGWindowLayer] intValue]==0 &&
-            [b[@"Width"] intValue]>100 && [b[@"Height"] intValue]>100) {
-            visible++;
-            windowNumber=[w[(id)kCGWindowNumber] integerValue];
-            center=NSMakePoint([b[@"X"] doubleValue]+[b[@"Width"] doubleValue]/2,
-                               [b[@"Y"] doubleValue]+[b[@"Height"] doubleValue]/2);
-        }
-    }
-    if(hidden ? (!app.hidden || visible!=0) : (!app.active || visible!=1)) return 2;
-    if (!hidden) {
-        // The WindowServer lists the frontmost windows first in global display coordinates.
-        for (NSDictionary *w in windows) {
-            if ([w[(id)kCGWindowNumber] integerValue] == windowNumber) break;
-            if ([w[(id)kCGWindowLayer] intValue] != 0 || [w[(id)kCGWindowAlpha] doubleValue] == 0) continue;
-            CGRect bounds;
-            if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &bounds)
-                && CGRectContainsPoint(bounds, center)) return 2;
-        }
-    }
-    if(proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&r)) return 1;
-    printf("%llu %llu %llu\\n", r.ri_phys_footprint, r.ri_resident_size, r.ri_lifetime_max_phys_footprint);
-}
-"""
 STARTUP = """
 if status is-interactive
     cd "$XST_BENCH"
@@ -216,7 +135,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="xst-bench-") as tmp:
         directory = Path(tmp)
         probe = directory / "measure"
-        subprocess.run(["xcrun", "clang", "-fobjc-arc", "-Wno-deprecated-declarations", "-x", "objective-c", "-", "-framework", "Cocoa", "-o", probe], input=PROBE, text=True, check=True)
+        subprocess.run(["xcrun", "swiftc", "-swift-version", "6", "-O",
+                        Path(__file__).with_name("MemoryProbe.swift"), "-o", probe], check=True)
         ghost_grid = (22, 88)
         for iteration in range(args.rounds):
             def measure(binary, grid=None):
