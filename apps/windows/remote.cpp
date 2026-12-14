@@ -2,7 +2,6 @@
 #include "remote.hpp"
 #include "remote_ids.h"
 #include "settings.hpp"
-#include "error_dialog.hpp"
 #include "remote_theme.hpp"
 #include <shobjidl.h>
 #include <wincred.h>
@@ -598,7 +597,7 @@ LRESULT CALLBACK filesProc(HWND w,UINT m,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR 
     return DefSubclassProc(w,m,wp,lp);
 }
 } // namespace
-void showRemoteFiles(HWND owner,const RemoteHost &host,std::function<void()> interactive,RemoteFileFactory factory) {
+bool showRemoteFiles(HWND owner,const RemoteHost &host,std::function<void()> interactive,RemoteFileFactory factory) {
     try {
         auto view=std::make_unique<FilesView>();
         view->host=host;
@@ -636,5 +635,6 @@ void showRemoteFiles(HWND owner,const RemoteHost &host,std::function<void()> int
         };
         live->submit({},L"正在连接 SFTP…");
         live->surface->show();
-    } catch (...) { showErrorDialog(owner,L"远程文件",L"无法创建远程文件窗口。"); }
+        return true;
+    } catch (...) { return false; }
 }

@@ -49,5 +49,5 @@ struct RemoteFileSurface {
 };
 using RemoteFileFactory = std::unique_ptr<RemoteFileSurface>(*)(HWND,const RemoteHost &);
 std::unique_ptr<RemoteFileSurface> makeRemoteFileSurface(HWND owner,const RemoteHost &host);
-void showRemoteFiles(HWND owner,const RemoteHost &host,std::function<void()> interactive,RemoteFileFactory factory);
+bool showRemoteFiles(HWND owner,const RemoteHost &host,std::function<void()> interactive,RemoteFileFactory factory);
 std::optional<int> sftpAskpassMode();

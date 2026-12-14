@@ -26,7 +26,17 @@ public static class XstTestWindow {
     [DllImport("user32")] public static extern uint GetWindowThreadProcessId(IntPtr w,out uint pid);
     [DllImport("user32",CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr w,System.Text.StringBuilder s,int n);
     [DllImport("user32",CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr w,int msg,IntPtr zero,string value);
-    [DllImport("user32")] public static extern IntPtr GetDlgItem(IntPtr w,int id);
+    [DllImport("user32")] static extern IntPtr GetWindow(IntPtr w,uint command);
+    [DllImport("user32")] public static extern bool IsWindowEnabled(IntPtr w);
+    public static IntPtr OwnedPanel(IntPtr owner,string title) {
+        IntPtr result=IntPtr.Zero;
+        EnumWindows(delegate(IntPtr w,IntPtr unused) {
+            if(GetWindow(w,4)!=owner || !IsWindowVisible(w) || Title(w)!=title) return true;
+            result=w;
+            return false;
+        },IntPtr.Zero);
+        return result;
+    }
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] private struct GuiThreadInfo {
         public int size,flags;
@@ -229,23 +239,34 @@ try {
         throw "未配置窗口透明度时应为 95% (hwnd=$handle, flags=$defaultFlags, alpha=$defaultAlpha)"
     }
     [XstTestWindow]::CheckMinimum($handle)
-    # QuitApp opens a modal window. Post the command so the test can dismiss it.
-    foreach ($key in 27,13) {
-        [XstTestWindow]::PostMessage($handle,0x111,[IntPtr]135,[IntPtr]::Zero) | Out-Null
-        for ($i=0;$i -lt 50;$i++) {
-            $quit=[XstTestWindow]::Find($app.Id,'#32770')
-            if ($quit.ToInt64() -and [XstTestWindow]::GetDlgItem($quit,4103).ToInt64()) { break }
+    Add-Type -AssemblyName @('UIAutomationClient','UIAutomationTypes')
+    function Test-AppPanel([int]$command,[string]$title,[string]$button,[int]$key) {
+        [XstTestWindow]::PostMessage($handle,0x111,[IntPtr]$command,[IntPtr]::Zero) | Out-Null
+        $condition=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$button)
+        $dismiss=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'XstDialogDismiss')
+        for ($i=0;$i -lt 100;$i++) {
+            $panel=[XstTestWindow]::OwnedPanel($handle,$title)
+            if ($panel -ne [IntPtr]::Zero) {
+                $ui=[Windows.Automation.AutomationElement]::FromHandle($panel)
+                if ($ui -and $ui.FindFirst([Windows.Automation.TreeScope]::Descendants,$dismiss) -and
+                    $ui.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)) { break }
+            }
             Start-Sleep -Milliseconds 50
         }
-        if ($i -eq 50) {throw '未打开应用主题退出确认框'}
-        [XstTestWindow]::KeyInEditor($quit,$key)
-        for ($i=0;$i -lt 50 -and [XstTestWindow]::GetDlgItem($quit,4103).ToInt64();$i++) {
+        if ($i -eq 100 -or [XstTestWindow]::IsWindowEnabled($handle)) { throw "应用弹窗未正确打开 $title" }
+        [XstTestWindow]::KeyInEditor($panel,$key)
+        for ($i=0;$i -lt 60;$i++) {
+            if ([XstTestWindow]::OwnedPanel($handle,$title) -eq [IntPtr]::Zero -and [XstTestWindow]::IsWindowEnabled($handle)) { break }
             Start-Sleep -Milliseconds 50
         }
-        if ($i -eq 50 -or $app.HasExited -or [XstTestWindow]::Find($app.Id) -ne $handle) {
-            throw "退出确认框未安全取消，键码 $key"
+        if ($i -eq 60 -or $app.HasExited -or [XstTestWindow]::Find($app.Id) -ne $handle) {
+            throw "关闭弹窗后未恢复原窗口 $title (key=$key)"
         }
     }
+    # MenuAbout, MenuCheckUpdate and QuitApp. Never accept an installation or quit.
+    Test-AppPanel 305 '关于 xst' 'GitHub' 27
+    Test-AppPanel 308 '检查更新' '关闭' 27
+    foreach ($key in 27,13) { Test-AppPanel 135 '退出 xst？' '取消' $key }
     function Wait-TrayIcon([bool]$expected) {
         for ($i=0;$i -lt 50;$i++) {
             $hostWindow=[XstTestWindow]::Find($app.Id,'xst-tray')

@@ -413,7 +413,7 @@ struct Workspace {
             if (!validRemoteHost(*pane.remote)) return false;
             program = sshProgram(pane.interactiveSftp);
             if (program.empty() || GetFileAttributesW(program.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                showErrorDialog(hwnd,L"远程主机",L"请在 Windows 设置的可选功能中安装 OpenSSH 客户端。");
+                showAppError(hwnd,L"远程主机",L"请在 Windows 设置的可选功能中安装 OpenSSH 客户端。");
                 return false;
             }
             command = sshCommand(*pane.remote, pane.interactiveSftp);
@@ -453,7 +453,7 @@ struct Workspace {
         if (FAILED(hr)) {
             wchar_t msg[128];
             swprintf_s(msg, L"Shell 启动失败 (0x%08lx)", hr);
-            showErrorDialog(hwnd,L"xst",msg);
+            showAppError(hwnd,L"xst",msg);
             return false;
         }
         pane.title = pane.remote ? (pane.interactiveSftp ? L"SFTP · " : L"SSH · ") + pane.remote->name :
@@ -641,7 +641,7 @@ struct Workspace {
             std::ostringstream out;
             out << "xst-layout-1 " << std::quoted(utf8(page().name)) << '\n';
             writeNode(out, *page().root);
-            if (!writeAtomic(path, out.str())) showErrorDialog(hwnd,L"xst",L"无法保存布局。");
+            if (!writeAtomic(path, out.str())) showAppError(hwnd,L"xst",L"无法保存布局。");
             return;
         }
         std::error_code ec;
@@ -653,7 +653,7 @@ struct Workspace {
         if (!ec && length <= 4 * 1024 * 1024 && in >> version >> std::quoted(name) && version == "xst-layout-1")
             tab.root = readNode(in, tab, 0, count);
         if (!tab.root || !(in >> std::ws).eof()) {
-            showErrorDialog(hwnd,L"xst",L"无法读取已存布局。");
+            showAppError(hwnd,L"xst",L"无法读取已存布局。");
             return;
         }
         bool started = true;
@@ -1414,7 +1414,8 @@ struct Workspace {
         if (id == RemoteFiles) {
             if (p.remote && !p.interactiveSftp) {
                 auto host = *p.remote;
-                showRemoteFiles(hwnd, host, [this, host] { addTab(&host, true); },makeRemoteFileSurface);
+                if (!showRemoteFiles(hwnd, host, [this, host] { addTab(&host, true); },makeRemoteFileSurface))
+                    showAppError(hwnd,L"远程文件",L"无法创建远程文件窗口。");
             }
             return;
         }
@@ -1673,6 +1674,7 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     }
     if (m == WM_CLOSE && fadeDialogOnClose(w)) return 0;
     if (m == WM_DESTROY) {
+        closeAppPanel(w);
         EnableWindow(e->owner, TRUE);
         SetActiveWindow(e->owner);
         return 0;
@@ -2075,6 +2077,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (ws->toolbar) {
             ws->apply();
             ws->tabText(ws->index);
+            refreshAppPanel(w,config);
             syncTray(w);
         }
         return 0;
@@ -2115,8 +2118,8 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             case 100+CloseTab: ws->removeTab(ws->index); return 0;
             case 100+MinimizeWindow: ShowWindow(w, SW_MINIMIZE); return 0;
             case 100+QuitApp:
-                if (confirmAction(w,L"退出 xst？",L"本次运行的所有窗口和终端会话都将关闭。",L"退出",interfaceFontFamily()))
-                    closeTerminalWindows();
+                confirmAppAction(w,L"退出 xst？",L"本次运行的所有窗口和终端会话都将关闭。",L"退出",
+                    [](bool accepted){ if (accepted) closeTerminalWindows(); });
                 return 0;
             case 100+NextMatch:
             case 100+PreviousMatch:
@@ -2421,12 +2424,12 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_CLOSE:
         if (!wp && !ws->pages.empty() && config.at(L"close-behavior") == L"tray" && keepLastTerminal(w)) {
-            if (!hideTerminal(w)) showErrorDialog(w,L"xst",L"无法创建托盘图标，终端仍保持打开。");
+            if (!hideTerminal(w)) showAppError(w,L"xst",L"无法创建托盘图标，终端仍保持打开。");
             return 0;
         }
         break;
     case WM_DESTROY:
-        closeHelpWindow(w);
+        closeAppPanel(w);
         RemovePropW(w,trayGroup().c_str());
         std::erase(hiddenTerminals,w);
         if (windows==1) clearTray();

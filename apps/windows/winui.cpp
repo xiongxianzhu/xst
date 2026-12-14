@@ -226,8 +226,9 @@ static void paintUpdates() {
         button.IsEnabled(step!=UpdateStep::Checking && step!=UpdateStep::Cancelling && step!=UpdateStep::Launching);
         status.Text(update.message);
         status.Visibility(update.message.empty()?X::Visibility::Collapsed:X::Visibility::Visible);
+        bar.IsIndeterminate(step==UpdateStep::Checking);
         bar.Value(update.percent);
-        bar.Visibility(transferring ? X::Visibility::Visible : X::Visibility::Collapsed);
+        bar.Visibility((transferring || step==UpdateStep::Checking) ? X::Visibility::Visible : X::Visibility::Collapsed);
         bool showLink=!update.release.tag.empty() && !transferring;
         if (showLink) link.NavigateUri(Windows::Foundation::Uri(L"https://github.com/xiongxianzhu/xst/releases/tag/"+update.release.tag));
         link.Visibility(showLink ? X::Visibility::Visible : X::Visibility::Collapsed);
@@ -302,16 +303,19 @@ static void updateAction(HWND owner) {
     case UpdateStep::Ready:
         update.step=UpdateStep::Launching;
         paintUpdates();
-        if (confirmAction(owner,L"退出并安装更新？",L"安装前将关闭所有窗口和终端会话。请先保存工作。",
-                          L"退出并安装",interfaceFontFamily())) {
-            if (updates::launch(*update.package,owner)) {
-                closeTerminalWindows();
-                return;
-            }
-            update.message=L"安装程序未启动，请重试或前往发布页。";
-        }
-        update.step=UpdateStep::Ready;
-        paintUpdates();
+        confirmAppAction(owner,L"退出并安装更新？",L"安装前将关闭所有窗口和终端会话。请先保存工作。",
+            L"退出并安装",[owner](bool accepted) {
+                if (update.step!=UpdateStep::Launching || !update.package) return;
+                if (accepted) {
+                    if (updates::launch(*update.package,owner)) {
+                        closeTerminalWindows();
+                        return;
+                    }
+                    update.message=L"安装程序未启动，请重试或前往发布页。";
+                }
+                update.step=UpdateStep::Ready;
+                paintUpdates();
+            });
         break;
     default: break;
     }
@@ -1012,126 +1016,269 @@ static void revealAfterLayout(HWND w,C::Grid root) {
     if (token) root.DispatcherQueue().TryEnqueue(Microsoft::UI::Dispatching::DispatcherQueuePriority::Low,
         [w,root,token]{commitInitialFrame(w,root,token);});
 }
-// Let the desktop backdrop supply the blur; this overlay supplies the app palette.
-static M::SolidColorBrush dialogGlassTint(UiColor color,bool dark) {
-    color.A=dark?144:125;
-    return M::SolidColorBrush(color);
+// Settings islands and standalone WinUI windows use the same tint over desktop acrylic.
+static UiColor settingsVeil(UiColor bg,bool dark) {
+    auto veil=mix(bg,dark?UiColor{255,32,42,56}:UiColor{255,222,236,250},dark?.10:.24);
+    veil.A=dark?184:172;
+    return veil;
 }
-static std::map<HWND,X::Window> helpWindows;
-void closeHelpWindow(HWND owner) {
-    auto it=helpWindows.find(owner);
-    if(it!=helpWindows.end()) {
-        auto dialog=it->second;
-        helpWindows.erase(it);
-        dialog.AppWindow().Hide();
-        dialog.Close();
+static void dialogMaterial(X::Window dialog,C::Grid root,UiColor background,bool dark,bool contrast) {
+    root.RequestedTheme(dark?X::ElementTheme::Dark:X::ElementTheme::Light);
+    auto bar=dialog.AppWindow().TitleBar();
+    captionColors(bar,dark);
+    bar.BackgroundColor(UiColor{0,0,0,0});
+    bar.InactiveBackgroundColor(UiColor{0,0,0,0});
+    if (contrast || !Windows::UI::ViewManagement::UISettings().AdvancedEffectsEnabled()) {
+        dialog.SystemBackdrop(nullptr);
+        if (contrast) material(root,dark);
+        else root.Background(M::SolidColorBrush(background));
+    } else {
+        if(!dialog.SystemBackdrop()) dialog.SystemBackdrop(M::DesktopAcrylicBackdrop());
+        root.Background(M::SolidColorBrush(settingsVeil(background,dark)));
     }
 }
-void showHelpWindow(HWND owner,bool updates,const Values &config) {
-    if (auto existing=helpWindows.find(owner); existing!=helpWindows.end()) { existing->second.Activate(); return; }
+
+enum class DialogKind { About, Updates, Confirmation, Error };
+struct AppPanel {
+    X::Window window;
+    std::function<void(const Values &)> theme;
+};
+static std::map<HWND,AppPanel> panels;
+void refreshAppPanel(HWND owner,const Values &config) {
+    auto it=panels.find(owner);
+    if (it==panels.end()) return;
+    it->second.theme(config);
+    refreshAppPanel(Microsoft::UI::GetWindowFromWindowId(it->second.window.AppWindow().Id()),config);
+}
+void closeAppPanel(HWND owner) {
+    auto it=panels.find(owner);
+    if(it==panels.end()) return;
+    auto dialog=it->second.window;
+    panels.erase(it);
+    closeAppPanel(Microsoft::UI::GetWindowFromWindowId(dialog.AppWindow().Id()));
+    dialog.AppWindow().Hide();
+    dialog.Close();
+}
+
+static UiColor dialogButtonInk(UiColor fill) {
+    auto linear=[](uint8_t channel) {
+        double c=channel/255.;
+        return c<=.04045?c/12.92:std::pow((c+.055)/1.055,2.4);
+    };
+    double luminance=.2126*linear(fill.R)+.7152*linear(fill.G)+.0722*linear(fill.B);
+    return luminance>.179?UiColor{255,0,0,0}:UiColor{255,255,255,255};
+}
+
+static void panelButton(C::Control button,M::SolidColorBrush ink,M::SolidColorBrush idle,
+                        M::SolidColorBrush hover,M::SolidColorBrush pressed,M::SolidColorBrush focus) {
+    button.FontFamily(M::FontFamily(interfaceFontFamily()));
+    button.FontSize(14);
+    button.MinWidth(84);
+    button.MinHeight(34);
+    button.CornerRadius({17,17,17,17});
+    button.BorderThickness({0,0,0,0});
+    button.UseSystemFocusVisuals(false);
+    button.Foreground(ink);
+    button.Background(idle);
+    for(auto key:{L"ButtonForegroundPointerOver",L"ButtonForegroundPressed",L"HyperlinkButtonForegroundPointerOver",
+                  L"HyperlinkButtonForegroundPressed"})
+        button.Resources().Insert(box_value(hstring(key)),ink);
+    button.Resources().Insert(box_value(L"ButtonBackgroundPointerOver"),hover);
+    button.Resources().Insert(box_value(L"ButtonBackgroundPressed"),pressed);
+    button.GotFocus([focus](auto const &sender,auto &&) {
+        auto control=sender.template as<C::Control>();
+        if(control.FocusState()==X::FocusState::Keyboard) control.Background(focus);
+    });
+    button.LostFocus([idle](auto const &sender,auto &&){sender.template as<C::Control>().Background(idle);});
+}
+
+static bool showAppPanel(HWND owner,const Values &config,DialogKind kind,const wchar_t *title,
+                         const wchar_t *message=nullptr,const wchar_t *action=nullptr,
+                         std::function<void(bool)> completion=nullptr) {
+    if (auto it=panels.find(owner);it!=panels.end()) {
+        it->second.window.Activate();
+        return false;
+    }
+    const bool checking=kind==DialogKind::Updates;
+    const bool confirm=kind==DialogKind::Confirmation;
+    const bool branded=kind==DialogKind::About || checking;
     X::Window dialog;
     auto native=dialog.AppWindow();
     const auto hwnd=Microsoft::UI::GetWindowFromWindowId(native.Id());
     prepareInitialFrame(hwnd);
     SetWindowLongPtrW(hwnd,GWLP_HWNDPARENT,reinterpret_cast<LONG_PTR>(owner));
-    dialog.Title(updates?L"检查更新":L"关于 xst");
+    dialog.Title(title);
     dialog.ExtendsContentIntoTitleBar(true);
     auto presenter=native.Presenter().try_as<Microsoft::UI::Windowing::OverlappedPresenter>();
     if (presenter) { presenter.IsMaximizable(false); presenter.IsMinimizable(false); presenter.IsResizable(false); }
-    bool dark=config.at(L"appearance")==L"dark";
+
     C::Grid root,drag;
-    root.RequestedTheme(dark?X::ElementTheme::Dark:X::ElementTheme::Light);
-    captionColors(native.TitleBar(),dark);
-    if (Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) material(root,dark);
-    else if (Windows::UI::ViewManagement::UISettings().AdvancedEffectsEnabled()) {
-        dialog.SystemBackdrop(M::DesktopAcrylicBackdrop());
-        root.Background(dialogGlassTint(schemeColor(config,dark,L"background"),dark));
-    } else root.Background(M::SolidColorBrush(schemeColor(config,dark,L"background")));
-    C::StackPanel body;
-    body.HorizontalAlignment(X::HorizontalAlignment::Center);
-    body.VerticalAlignment(X::VerticalAlignment::Center);
-    body.Margin({20,24,20,8}); body.Spacing(9);
-    const auto &icon=config.at(L"appIcon");
-    body.Children().Append(brandMark(icon, 64));
+    C::StackPanel body,buttons;
+    C::Border icon;
     C::TextBlock heading,detail,status;
-    heading.FontSize(18);heading.FontWeight(Windows::UI::Text::FontWeight{600});
-    heading.Text(updates?L"检查更新":L"关于 xst");
-    detail.Text(L"版本 " XST_VERSION);
+    M::SolidColorBrush ink,secondary,accent,neutral,primary,hover,pressed,focus;
+    M::SolidColorBrush primaryInk,primaryHover,primaryPressed,primaryFocus;
+    body.VerticalAlignment(X::VerticalAlignment::Center);
+    body.Margin({22,32,22,18});
+    body.Spacing(10);
+    if(branded) body.Children().Append(icon);
+    heading.FontSize(18);
+    heading.FontWeight(Windows::UI::Text::FontWeight{600});
+    heading.Text(title);
+    heading.Foreground(ink);
+    detail.Text(branded?L"版本 " XST_VERSION:message);
+    detail.Foreground(secondary);
+    detail.IsTextSelectionEnabled(!branded);
+    status.Foreground(ink);
+    status.IsTextSelectionEnabled(true);
     for(auto text:{heading,detail,status}) {
-        text.TextAlignment(X::TextAlignment::Center);text.TextWrapping(X::TextWrapping::Wrap);
+        text.FontFamily(M::FontFamily(interfaceFontFamily()));
+        text.TextAlignment(X::TextAlignment::Center);
+        text.TextWrapping(X::TextWrapping::Wrap);
         body.Children().Append(text);
     }
-    if (updates) status.Text(L"正在检查…");
-    else status.Visibility(X::Visibility::Collapsed);
-    C::StackPanel buttons;buttons.Orientation(C::Orientation::Horizontal);
-    buttons.HorizontalAlignment(X::HorizontalAlignment::Center);buttons.Spacing(8);
-    auto helpButton=[dark](const wchar_t *title) {
-        C::Button button;
-        button.Content(box_value(hstring(title)));
-        button.MinWidth(72);
-        if (!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) {
-            auto ink=M::SolidColorBrush(dark?UiColor{255,242,242,242}:UiColor{255,32,32,32});
-            button.Foreground(ink);
-            button.BorderThickness({0,0,0,0});
-            button.UseSystemFocusVisuals(false);
-            auto focusFill=M::SolidColorBrush(dark?UiColor{255,66,66,80}:UiColor{255,207,211,221});
-            button.GotFocus([focusFill](auto const &sender,auto &&) {
-                auto focused=sender.template as<C::Button>();
-                if (focused.FocusState()==X::FocusState::Keyboard) focused.Background(focusFill);
-            });
-            button.LostFocus([](auto const &sender,auto &&) {
-                sender.template as<C::Button>().ClearValue(C::Control::BackgroundProperty());
-            });
-            for (auto key:{L"ButtonForegroundPointerOver",L"ButtonForegroundPressed"})
-                button.Resources().Insert(box_value(hstring(key)),ink);
-        }
-        return button;
+    status.Visibility(X::Visibility::Collapsed);
+    buttons.Orientation(C::Orientation::Horizontal);
+    buttons.HorizontalAlignment(X::HorizontalAlignment::Center);
+    buttons.Spacing(8);
+    buttons.Margin({0,8,0,0});
+    auto button=[&](const wchar_t *label,bool main) {
+        C::Button b;
+        b.Content(box_value(hstring(label)));
+        if(main) panelButton(b,primaryInk,primary,primaryHover,primaryPressed,primaryFocus);
+        else panelButton(b,ink,neutral,hover,pressed,focus);
+        return b;
     };
-    auto ok=helpButton(updates?L"关闭":L"好");
-    C::Button retry{nullptr};C::HyperlinkButton link;
-    ok.Click([hwnd](auto &&,auto &&){PostMessageW(hwnd,WM_CLOSE,0,0);});
-    if (updates) {
-        retry=helpButton(L"检查更新");
+    auto dismiss=button(confirm?L"取消":checking?L"关闭":L"好",!checking);
+    X::Automation::AutomationProperties::SetAutomationId(dismiss,L"XstDialogDismiss");
+    auto accepted=std::make_shared<bool>(false);
+    dismiss.Click([hwnd](auto &&,auto &&){PostMessageW(hwnd,WM_CLOSE,0,0);});
+    if (checking) {
+        auto retry=button(L"检查更新",true);
+        C::HyperlinkButton link;
+        panelButton(link,ink,neutral,hover,pressed,focus);
         C::ProgressBar progress;
-        progress.Width(240);
+        progress.Width(252);
+        progress.Foreground(accent);
         body.Children().Append(progress);
         bindUpdates(hwnd,retry,status,link,progress);
-        buttons.Children().Append(retry);
         buttons.Children().Append(link);
-    } else {
-        auto repository=helpButton(L"GitHub");
+        buttons.Children().Append(retry);
+    } else if (confirm) {
+        auto yes=button(action,false);
+        yes.Click([hwnd,accepted](auto &&,auto &&) {
+            if(*accepted) return;
+            *accepted=true;
+            PostMessageW(hwnd,WM_CLOSE,0,0);
+        });
+        buttons.Children().Append(yes);
+    } else if (kind==DialogKind::About) {
+        auto repository=button(L"GitHub",false);
         repository.Click([](auto &&,auto &&){
             Windows::System::Launcher::LaunchUriAsync(Windows::Foundation::Uri(L"https://github.com/xiongxianzhu/xst"));
         });
         buttons.Children().Append(repository);
     }
-    buttons.Children().Append(ok);
-    body.Children().Append(buttons);root.Children().Append(body);
-    drag.Height(30);drag.VerticalAlignment(X::VerticalAlignment::Top);
-    root.Children().Append(drag);dialog.Content(root);dialog.SetTitleBar(drag);
+    buttons.Children().Append(dismiss);
+    body.Children().Append(buttons);
+    root.Children().Append(body);
+    drag.Height(30);
+    drag.VerticalAlignment(X::VerticalAlignment::Top);
+    root.Children().Append(drag);
+    root.PreviewKeyDown([hwnd,confirm](auto &&,X::Input::KeyRoutedEventArgs const &args) {
+        using Key=Windows::System::VirtualKey;
+        if(args.Key()==Key::Escape || (confirm && args.Key()==Key::Enter)) {
+            args.Handled(true);
+            PostMessageW(hwnd,WM_CLOSE,0,0);
+        }
+    });
+    dialog.Content(root);
+    dialog.SetTitleBar(drag);
+    auto apply=[dialog,root,icon,branded,ink,secondary,accent,neutral,primary,hover,pressed,focus,
+                primaryInk,primaryHover,primaryPressed,primaryFocus](const Values &values) {
+        bool dark=values.at(L"appearance")==L"dark";
+        Windows::UI::ViewManagement::UISettings system;
+        bool contrast=Windows::UI::ViewManagement::AccessibilitySettings().HighContrast();
+        using Role=Windows::UI::ViewManagement::UIColorType;
+        auto bg=contrast?system.GetColorValue(Role::Background):schemeColor(values,dark,L"background");
+        auto fg=contrast?system.GetColorValue(Role::Foreground):schemeColor(values,dark,L"foreground");
+        auto highlight=contrast?system.GetColorValue(Role::Accent):schemeColor(values,dark,L"accent");
+        dialogMaterial(dialog,root,bg,dark,contrast);
+        if (branded) icon.Child(brandMark(values.at(L"appIcon"),64));
+        ink.Color(fg);
+        secondary.Color(contrast?fg:mix(fg,bg,.21));
+        accent.Color(contrast?fg:highlight);
+        neutral.Color(contrast?bg:mix(bg,fg,dark?.11:.07));
+        auto fill=contrast?bg:mix(highlight,fg,dark?.08:.32);
+        auto label=contrast?fg:dialogButtonInk(fill);
+        auto shade=label.R>127?UiColor{255,0,0,0}:UiColor{255,255,255,255};
+        primary.Color(fill);
+        primaryInk.Color(label);
+        primaryHover.Color(mix(fill,shade,.10));
+        primaryPressed.Color(mix(fill,shade,.26));
+        primaryFocus.Color(mix(fill,shade,.18));
+        hover.Color(mix(bg,fg,.16));
+        pressed.Color(mix(bg,highlight,.42));
+        focus.Color(mix(bg,highlight,.34));
+    };
+    apply(config);
     auto dpi=GetDpiForWindow(owner);
-    native.ResizeClient({MulDiv(380,dpi,96),MulDiv(updates?300:238,dpi,96)});
-    RECT parent{},bounds{};GetWindowRect(owner,&parent);GetWindowRect(hwnd,&bounds);
-    native.Move({(parent.left+parent.right-bounds.right+bounds.left)/2,(parent.top+parent.bottom-bounds.bottom+bounds.top)/2});
-    // Hide the composed surface before WinUI tears down the window.
+    const int width=checking?420:380;
+    body.Measure({float(width),10000.f});
+    int height=std::max(checking?300:branded?248:178,int(std::ceil(body.DesiredSize().Height)));
+    native.ResizeClient({MulDiv(width,dpi,96),MulDiv(height,dpi,96)});
+    RECT parent{},bounds{};
+    GetWindowRect(owner,&parent);
+    GetWindowRect(hwnd,&bounds);
+    int w=bounds.right-bounds.left,h=bounds.bottom-bounds.top;
+    int x=(parent.left+parent.right-w)/2,y=(parent.top+parent.bottom-h)/2;
+    MONITORINFO monitor{sizeof(monitor)};
+    if (GetMonitorInfoW(MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST),&monitor)) {
+        auto work=monitor.rcWork;
+        x=std::max<LONG>(work.left,std::min<LONG>(x,work.right-w));
+        y=std::max<LONG>(work.top,std::min<LONG>(y,work.bottom-h));
+    }
+    native.Move({x,y});
     BOOL disableTransitions=TRUE;
     DwmSetWindowAttribute(hwnd,DWMWA_TRANSITIONS_FORCEDISABLED,&disableTransitions,sizeof disableTransitions);
-    native.Closing([hwnd](auto &&,auto const &args){if (fadeDialogOnClose(hwnd)) args.Cancel(true);});
-    dialog.Closed([owner](auto &&,auto &&) {
-        if(helpWindows.erase(owner) && IsWindow(owner)) {EnableWindow(owner,TRUE);SetActiveWindow(owner);}
+    native.Closing([owner,hwnd](auto &&,auto const &args){
+        if (panels.contains(owner) && fadeDialogOnClose(hwnd)) args.Cancel(true);
     });
-    helpWindows.emplace(owner,dialog);
-    EnableWindow(owner,FALSE);
+    dialog.Closed([owner,hwnd,accepted,completion=std::move(completion)](auto &&,auto &&) {
+        closeAppPanel(hwnd);
+        const bool live=panels.erase(owner) && IsWindow(owner);
+        if(live) {EnableWindow(owner,TRUE);SetActiveWindow(owner);}
+        if(completion) completion(live && *accepted);
+    });
     dialog.Activate();
+    panels.emplace(owner,AppPanel{dialog,std::move(apply)});
+    EnableWindow(owner,FALSE);
     COLORREF noBorder=DWMWA_COLOR_NONE;
     DwmSetWindowAttribute(hwnd,DWMWA_BORDER_COLOR,&noBorder,sizeof noBorder);
-    // WinUI starts the XAML surface one physical pixel below the extended title bar's top.
     MARGINS frame{0,0,1,0};
     DwmExtendFrameIntoClientArea(hwnd,&frame);
-    ok.Focus(X::FocusState::Programmatic);
+    dismiss.Focus(X::FocusState::Programmatic);
     revealAfterLayout(hwnd,root);
-    if(updates && update.step==UpdateStep::Idle) runUpdate(false);
+    if(checking && update.step==UpdateStep::Idle) runUpdate(false);
+    return true;
 }
+
+void showHelpWindow(HWND owner,bool updates,const Values &config) {
+    try { showAppPanel(owner,config,updates?DialogKind::Updates:DialogKind::About,updates?L"检查更新":L"关于 xst"); }
+    catch(const hresult_error &error) { showErrorDialog(owner,L"无法打开窗口",error.message().c_str()); }
+}
+void showAppError(HWND owner,const wchar_t *title,const wchar_t *message) {
+    try { showAppPanel(owner,loadSettings(),DialogKind::Error,title,message); }
+    catch(const hresult_error &) { showErrorDialog(owner,title,message); }
+}
+void confirmAppAction(HWND owner,const wchar_t *title,const wchar_t *message,const wchar_t *action,
+                      std::function<void(bool)> completion) {
+    try {
+        if(showAppPanel(owner,loadSettings(),DialogKind::Confirmation,title,message,action,completion)) return;
+    } catch(const hresult_error &error) { showErrorDialog(owner,L"无法打开确认窗口",error.message().c_str()); }
+    completion(false);
+}
+
 class InlinePaneTitle final : public PaneTitleEditor {
     X::Hosting::DesktopWindowXamlSource island;
     C::TextBox field;
@@ -1358,7 +1505,8 @@ static C::ContentDialog appPrompt(C::Grid root,UiColor bg,UiColor fg,UiColor acc
     prompt.PrimaryButtonText(action);
     prompt.CloseButtonText(L"取消");
     prompt.DefaultButton(defaultButton);
-    prompt.CornerRadius({12,12,12,12});
+    prompt.CornerRadius({16,16,16,16});
+    prompt.FontFamily(M::FontFamily(interfaceFontFamily()));
     prompt.BorderThickness({0,0,0,0});
     auto resources=prompt.Resources();
     auto set=[&](const wchar_t *key,auto value) { resources.Insert(box_value(hstring(key)),box_value(value)); };
@@ -1369,28 +1517,36 @@ static C::ContentDialog appPrompt(C::Grid root,UiColor bg,UiColor fg,UiColor acc
     set(L"ContentDialogTitleMargin",X::Thickness{0,2,0,10});
     set(L"ContentDialogSeparatorThickness",X::Thickness{});
     set(L"ButtonBorderThemeThickness",X::Thickness{});
+    set(L"ControlCornerRadius",X::CornerRadius{17,17,17,17});
     if (!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) {
         bg.A=255;
-        auto surface=mix(bg,fg,.055);
+        const bool dark=root.ActualTheme()==X::ElementTheme::Dark;
+        auto surface=settingsVeil(bg,dark);
+        surface.A=255;
         auto color=[&](const wchar_t *key,UiColor value) {
             resources.Insert(box_value(hstring(key)),M::SolidColorBrush(value));
         };
         if (Windows::UI::ViewManagement::UISettings().AdvancedEffectsEnabled()) {
             M::AcrylicBrush frosted;
             frosted.TintColor(surface);
-            frosted.TintOpacity(.69);
-            frosted.TintLuminosityOpacity(.56);
+            frosted.TintOpacity(dark?.72:.67);
+            frosted.TintLuminosityOpacity(dark?.60:.48);
             frosted.FallbackColor(surface);
             prompt.Background(frosted);
         } else prompt.Background(M::SolidColorBrush(surface));
+        resources.Insert(box_value(L"ContentDialogBackground"),prompt.Background());
         prompt.Foreground(M::SolidColorBrush(fg));
         color(L"ContentDialogTopOverlay",UiColor{0,0,0,0});
+        color(L"ContentDialogForeground",fg);
         color(L"TextControlBackground",mix(surface,fg,.085));
         color(L"TextControlBackgroundPointerOver",mix(surface,fg,.12));
         color(L"TextControlBackgroundFocused",mix(surface,accent,.18));
         color(L"ButtonBackground",mix(surface,fg,.10));
         color(L"ButtonBackgroundPointerOver",mix(surface,fg,.16));
         color(L"ButtonBackgroundPressed",mix(surface,fg,.21));
+        auto label=dialogButtonInk(accent);
+        for (auto key : {L"AccentButtonForeground",L"AccentButtonForegroundPointerOver",L"AccentButtonForegroundPressed"})
+            color(key,label);
         color(L"AccentButtonBackground",accent);
         color(L"AccentButtonBackgroundPointerOver",mix(accent,fg,.12));
         color(L"AccentButtonBackgroundPressed",mix(accent,surface,.18));
@@ -1840,18 +1996,9 @@ bool runSshPrompt(const wchar_t *host,const wchar_t *prompt,bool confirm,bool lo
     M::SolidColorBrush panel,ink;
     auto theme=[&](const Values &current) {
         bool night=current.at(L"appearance")==L"dark";
-        root.RequestedTheme(night?X::ElementTheme::Dark:X::ElementTheme::Light);
-        captionColors(native.TitleBar(),night);
         bool contrast=Windows::UI::ViewManagement::AccessibilitySettings().HighContrast();
         auto bg=schemeColor(current,night,L"background"),fg=schemeColor(current,night,L"foreground");
-        if (contrast || !Windows::UI::ViewManagement::UISettings().AdvancedEffectsEnabled()) {
-            dialog.SystemBackdrop(nullptr);
-            if (contrast) material(root,night);
-            else root.Background(M::SolidColorBrush(bg));
-        } else {
-            if(!dialog.SystemBackdrop()) dialog.SystemBackdrop(M::DesktopAcrylicBackdrop());
-            root.Background(dialogGlassTint(bg,night));
-        }
+        dialogMaterial(dialog,root,bg,night,contrast);
         panel.Color(mix(bg,fg,night?.065:.04));
         ink.Color(contrast?Windows::UI::ViewManagement::UISettings().UIElementColor(
             Windows::UI::ViewManagement::UIElementType::WindowText):fg);
@@ -2162,9 +2309,7 @@ class GlassSettings final : public SettingsView {
             if(highContrast) material(root,dark); else root.Background(M::SolidColorBrush(bg));
             return;
         }
-        auto veil=mix(bg,dark?UiColor{255,32,42,56}:UiColor{255,222,236,250},dark?.10:.24);
-        veil.A=dark?184:172;
-        root.Background(M::SolidColorBrush(veil));
+        root.Background(M::SolidColorBrush(settingsVeil(bg,dark)));
     }
     void commit() {
         if (rename) return;
