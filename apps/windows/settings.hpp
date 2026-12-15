@@ -90,7 +90,7 @@ inline std::vector<Option> options() {
                                  {L"cursor", L"光标（bar / underline / block）", L"bar"},
                                  {L"close-behavior", L"关闭终端窗口时", L"close"},
                                  {L"tray-icon", L"显示托盘图标", L"true"},
-                                 {L"opacity", L"不透明度（20–100%）", L"50"},
+                                 {L"opacity", L"背景不透明度（0–100%）", L"50"},
                                  {L"image", L"背景图片路径", L""},
                                  {L"dark-background", L"背景", L"#1E1E2E", OptionGroup::Palette},
                                  {L"dark-foreground", L"正文", L"#CDD6F4", OptionGroup::Palette},
@@ -244,10 +244,10 @@ inline std::wstring settingProblem(const std::wstring &key, const std::wstring &
     if (key == L"size" || key == L"opacity" || key == L"image-strength") {
         wchar_t *end = nullptr;
         long number = wcstol(value.c_str(), &end, 10);
-        int min = key == L"size" ? 6 : key == L"opacity" ? 20 : 0;
+        int min = key == L"size" ? 6 : 0;
         int max = key == L"size" ? 72 : 100;
         if (end == value.c_str() || *end || number < min || number > max) {
-            std::wstring label = key == L"size" ? L"字号" : key == L"opacity" ? L"窗口不透明度" : L"图片强度";
+            std::wstring label = key == L"size" ? L"字号" : key == L"opacity" ? L"背景不透明度" : L"图片强度";
             return label + L"应为 " + std::to_wstring(min) + L" 到 " + std::to_wstring(max) + L" 的整数。";
         }
     }

@@ -10,6 +10,11 @@
 #include <string_view>
 
 void startWinUI();
+bool glassEnabled();
+bool clearWindowSurface(HWND window,bool enable);
+namespace winrt::Microsoft::UI::Xaml::Controls { struct Control; }
+void glassMenuItem(winrt::Microsoft::UI::Xaml::Controls::Control const &item);
+void capsuleInput(winrt::Microsoft::UI::Xaml::Controls::Control const &control);
 const wchar_t *interfaceFontFamily();
 bool runSshPrompt(const wchar_t *host,const wchar_t *prompt,bool confirm,bool loginPassword,HANDLE parent,
                   std::function<bool(std::wstring_view)> answer);
@@ -58,7 +63,6 @@ struct WindowBar {
     virtual void resize(int width, int height) = 0;
     virtual void update(const std::vector<std::wstring> &titles, size_t selected, bool dark,
                         bool compact, bool remoteFiles) = 0;
-    virtual void setImageStrength(double strength) = 0;
     virtual void setToolChecked(int id, bool checked) = 0;
     virtual void setBindings(const std::map<std::wstring, std::wstring> &values) = 0;
     virtual void showPaneMenu(POINT client,bool remoteFiles,const std::vector<RemoteHost> &hosts,

@@ -175,13 +175,15 @@ bool storeOTP(String id, const Object &account) {
 class SideTool final : public ToolPanel {
     HWND host, window{};
     int action;
-    X::Hosting::DesktopWindowXamlSource island;
+    X::Hosting::DesktopWindowXamlSource island{nullptr};
     C::Grid root, header;
     C::StackPanel body, tabs;
     std::array<C::Border,4> grips;
     C::ScrollViewer scroll;
     C::Button dock, primary;
     C::TextBlock title, message;
+    C::FontIcon toolIcon;
+    M::SolidColorBrush highlight, mint;
     std::shared_ptr<int> life = std::make_shared<int>(0);
     bool transition = true, floating = false, visible = false, night = false, dragging = false, resizing = false,
          started = false, snap = false;
@@ -270,6 +272,7 @@ class SideTool final : public ToolPanel {
         C::ProgressBar bar;
         bar.Maximum(std::max(1., total));
         bar.Value(used);
+        bar.Foreground(name.starts_with(L"内存") ? mint : highlight);
         bar.BorderThickness({0, 0, 0, 0});
         body.Children().Append(bar);
     }
@@ -281,7 +284,7 @@ class SideTool final : public ToolPanel {
             peak = std::max({peak, p.down, p.up});
         for (int series = 0; series < (cpu ? 1 : 2); ++series) {
             X::Shapes::Polyline line;
-            line.Stroke(brush(series ? RGB(28, 174, 155) : chrome(night).accent));
+            line.Stroke(cpu || series ? highlight : mint);
             line.StrokeThickness(1.8);
             M::PointCollection points;
             for (auto &p : history) {
@@ -362,6 +365,7 @@ class SideTool final : public ToolPanel {
                 pinned = id;
                 source = UINT64_MAX;
             }));
+            glassMenuItem(item);
             menu.Items().Append(item);
         };
         add(L"跟随当前分屏", std::nullopt);
@@ -438,10 +442,7 @@ class SideTool final : public ToolPanel {
             children.Append(label(name));
             C::TextBox box;
             box.Text(value);
-            box.VerticalContentAlignment(X::VerticalAlignment::Center);
-            box.Padding({12, 4, 12, 4});
-            box.BorderThickness({});
-            box.CornerRadius({16, 16, 16, 16});
+            capsuleInput(box);
             X::Automation::AutomationProperties::SetName(box, name);
             children.Append(box);
             return box;
@@ -465,10 +466,7 @@ class SideTool final : public ToolPanel {
         children.Append(label(L"密钥"));
         C::PasswordBox secret;
         secret.PlaceholderText(old ? L"留空保留密钥" : L"Base32 密钥");
-        secret.VerticalContentAlignment(X::VerticalAlignment::Center);
-        secret.Padding({12, 4, 12, 4});
-        secret.BorderThickness({});
-        secret.CornerRadius({16, 16, 16, 16});
+        capsuleInput(secret);
         X::Automation::AutomationProperties::SetName(secret, L"密钥");
         children.Append(secret);
         bool hotp = old && old.GetNamedValue(L"counter").ValueType() != J::JsonValueType::Null;
@@ -539,6 +537,7 @@ class SideTool final : public ToolPanel {
                 }
                 hint(i ? L"请先复制有效的 otpauth:// 链接" : L"请选择仅含一个 OTP 二维码的图片");
             }));
+            glassMenuItem(item);
             menu.Items().Append(item);
         }
         menu.ShowAt(primary);
@@ -551,6 +550,7 @@ class SideTool final : public ToolPanel {
             C::MenuFlyoutItem item;
             item.Text(label);
             item.Click(safe([fn](auto &&, auto &&) { fn(); }));
+            glassMenuItem(item);
             menu.Items().Append(item);
         };
         if (data.GetNamedValue(L"counter").ValueType() == J::JsonValueType::Number) {
@@ -732,6 +732,8 @@ class SideTool final : public ToolPanel {
             auto &token = entries[index];
             auto name = field(token.data, L"name");
             token.card = C::Grid();
+            token.card.CornerRadius({14,14,14,14});
+            token.card.Background(M::SolidColorBrush(Windows::UI::Color{28,153,157,200}));
             auto more = button(L"", [this, index] { accountMenu(index, entries.at(index).more); });
             glyph(more, L"\uE712");
             more.HorizontalAlignment(X::HorizontalAlignment::Right);
@@ -742,7 +744,10 @@ class SideTool final : public ToolPanel {
             more.Padding({});
             X::Automation::AutomationProperties::SetName(more, L"更多操作 " + name);
             auto copy = button(L"", [this, index] { copyEntry(index); });
-            copy.FontSize(18);
+            copy.FontSize(22);
+            copy.Foreground(highlight);
+            copy.Background(M::SolidColorBrush(Windows::UI::Color{}));
+            copy.HorizontalContentAlignment(X::HorizontalAlignment::Left);
             X::Automation::AutomationProperties::SetName(copy, L"复制 " + name);
             token.button = copy;
             C::StackPanel group;
@@ -782,7 +787,19 @@ class SideTool final : public ToolPanel {
         monitor.reset();
         source = UINT64_MAX;
     }
+    void attachContent() {
+        island = X::Hosting::DesktopWindowXamlSource();
+        island.Initialize(Microsoft::UI::GetWindowIdFromWindow(window));
+        island.Content(root);
+        island.SiteBridge().Show();
+    }
     void setFloating(bool free) {
+        if (free == floating || !island) return;
+        // Reparenting an HWND disconnects its XAML site. Move the live tree
+        // across the change without using a bridge owned by the old parent.
+        auto old=std::exchange(island,nullptr);
+        old.Content(nullptr);
+        old.Close();
         RECT r;
         GetWindowRect(window, &r);
         floating = free;
@@ -795,11 +812,12 @@ class SideTool final : public ToolPanel {
                 floatingWidth = dip(host,width);
                 floatingHeight = std::clamp<int>(r.bottom-r.top,dip(host,410),dip(host,660));
             }
-            SetWindowPos(window, HWND_TOP, r.left + (left ? 20:-20), r.top - 16, floatingWidth, floatingHeight, SWP_FRAMECHANGED | SWP_NOACTIVATE);
+            SetWindowPos(window, (GetWindowLongPtr(host,GWL_EXSTYLE)&WS_EX_TOPMOST)?HWND_TOPMOST:HWND_TOP, r.left + (left ? 20:-20), r.top - 16, floatingWidth, floatingHeight, SWP_FRAMECHANGED | SWP_NOACTIVATE);
         } else {
             SetWindowLongPtrW(window, GWL_STYLE, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN);
             SetParent(window, host);
         }
+        attachContent();
         glyph(dock, free ? (left ? L"\uE90C" : L"\uE90D") : L"\uE8A7");
         X::Automation::AutomationProperties::SetName(dock, free ? (left ? L"吸附到左侧" : L"吸附到右侧") : L"独立浮层");
         PostMessageW(host, ToolLayoutChanged, action, 0);
@@ -817,16 +835,23 @@ class SideTool final : public ToolPanel {
 
   public:
     SideTool(HWND parent, int id) : host(parent), action(id) {
-        window = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_CHILD | WS_CLIPCHILDREN, 0, 0, 1, 1, host,
+        window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, L"STATIC", L"", WS_CHILD | WS_CLIPCHILDREN, 0, 0, 1, 1, host,
                                  nullptr, GetModuleHandleW(nullptr), nullptr);
         check_bool(window != nullptr);
         SetWindowSubclass(window, procedure, 1, reinterpret_cast<DWORD_PTR>(this));
-        island.Initialize(Microsoft::UI::GetWindowIdFromWindow(window));
         C::RowDefinition heading, content;
         heading.Height({42, X::GridUnitType::Pixel});
         root.RowDefinitions().Append(heading);
         root.RowDefinitions().Append(content);
+        toolIcon.Glyph(id==OtpCodes ? L"\uE8D7" : L"\uE9D9");
+        toolIcon.FontSize(15);
+        toolIcon.Foreground(highlight);
+        toolIcon.HorizontalAlignment(X::HorizontalAlignment::Left);
+        toolIcon.Margin({16,0,0,0});
+        toolIcon.IsHitTestVisible(false);
+        header.Children().Append(toolIcon);
         title = label(id == OtpCodes ? L"动态口令" : L"资源监控", 14);
+        title.FontWeight(Windows::UI::Text::FontWeight{600});
         title.VerticalAlignment(X::VerticalAlignment::Center);
         title.Margin({82, 0, 90, 0});
         title.PointerMoved(safe([this](auto&&,auto&&){SetCursor(LoadCursorW(nullptr,dragging?IDC_SIZEALL:IDC_HAND));}));
@@ -923,13 +948,12 @@ class SideTool final : public ToolPanel {
         message = label(L"");
         if (id == OtpCodes)
             accounts();
-        island.Content(root);
-        island.SiteBridge().Show();
+        attachContent();
     }
     ~SideTool() override {
         life.reset();
         stop();
-        island.Close();
+        if (island) island.Close();
         if (IsWindow(window))
             DestroyWindow(window);
     }
@@ -941,6 +965,7 @@ class SideTool final : public ToolPanel {
         revealContent(root, std::chrono::milliseconds(150));
     }
     int place(int client, int top, int height, bool dark, bool show, bool merged, int maxWidth) override {
+        if (!island) return 0;
         bool refreshStyle = transition || night != dark || !visible;
         night = dark;
         visible = show;
@@ -951,7 +976,8 @@ class SideTool final : public ToolPanel {
         }
         int pad = dip(host, 6);
         tabs.Visibility(merged?X::Visibility::Visible:X::Visibility::Collapsed);
-        title.Margin({merged?82.:16.,0,90,0});
+        toolIcon.Visibility(merged?X::Visibility::Collapsed:X::Visibility::Visible);
+        title.Margin({merged?82.:40.,0,90,0});
         for(int i=0;i<4;++i)
             grips[i].Visibility(floating || i==(left?1:0)?X::Visibility::Visible:X::Visibility::Collapsed);
         int w = std::max(1,std::min({dip(host,width),client-pad*2,maxWidth})), h = std::max(1,height-pad*2);
@@ -961,26 +987,24 @@ class SideTool final : public ToolPanel {
         GetClientRect(window, &r);
         root.RequestedTheme(night ? X::ElementTheme::Dark : X::ElementTheme::Light);
         bool contrast = Windows::UI::ViewManagement::AccessibilitySettings().HighContrast();
-        bool effects = !contrast && Windows::UI::ViewManagement::UISettings().AdvancedEffectsEnabled();
-        int backdrop = effects && floating ? 3 : 1;
-        DwmSetWindowAttribute(window, 38, &backdrop, sizeof backdrop);
+        bool effects = glassEnabled();
+        auto tint=brush(night ? RGB(65,65,82) : RGB(236,238,248)).Color();
+        highlight.Color(brush(contrast?GetSysColor(COLOR_WINDOWTEXT):night?RGB(203,166,247):RGB(111,61,180)).Color());
+        mint.Color(brush(contrast?GetSysColor(COLOR_WINDOWTEXT):night?RGB(94,211,196):RGB(0,119,110)).Color());
         if (effects) {
-            auto tint = brush(chrome(night).bar).Color();
-            M::AcrylicBrush glass;
-            glass.TintColor(tint);
-            glass.FallbackColor(tint);
-            glass.TintOpacity(.68);
-            glass.TintLuminosityOpacity(night ? .6 : .48);
-            root.Background(glass);
+            tint.A = night ? 171 : 181;
+            root.Background(M::SolidColorBrush(tint));
         } else if (contrast)
-            root.ClearValue(C::Panel::BackgroundProperty());
+            root.Background(brush(GetSysColor(COLOR_WINDOW)));
         else
             root.Background(brush(chrome(night).bar));
         if (refreshStyle)
             revealContent(root, std::chrono::milliseconds(150));
         transition = false;
-        island.SiteBridge().MoveAndResize({0, 0, std::max(1L, r.right), std::max(1L, r.bottom)});
-        int radius = dip(host, 28);
+        auto bridge=island.SiteBridge();
+        if (!bridge) return 0;
+        bridge.MoveAndResize({0, 0, std::max(1L, r.right), std::max(1L, r.bottom)});
+        int radius = dip(host, 32);
         if (auto region = CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, radius, radius))
             if (!SetWindowRgn(window, region, TRUE))
                 DeleteObject(region);

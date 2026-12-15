@@ -30,6 +30,7 @@
 #include "xst_core.h"
 #include "../common/colors.h"
 #include "../common/pane_drop.h"
+#include "glass_mask.hpp"
 using Microsoft::WRL::ComPtr;
 static ComPtr<ID2D1Factory> d2d;
 static ComPtr<IDWriteFactory> dw;
@@ -43,22 +44,6 @@ constexpr UINT Refresh = WM_APP + 1;
 static HWND newWindow();
 static void showEditor(HWND owner, bool rename, int initialSection = 0);
 static void notifyTraySettingsChanged();
-
-static void setTerminalOpacity(HWND hwnd, int percent) {
-    percent = std::clamp(percent, 20, 100);
-    auto flags = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    auto desired = percent < 100 ? flags | WS_EX_LAYERED : flags & ~WS_EX_LAYERED;
-    if (desired != flags) SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
-    if (percent < 100) SetLayeredWindowAttributes(hwnd, 0, BYTE(percent * 255 / 100), LWA_ALPHA);
-}
-void previewTerminalOpacity(int percent) {
-    EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM value) -> BOOL {
-        wchar_t name[64]{};
-        GetClassNameW(hwnd, name, 64);
-        if (!wcscmp(name, L"xst-terminal")) setTerminalOpacity(hwnd, int(value));
-        return TRUE;
-    }, percent);
-}
 
 static double shellLuminance(COLORREF rgb) {
     auto linear=[](BYTE v) { double s=v/255.; return s<=.04045?s/12.92:std::pow((s+.055)/1.055,2.4); };
@@ -316,7 +301,7 @@ struct PaneLift {
     ComPtr<ID2D1RoundedRectangleGeometry> mask;
     bool captured = false;
 
-    void draw(ID2D1HwndRenderTarget *rt, ID2D1SolidColorBrush *ink, RECT area, int pad, unsigned bg) {
+    void draw(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *ink, RECT area, int pad, unsigned bg) {
         auto w=source.right-source.left, h=source.bottom-source.top;
         float radius=std::min<float>(pad*1.2f,std::min(w,h)*.5f);
         if (!captured) {
@@ -364,6 +349,15 @@ struct Workspace {
     ComPtr<ID2D1HwndRenderTarget> canvas;
     ComPtr<ID2D1SolidColorBrush> brush;
     ComPtr<ID2D1Bitmap> wallpaper;
+    int opacity = 100;
+    void setOpacity(int percent) {
+        percent=std::clamp(percent,0,100);
+        if (percent && !glassEnabled()) percent=100;
+        if ((opacity==100)!=(percent==100) && !clearWindowSurface(hwnd,percent<100))
+            percent=100;
+        opacity=percent;
+        InvalidateRect(hwnd,nullptr,FALSE);
+    }
     float imageStrength = .10f;
     unsigned background=0x181818, foreground=0xffffff;
     bool promptFontFollows = true;
@@ -383,6 +377,8 @@ struct Workspace {
     PanePreview panePreview;
     PaneLift lift;
     RECT findBounds{};
+    ComPtr<ID2D1GeometryGroup> findMask;
+    ComPtr<ID2D1Layer> findLayer;
     unsigned accent = 0x339cff;
     wchar_t surrogate = 0;
     uint32_t ansi[16]{};
@@ -411,7 +407,7 @@ struct Workspace {
         else {
             try {
                 auto tool=makeToolPanel(hwnd,id);
-                if (tools.size()==1 && !tools.begin()->second->detached()) tool->left=tools.begin()->second->left;
+                tool->left=id==OtpCodes;
                 tools.emplace(id,std::move(tool));
             }
             catch (...) { showAppError(hwnd,L"xst",L"无法打开工具面板。"); return; }
@@ -534,6 +530,7 @@ struct Workspace {
         findBounds = {};
         if (!findBar) return;
         RECT r;GetClientRect(hwnd,&r);
+        auto bounds=D2D1::RectF(0,0,float(r.right),float(r.bottom));
         r.left+=leftInset; r.right-=rightInset;
         int margin=dip(hwnd,5);
         int width=std::min<int>(dip(hwnd,340),std::max(1L,r.right-r.left-2*margin));
@@ -545,6 +542,11 @@ struct Workspace {
         int height=dip(hwnd,OutputSearchBar::barHeight);
         findBounds={r.right-width-margin,top,r.right-margin,top+height};
         findBar->place(findBounds.left,top,width,height);
+        // Keep the live backdrop and wallpaper under the search capsule while
+        // excluding terminal glyphs, selections and cursor from its interior.
+        findMask.Reset();
+        auto box=D2D1::RectF(float(findBounds.left),float(top),float(findBounds.right),float(top+height));
+        glassCutout(d2d.Get(),bounds,D2D1::RoundedRect(box,height*.5f,height*.5f),&findMask);
     }
     void updateFind(int step = 0) {
         if (!findBar || pages.empty()) return;
@@ -588,6 +590,7 @@ struct Workspace {
             page().active->searching = false;
         }
         findBar.reset();
+        findLayer.Reset();findMask.Reset();
         searchPending = false;
         SetFocus(hwnd);
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -783,8 +786,8 @@ struct Workspace {
         bar = dip(hwnd, pages.size() == 1 && page().name.empty() ? 36 : 78);
         if (toolbar)
             toolbar->resize(r.right, bar);
-        if (canvas && r.right > 0 && r.bottom > 0)
-            canvas->Resize(D2D1::SizeU(r.right, r.bottom));
+        if (canvas && r.right>0 && r.bottom>0)
+            canvas->Resize(D2D1::SizeU(r.right,r.bottom));
         r.top = std::min<LONG>(bar, r.bottom);
         leftInset=rightInset=0;
         const bool separate=separateTools();
@@ -1097,10 +1100,6 @@ struct Workspace {
         COLORREF border = 0xfffffffe; // DWMWA_COLOR_NONE
         DwmSetWindowAttribute(hwnd, 34, &border, sizeof border);
         auto frameColors = chrome(dark);
-        auto &bgHex=config.at(dark?L"dark-background":L"light-background");
-        auto rgb=wcstoul(bgHex.c_str()+1,nullptr,16);
-        COLORREF captionBg=RGB(rgb>>16,(rgb>>8)&255,rgb&255);
-        DwmSetWindowAttribute(hwnd,35,&captionBg,sizeof captionBg);
         DwmSetWindowAttribute(hwnd, 36, &frameColors.text, sizeof frameColors.text);
         memcpy(ansi, dark ? xst_dark_ansi : xst_light_ansi, sizeof ansi);
         std::wistringstream colors(config[dark ? L"dark-ansi" : L"light-ansi"]);
@@ -1154,7 +1153,7 @@ struct Workspace {
             cw = std::max(1, int(ceil(m.width)));
             ch = std::max(1, int(ceil(m.height)));
         }
-        setTerminalOpacity(hwnd, _wtoi(config[L"opacity"].c_str()));
+        setOpacity(_wtoi(config[L"opacity"].c_str()));
         imageStrength = std::clamp(_wtoi(config[L"image-strength"].c_str()), 0, 100) / 100.f;
         const auto &hex = config[L"cursor-color"];
         cursorColor = hex.size() == 7 ? wcstoul(hex.c_str() + 1, nullptr, 16) : 0x339cff;
@@ -1181,6 +1180,7 @@ struct Workspace {
         }
         wallpaper.Reset();
         brush.Reset();
+        findLayer.Reset();
         canvas.Reset();
         layout();
     }
@@ -1190,10 +1190,11 @@ struct Workspace {
         RECT r;
         GetClientRect(hwnd, &r);
         auto props = D2D1::RenderTargetProperties();
+        props.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED);
         props.dpiX = props.dpiY = 96;
-        if (FAILED(d2d->CreateHwndRenderTarget(
-                props, D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(r.right, r.bottom)), &canvas)))
-            return;
+        if (r.right<=0 || r.bottom<=0) return;
+        if (FAILED(d2d->CreateHwndRenderTarget(props,
+            D2D1::HwndRenderTargetProperties(hwnd,D2D1::SizeU(r.right,r.bottom)),&canvas))) return;
         canvas->CreateSolidColorBrush(D2D1::ColorF(0u), &brush);
         if (wic && !config[L"image"].empty()) {
             ComPtr<IWICBitmapDecoder> decoder;
@@ -1305,15 +1306,20 @@ struct Workspace {
             return;
         canvas->BeginDraw();
         auto size = canvas->GetSize();
-        canvas->Clear(D2D1::ColorF(background));
+        // The transparent XAML island shares this single full-client backdrop.
+        float coverage=opacity/100.f;
+        canvas->Clear(D2D1::ColorF(background,coverage));
         if (wallpaper) {
             auto image = wallpaper->GetSize();
             float scale = std::max(size.width / image.width, size.height / image.height);
             float width = image.width * scale, height = image.height * scale;
             float left = (size.width - width) / 2, top = (size.height - height) / 2;
             canvas->DrawBitmap(wallpaper.Get(), D2D1::RectF(left, top, left + width, top + height),
-                               imageStrength);
+                               imageStrength * coverage);
         }
+        if (findMask && !findLayer) canvas->CreateLayer(&findLayer);
+        bool masked=findMask && findLayer;
+        if (masked) canvas->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(),findMask.Get()),findLayer.Get());
         if (!pages.empty())
             visit(page().root.get(), [&](Node *n) {
                 RECT r = n->bounds;
@@ -1387,10 +1393,12 @@ struct Workspace {
             // Keep the tint behind the floating pane so its text and colors stay intact.
             if (lift.active) lift.draw(canvas.Get(),brush.Get(),page().root->bounds,pad,background);
         }
+        if (masked) canvas->PopLayer();
         if (FAILED(canvas->EndDraw())) {
             cancelPaneMove();
             wallpaper.Reset();
             brush.Reset();
+            findLayer.Reset();
             canvas.Reset();
             InvalidateRect(hwnd, nullptr, FALSE);
         }
@@ -1671,20 +1679,24 @@ struct Workspace {
     }
 };
 
-void previewImageStrength(int percent) {
-    EnumThreadWindows(GetCurrentThreadId(),[](HWND w,LPARAM value)->BOOL {
+static void previewBackground(int percent, bool image) {
+    struct Preview { int value; bool image; } preview{percent,image};
+    EnumThreadWindows(GetCurrentThreadId(),[](HWND w,LPARAM data)->BOOL {
+        auto [value,image] = *reinterpret_cast<Preview*>(data);
         wchar_t cls[32]{};GetClassNameW(w,cls,32);
         if(!wcscmp(cls,L"xst-terminal")) {
             auto ws=reinterpret_cast<Workspace*>(GetWindowLongPtrW(w,GWLP_USERDATA));
             if(ws && ws->toolbar) {
+                if (!image) { ws->setOpacity(value); return TRUE; }
                 ws->imageStrength=std::clamp(int(value),0,100)/100.f;
-                ws->toolbar->setImageStrength(ws->imageStrength);
                 InvalidateRect(w,nullptr,FALSE);
             }
         }
         return TRUE;
-    },percent);
+    },reinterpret_cast<LPARAM>(&preview));
 }
+void previewTerminalOpacity(int percent) { previewBackground(percent,false); }
+void previewImageStrength(int percent) { previewBackground(percent,true); }
 
 struct Editor {
     bool discardConfirmed=false;
@@ -2616,7 +2628,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(w, m, wp, lp);
 }
 static HWND newWindow() {
-    HWND w = CreateWindowExW(0, L"xst-terminal", L"xst", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
+    HWND w = CreateWindowExW(0, L"xst-terminal", L"xst", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
                              CW_USEDEFAULT, 960, 600, nullptr, nullptr, instance, nullptr);
     if (w) {
         ShowWindow(w, SW_SHOW);

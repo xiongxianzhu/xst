@@ -7,7 +7,8 @@ using System.Runtime.InteropServices;
 public static class XstTestWindow {
     [DllImport("user32",CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr w,int m,IntPtr a,IntPtr b);
     [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr window);
-    [DllImport("user32",SetLastError=true)] public static extern bool GetLayeredWindowAttributes(IntPtr w,out uint color,out byte alpha,out uint flags);
+    [DllImport("user32")] public static extern int GetWindowLongW(IntPtr w,int index);
+    [DllImport("dwmapi")] public static extern int DwmGetWindowAttribute(IntPtr w,int attribute,out int value,int size);
     [StructLayout(LayoutKind.Sequential)] struct IconId { public uint size; public IntPtr window; public uint id; public Guid guid; }
     [DllImport("shell32")] static extern int Shell_NotifyIconGetRect(ref IconId id,out Rect bounds);
     [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr w,System.Text.StringBuilder value,int capacity);
@@ -224,20 +225,18 @@ try {
     # The HWND already exists during WM_CREATE, before WinUI and opacity are ready.
     $handle=[IntPtr]::Zero
     $ready=$false
-    [uint32]$defaultColor=0; [byte]$defaultAlpha=0; [uint32]$defaultFlags=0
     for ($i=0;$i -lt 300;$i++) {
         $app.Refresh()
         if ($app.HasExited) { throw "终端启动失败，退出码 $($app.ExitCode)" }
         $handle=[XstTestWindow]::Find($app.Id)
         if ($handle -ne [IntPtr]::Zero -and [XstTestWindow]::IsWindowVisible($handle)) {
-            $ready=[XstTestWindow]::GetLayeredWindowAttributes($handle,[ref]$defaultColor,[ref]$defaultAlpha,[ref]$defaultFlags)
-            if ($ready -and ($defaultFlags -band 2) -and $defaultAlpha -eq 127) { break }
+            $ready=$true
+            break
         }
         Start-Sleep -Milliseconds 100
     }
-    if (!$ready -or !($defaultFlags -band 2) -or $defaultAlpha -ne 127) {
-        throw "未配置窗口透明度时应为 50% (hwnd=$handle, flags=$defaultFlags, alpha=$defaultAlpha)"
-    }
+    if (!$ready) { throw '终端窗口未显示' }
+    if ([XstTestWindow]::GetWindowLongW($handle,-20) -band 0x80000) { throw '背景透明度不应淡化整个终端窗口' }
     [XstTestWindow]::CheckMinimum($handle)
     Add-Type -AssemblyName @('UIAutomationClient','UIAutomationTypes')
     function Test-AppPanel([int]$command,[string]$title,[string]$button,[int]$key) {
@@ -385,8 +384,14 @@ try {
     $null=Find-Setting $settings '搜索结果' ([Windows.Automation.ControlType]::List)
     [XstTestWindow]::KeyInEditor($editor,0x0D)
     $shellBox=Find-Setting $settings '启动命令' ([Windows.Automation.ControlType]::ComboBox)
-    $focus=[Windows.Automation.AutomationElement]::FocusedElement
-    while ($focus -and !$focus.Equals($shellBox)) { $focus=[Windows.Automation.TreeWalker]::RawViewWalker.GetParent($focus) }
+    # Wait for focus within the editable combo, including its inner text field.
+    $hasFocus=[Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::HasKeyboardFocusProperty,$true)
+    for ($i=0; $i -lt 40; $i++) {
+        $focus=$shellBox.FindFirst([Windows.Automation.TreeScope]::Subtree,$hasFocus)
+        if ($focus) { break }
+        Start-Sleep -Milliseconds 50
+    }
     if (!$focus) { throw '搜索未定位到启动命令控件' }
     $searchInput.SetFocus()
     $value.SetValue('主题')
@@ -395,7 +400,7 @@ try {
     $theme.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
     $option=Find-Setting $settings '深色' ([Windows.Automation.ControlType]::ListItem)
     $option.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
-    $opacity=Find-Setting $settings '窗口不透明度' ([Windows.Automation.ControlType]::Slider)
+    $opacity=Find-Setting $settings '背景不透明度' ([Windows.Automation.ControlType]::Slider)
     # The caption and switch share a name. Wait for the switch's actual UIA pattern after navigation.
     $trayCondition=[Windows.Automation.PropertyCondition]::new(
         [Windows.Automation.AutomationElement]::AutomationIdProperty,'SettingsTrayIcon')
@@ -422,12 +427,21 @@ try {
     (Find-Setting $settings '直接关闭' ([Windows.Automation.ControlType]::ListItem)).GetCurrentPattern($selection).Select()
     if (!$trayToggle.Current.IsEnabled) { throw '切回直接关闭后未解锁托盘开关' }
     $range=$opacity.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
-    $range.SetValue(65)
-    [uint32]$color=0; [byte]$alpha=0; [uint32]$flags=0
-    if (![XstTestWindow]::GetLayeredWindowAttributes($handle,[ref]$color,[ref]$alpha,[ref]$flags) -or $alpha -ne 165) {
-        throw '设置窗口仍打开时终端未实时显示 65% 不透明度'
+    if ($range.Current.Value -ne 50) { throw '默认背景不透明度应为 50%' }
+    [int]$initialBackdrop=0
+    $supported=[XstTestWindow]::DwmGetWindowAttribute($handle,38,[ref]$initialBackdrop,4) -eq 0
+    foreach ($percent in 100,0,25,65,100) {
+        $range.SetValue($percent)
+        if ($range.Current.Value -ne $percent -or ([XstTestWindow]::GetWindowLongW($handle,-20) -band 0x80000)) {
+            throw "背景不透明度预览异常 $percent%"
+        }
+        if ($supported) {
+            [int]$actual=0
+            if ([XstTestWindow]::DwmGetWindowAttribute($handle,38,[ref]$actual,4) -ne 0 -or $actual -notin 0,1) {
+                throw "背景不透明度 $percent% 时不应启用系统磨砂，实际值 $actual"
+            }
+        }
     }
-    $range.SetValue(100)
     [XstTestWindow]::SendMessage($editor,0x112,[IntPtr]0xF030,[IntPtr]::Zero) | Out-Null
     $transform=$settings.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern)
     if ($transform.Current.WindowVisualState -ne [Windows.Automation.WindowVisualState]::Maximized) { throw '设置无法最大化' }
