@@ -2556,6 +2556,7 @@ class GlassSettings final : public SettingsView {
         sw.OffContent(box_value(L""));
         sw.IsOn(draft[key] == L"true");
         if (key==L"tray-icon") {
+            X::Automation::AutomationProperties::SetAutomationId(sw, L"SettingsTrayIcon");
             traySwitch=sw;
             syncTraySwitch();
         }

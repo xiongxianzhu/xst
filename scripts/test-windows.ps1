@@ -388,12 +388,19 @@ try {
     $option=Find-Setting $settings '深色' ([Windows.Automation.ControlType]::ListItem)
     $option.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
     $opacity=Find-Setting $settings '窗口不透明度' ([Windows.Automation.ControlType]::Slider)
-    $trayCondition=[Windows.Automation.AndCondition]::new(
-        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'显示托盘图标'),
-        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::IsTogglePatternAvailableProperty,$true))
-    $trayToggle=$settings.FindFirst([Windows.Automation.TreeScope]::Descendants,$trayCondition)
-    if (!$trayToggle) { throw '未找到托盘图标开关' }
-    $togglePattern=$trayToggle.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+    # The caption and switch share a name. Wait for the switch's actual UIA pattern after navigation.
+    $trayCondition=[Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::AutomationIdProperty,'SettingsTrayIcon')
+    $togglePattern=$null
+    for ($attempt=0; $attempt -lt 40; $attempt++) {
+        $trayToggle=$settings.FindFirst([Windows.Automation.TreeScope]::Descendants,$trayCondition)
+        if ($trayToggle -and $trayToggle.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$togglePattern)) {
+            break
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    if (!$trayToggle) { throw '未找到托盘图标开关 SettingsTrayIcon' }
+    if (!$togglePattern) { throw "托盘图标开关未提供 TogglePattern，控件类型 $($trayToggle.Current.ClassName)" }
     $togglePattern.Toggle()
     Wait-TrayIcon $false
     $behavior=Find-Setting $settings '关闭终端窗口时' ([Windows.Automation.ControlType]::ComboBox)
