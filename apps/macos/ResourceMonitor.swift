@@ -139,7 +139,7 @@ private func bytes(_ value: Double) -> String {
             for layer in labels.dropFirst(labelIndex) { layer.isHidden = true }
             for layer in shapes.dropFirst(shapeIndex) { layer.isHidden = true }
         }
-        func shape(_ path: CGPath, fill: NSColor? = nil, stroke: NSColor? = nil) {
+        @MainActor func shape(_ path: CGPath, fill: NSColor? = nil, stroke: NSColor? = nil) {
             if shapeIndex == shapes.count {
                 let layer = CAShapeLayer()
                 layer.lineWidth = 1.6
@@ -164,7 +164,7 @@ private func bytes(_ value: Double) -> String {
             ? NSColor(red: 0.38, green: 0.84, blue: 0.76, alpha: 1)
             : NSColor(red: 0.02, green: 0.46, blue: 0.42, alpha: 1)
         let width = bounds.width - 32
-        func text(
+        @MainActor func text(
             _ string: String, _ y: CGFloat, _ size: CGFloat = 12, _ color: NSColor? = nil,
             right: Bool = false, bold: Bool = false, offset: CGFloat = 0, span: CGFloat? = nil
         ) {
@@ -179,14 +179,17 @@ private func bytes(_ value: Double) -> String {
             layer.isHidden = false
             let font = NSFont.monospacedDigitSystemFont(ofSize: size, weight: bold ? .semibold : .regular)
             let maximum = span ?? width
-            if layer.text != string || layer.font != font || layer.width != maximum {
+            let fontChanged = layer.font != font
+            if layer.text != string || fontChanged || layer.width != maximum {
                 let style: [NSAttributedString.Key: Any] = [.font: font]
                 let line = CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: style))
                 let length = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
                 var fitted = line
                 if length > maximum {
                     let ellipsis = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: style))
-                    fitted = CTLineCreateTruncatedLine(line, Double(maximum), .end, ellipsis) ?? line
+                    if let truncated = CTLineCreateTruncatedLine(line, Double(maximum), .end, ellipsis) {
+                        fitted = truncated
+                    }
                 }
                 let path = CGMutablePath()
                 var colorFont = false
@@ -238,9 +241,9 @@ private func bytes(_ value: Double) -> String {
             }
             layer.frame.origin = CGPoint(x: 16 + offset + (right ? maximum - layer.bounds.width : 0), y: y)
         }
-        func graph(
+        @MainActor func graph(
             _ y: CGFloat, _ height: CGFloat, _ color: NSColor, _ maxValue: Double,
-            _ value: (Point) -> Double?
+            _ value: @Sendable (Point) -> Double?
         ) {
             guard let now = history.last?.time, y + height >= bounds.minY, y <= bounds.maxY else { return }
             let span = max(4, now - (history.first(where: { value($0) != nil })?.time ?? now))
@@ -261,7 +264,7 @@ private func bytes(_ value: Double) -> String {
             shape(line, fill: color.withAlphaComponent(0.12))
             shape(CGPath(ellipseIn: NSMakeRect(last.x - 2, last.y - 2, 4, 4), transform: nil), fill: color)
         }
-        func meter(_ title: String, _ y: CGFloat, _ total: Double, _ free: Double, _ color: NSColor) {
+        @MainActor func meter(_ title: String, _ y: CGFloat, _ total: Double, _ free: Double, _ color: NSColor) {
             guard y + 30 >= bounds.minY, y <= bounds.maxY else { return }
             let used = max(0, total - free)
             let ratio = total > 0 ? used / total : 0

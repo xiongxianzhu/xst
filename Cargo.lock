@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "xst-core"
-version = "0.1.57"
+version = "0.1.58"
 dependencies = [
  "data-encoding",
  "form_urlencoded",
