@@ -95,6 +95,9 @@ class RemoteHostsView: NSStackView {
     private var _validation: NSTextField!
     private var _credentialLabel: NSTextField!
     private var _storageNote: NSTextField!
+    private var _proxyPassword: NSSecureTextField!
+    private var _proxyWell: NSBox!
+    private var _proxy: NSPopUpButton!
     private var _method: NSPopUpButton!
     private var _chooseKey: NSButton!
     private var _passwordWell: NSBox!
@@ -169,31 +172,45 @@ class RemoteHostsView: NSStackView {
             row.removeFromSuperview()
         }
         var buttons = [NSButton]()
-        for p in profiles {
-            guard let title = p["name"] as? String, let id = p["id"] as? String else { continue }
-            var address = sshDestination(p)
-            if let port = p["port"] as? Int, port != 0 { address += " · " + String(port) }
-            let open = HostButton(title: title, target: self, action: #selector(connect(_:)))
-            open.identifier = .init(id)
-            open.endpoint = address
-            open.image = NSImage(systemSymbolName: "server.rack", accessibilityDescription: nil)
-            open.imagePosition = .imageLeading
-            open.isBordered = false
-            open.focusRingType = .none
-            open.toolTip = address
-            open.setAccessibilityLabel(String(format: XText("连接 %@", "Connect to %@"), title))
-            open.setAccessibilityHelp(address)
-            open.setContentCompressionResistancePriority(NSLayoutConstraint.Priority.defaultLow, for: .horizontal)
-            open.setContentHuggingPriority(NSLayoutConstraint.Priority.defaultLow, for: .horizontal)
-            let row = NSStackView(views: [open, self.actionsForProfile(p)])
-            row.distribution = .fill
-            row.spacing = 8
-            row.alignment = NSLayoutConstraint.Attribute.centerY
-            _list.addArrangedSubview(row)
-            open.widthAnchor.constraint(equalTo: row.widthAnchor, constant: -44).isActive = true
-            open.heightAnchor.constraint(equalToConstant: address == title ? 36 : 56).isActive = true
-            row.widthAnchor.constraint(equalTo: _list.widthAnchor).isActive = true
-            buttons.append(open)
+        let groups = groupedHosts(profiles)
+        for (group, members) in groups {
+            if groups.count > 1 || !group.isEmpty {
+                let title = group.isEmpty ? XText("未分组", "Ungrouped") : group
+                let heading = NSTextField(labelWithString: title)
+                heading.font = xInterfaceFont(12, .semibold)
+                heading.textColor = .secondaryLabelColor
+                heading.lineBreakMode = .byTruncatingTail
+                heading.toolTip = title
+                heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                _list.addArrangedSubview(heading)
+                heading.widthAnchor.constraint(equalTo: _list.widthAnchor).isActive = true
+            }
+            for p in members {
+                guard let title = p["name"] as? String, let id = p["id"] as? String else { continue }
+                var address = sshDestination(p)
+                if let port = p["port"] as? Int, port != 0 { address += " · " + String(port) }
+                let open = HostButton(title: title, target: self, action: #selector(connect(_:)))
+                open.identifier = .init(id)
+                open.endpoint = address
+                open.image = NSImage(systemSymbolName: "server.rack", accessibilityDescription: nil)
+                open.imagePosition = .imageLeading
+                open.isBordered = false
+                open.focusRingType = .none
+                open.toolTip = group.isEmpty ? address : group + " · " + address
+                open.setAccessibilityLabel(String(format: XText("连接 %@", "Connect to %@"), title))
+                open.setAccessibilityHelp(address)
+                open.setContentCompressionResistancePriority(NSLayoutConstraint.Priority.defaultLow, for: .horizontal)
+                open.setContentHuggingPriority(NSLayoutConstraint.Priority.defaultLow, for: .horizontal)
+                let row = NSStackView(views: [open, self.actionsForProfile(p)])
+                row.distribution = .fill
+                row.spacing = 8
+                row.alignment = NSLayoutConstraint.Attribute.centerY
+                _list.addArrangedSubview(row)
+                open.widthAnchor.constraint(equalTo: row.widthAnchor, constant: -44).isActive = true
+                open.heightAnchor.constraint(equalToConstant: address == title ? 36 : 56).isActive = true
+                row.widthAnchor.constraint(equalTo: _list.widthAnchor).isActive = true
+                buttons.append(open)
+            }
         }
         _list.isHidden = (buttons.count == 0)
         _hostButtons = buttons
@@ -216,7 +233,7 @@ class RemoteHostsView: NSStackView {
         alert.addButton(withTitle: XText("好", "OK"))
         alert.present(on: window)
     }
-    func persist(_ entry: Profile?, replacing original: Profile?, password: String?) {
+    func persist(_ entry: Profile?, replacing original: Profile?, password: String?, proxyPassword: String? = nil) {
         _config.reload()
         if let error = _config.errorMessage { return showError(error) }
         var all = _config.values["remoteHosts"] as? [Profile] ?? []
@@ -238,6 +255,12 @@ class RemoteHostsView: NSStackView {
             }
             profile = updated
         }
+        if let proxyPassword, !proxyPassword.isEmpty, let profile, let key = proxyCredentialKey(profile),
+            let user = profile["proxyUser"] as? String, !updateProxyCredential(key, user: user, password: proxyPassword)
+        {
+            if password?.isEmpty == false { xDeleteSSHPassword(profile) }
+            return showError(XText("无法将代理密码保存到钥匙串。", "Could not save proxy credentials in Keychain."))
+        }
         if let profile {
             if index == all.endIndex { all.append(profile) } else { all[index] = profile }
         } else if index < all.endIndex {
@@ -246,11 +269,18 @@ class RemoteHostsView: NSStackView {
         _config.setValueAt(["remoteHosts"], value: all)
         guard _config.errorMessage == nil, (_config.values["remoteHosts"] as? NSArray)?.isEqual(to: all) == true else {
             if password?.isEmpty == false, let profile { xDeleteSSHPassword(profile) }
+            if proxyPassword?.isEmpty == false, let key = profile.flatMap(proxyCredentialKey) { updateProxyCredential(key) }
             return showError(_config.errorMessage ?? XText("主机配置未保存。", "Host settings were not saved."))
         }
-        if let original, let old = sshPasswordAccount(original), old != profile.flatMap(sshPasswordAccount),
-            !xDeleteSSHPassword(original), let window
-        {
+        guard let original else { return }
+        var removed = true
+        if let old = proxyCredentialKey(original), old != profile.flatMap(proxyCredentialKey) {
+            removed = updateProxyCredential(old)
+        }
+        if let old = sshPasswordAccount(original), old != profile.flatMap(sshPasswordAccount) {
+            removed = xDeleteSSHPassword(original) && removed
+        }
+        if !removed, let window {
             let notice = GlassDialog(
                 XText("主机配置已更新", "Host settings updated"),
                 detail: XText("旧密码未能移除，请在钥匙串访问中清理。", "Remove the old password in Keychain Access."))
@@ -279,9 +309,12 @@ class RemoteHostsView: NSStackView {
         editor.addButton(withTitle: XText("取消", "Cancel"))
         let rows: [[String]] = [
             ["name", XText("名称", "Name"), XText("主机名称", "Display name")],
+            ["group", XText("分组", "Group"), XText("未分组", "Ungrouped")],
             ["host", XText("主机地址", "Host"), XText("主机地址或 SSH 别名", "Hostname or SSH alias")],
             ["user", XText("用户名", "User"), XText("使用 SSH 配置", "Use SSH configuration")],
             ["port", XText("端口", "Port"), XText("使用 SSH 配置", "Use SSH configuration")],
+            ["proxy", XText("代理", "Proxy"), "127.0.0.1:1080"],
+            ["proxyUser", XText("代理认证", "Proxy login"), XText("账号（可选）", "User (optional)")],
             ["method", XText("认证方式", "Authentication"), ""],
             ["identityFile", XText("私钥", "Identity file"), XText("使用 SSH 配置", "Use SSH configuration")],
         ]
@@ -314,14 +347,39 @@ class RemoteHostsView: NSStackView {
                 form.addSubview(_method)
                 continue
             }
-            let value = profile?[key]
+            var value = profile?[key]
+            var fieldFrame = input
+            if key == "proxy" {
+                let parts = (value as? String ?? "").components(separatedBy: "://")
+                let scheme = sshProxySchemes.firstIndex(of: parts[0])
+                value = parts.count == 2 ? parts[1] : ""
+                _proxy = NSPopUpButton(frame: NSMakeRect(input.minX, y, 112, height), pullsDown: false)
+                _proxy.controlSize = .large
+                _proxy.font = xInterfaceFont(13, .regular)
+                _proxy.addItems(withTitles: [XText("默认", "Default")] + sshProxySchemes.map { $0.uppercased() })
+                _proxy.selectItem(at: (scheme ?? -1) + 1)
+                _proxy.setAccessibilityLabel(caption)
+                _proxy.target = self
+                _proxy.action = #selector(changeProxy(_:))
+                form.addSubview(_proxy)
+                fieldFrame.origin.x += 112 + gap
+                fieldFrame.size.width -= 112 + gap
+            }
+            if key == "proxyUser" {
+                fieldFrame.size.width = (input.width - gap) / 2
+                let frame = fieldFrame.offsetBy(dx: fieldFrame.width + gap, dy: 0)
+                (_proxyWell, _proxyPassword) = secureField(frame, XText("代理密码", "Proxy password"), delegate: self)
+                form.addSubview(_proxyWell)
+            }
             let text = (value as? Int).map { $0 == 0 ? "" : String($0) } ?? (value as? String ?? "")
             let field = XSTCapsuleField.field(withText: text)
             let identity: Bool = (key == "identityFile")
-            field.frame = NSMakeRect(NSMinX(input), y, NSWidth(input) - (identity ? height + gap : 0), height)
+            field.frame = NSMakeRect(fieldFrame.minX, y, fieldFrame.width - (identity ? height + gap : 0), height)
             field.placeholderString = rows[Int(i)][2]
             field.delegate = self
-            field.setAccessibilityLabel(caption)
+            field.setAccessibilityLabel(key == "proxy" ? XText("代理地址和端口", "Proxy host and port") : caption)
+            if key == "proxyUser" { field.setAccessibilityLabel(XText("代理账号", "Proxy username")) }
+            if key == "proxy" { field.isHidden = _proxy.indexOfSelectedItem == 0 }
             form.addSubview(field)
             fields[key] = field
             if identity {
@@ -335,24 +393,7 @@ class RemoteHostsView: NSStackView {
                 choose.toolTip = XText("选择私钥文件", "Choose identity file")
                 _chooseKey = choose
                 form.addSubview(choose)
-                _passwordWell = NSBox(frame: input)
-                _passwordWell.boxType = .custom
-                _passwordWell.borderWidth = 0
-                _passwordWell.titlePosition = .noTitle
-                _passwordWell.cornerRadius = height / 2
-                _passwordWell.contentViewMargins = NSZeroSize
-                _passwordWell.fillColor = NSColor.labelColor.withAlphaComponent(0.08)
-                _password = NSSecureTextField()
-                _password.isBordered = false
-                _password.isBezeled = false
-                _password.drawsBackground = false
-                _password.focusRingType = .none
-                _password.font = xInterfaceFont(13, NSFont.Weight.regular)
-                _password.delegate = self
-                _password.setAccessibilityLabel(XText("主机密码", "Host password"))
-                let h: CGFloat = _password.intrinsicContentSize.height
-                _password.frame = NSMakeRect(10, (height - h) / 2, NSWidth(input) - 20, h)
-                _passwordWell.contentView?.addSubview(_password)
+                (_passwordWell, _password) = secureField(input, XText("主机密码", "Host password"), delegate: self)
                 form.addSubview(_passwordWell)
                 _storageNote = NSTextField(
                     labelWithString: XText("填写的密码将保存在当前用户的钥匙串中。", "Entered passwords are saved in your login keychain.")
@@ -370,14 +411,20 @@ class RemoteHostsView: NSStackView {
         _validation.frame = NSMakeRect(0, 0, NSWidth(form.bounds), footer - 24)
         form.addSubview(_validation)
         editor.accessoryView = form
+        updateProxyFields()
         self.changeMethod(nil)
         editor.present(on: window, focus: fields["name"]) { (response: NSApplication.ModalResponse) -> Void in
             let draft: Profile? = (response == NSApplication.ModalResponse.alertFirstButtonReturn) ? self.draft() : nil
             let password: String! = (draft?["passwordRef"] != nil) ? self._password.stringValue : nil
+            let proxyPassword = draft?["proxyPasswordRef"] == nil ? nil : self._proxyPassword.stringValue
+            self._proxyPassword.stringValue = ""
+            self._proxyPassword = nil
+            self._proxyWell = nil
             self._password.stringValue = ""
             let original = self._original
             self._password = nil
             self._passwordWell = nil
+            self._proxy = nil
             self._method = nil
             self._storageNote = nil
             self._chooseKey = nil
@@ -388,16 +435,33 @@ class RemoteHostsView: NSStackView {
             self._original = nil
             self._editorID = nil
             if let draft {
-                self.persist(draft, replacing: original, password: password)
+                self.persist(draft, replacing: original, password: password, proxyPassword: proxyPassword)
             }
         }
+    }
+    private func updateProxyFields() {
+        let enabled = _proxy.indexOfSelectedItem > 0
+        _fields["proxy"]?.isHidden = !enabled
+        _fields["proxyUser"]?.isEnabled = enabled
+        _proxyPassword.isEnabled = enabled
+        _storageNote.isHidden = !enabled && _method.indexOfSelectedItem == 0
+        if !enabled {
+            _proxyPassword.stringValue = ""
+            _fields["proxyUser"]?.stringValue = ""
+        }
+    }
+    @objc private func changeProxy(_ sender: NSPopUpButton) {
+        updateProxyFields()
+        let field = _fields["proxy"]
+        _editor?.buttons.first?.isEnabled = draft() != nil
+        if sender.indexOfSelectedItem > 0 { _editor?.makeFirstResponder(field) }
     }
     @objc func changeMethod(_ sender: AnyObject!) {
         let password = _method.indexOfSelectedItem == 1
         _chooseKey.isHidden = password
         _fields?["identityFile"]?.isHidden = _chooseKey.isHidden
-        _storageNote.isHidden = !password
-        _passwordWell.isHidden = _storageNote.isHidden
+        _storageNote.isHidden = !password && _proxy.indexOfSelectedItem == 0
+        _passwordWell.isHidden = !password
         _credentialLabel.stringValue = password ? XText("密码", "Password") : XText("私钥", "Identity file")
         if !password {
             _password.stringValue = ""
@@ -415,6 +479,11 @@ class RemoteHostsView: NSStackView {
                 key == "identityFile"
                 ? field.stringValue : field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             draft[key] = nil
+            if key == "proxy" {
+                let index = _proxy.indexOfSelectedItem
+                if index > 0 { draft[key] = sshProxySchemes[index - 1] + "://" + value }
+                continue
+            }
             if value.isEmpty { continue }
             if key == "port" {
                 guard value.utf8.allSatisfy({ (48...57).contains($0) }), let port = UInt16(value) else {
@@ -425,6 +494,28 @@ class RemoteHostsView: NSStackView {
             } else {
                 draft[key] = value
             }
+        }
+        let proxySecret = _proxyPassword.stringValue
+        let proxyUser = draft["proxyUser"] as? String
+        let reuse = proxyUser != nil && proxyUser == _original?["proxyUser"] as? String
+            && draft["proxy"] as? String == _original?["proxy"] as? String
+        _proxyPassword.placeholderString = reuse ? XText("留空保留密码", "Keep if blank") : XText("密码", "Password")
+        draft["proxyPasswordRef"] = nil
+        if proxyUser != nil || !proxySecret.isEmpty {
+            guard let proxy = draft["proxy"] as? String, validSSHProxy(proxy) else {
+                _validation.stringValue = XText("请填写有效的代理地址和端口。", "Enter a valid proxy host and port.")
+                return nil
+            }
+            guard proxyUser != nil, reuse || !proxySecret.isEmpty else {
+                _validation.stringValue = XText("请同时填写代理账号和密码。", "Enter both proxy username and password.")
+                return nil
+            }
+            let limit = proxy.hasPrefix("socks5://") ? 255 : 1022
+            guard proxySecret.utf8.count <= limit, !proxySecret.utf8.contains(0) else {
+                _validation.stringValue = XText("代理密码不能包含空字符，最长 \(limit) 字节。", "Use up to \(limit) bytes without null characters.")
+                return nil
+            }
+            draft["proxyPasswordRef"] = proxySecret.isEmpty ? _original?["proxyPasswordRef"] : UUID().uuidString
         }
         if _method.indexOfSelectedItem == 1 {
             draft["identityFile"] = nil
@@ -455,12 +546,16 @@ class RemoteHostsView: NSStackView {
     }
     func controlTextDidBeginEditing(_ note: Notification) {
         if note.object as? NSSecureTextField === _password {
-            _passwordWell.fillColor = NSColor.textBackgroundColor
+            _passwordWell.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.22)
+        } else if note.object as? NSSecureTextField === _proxyPassword {
+            _proxyWell.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.22)
         }
     }
     func controlTextDidEndEditing(_ note: Notification) {
         if note.object as? NSSecureTextField === _password {
-            _passwordWell.fillColor = NSColor.labelColor.withAlphaComponent(0.08)
+            _passwordWell.fillColor = (_password.textColor ?? .labelColor).withAlphaComponent(0.09)
+        } else if note.object as? NSSecureTextField === _proxyPassword {
+            _proxyWell.fillColor = (_proxyPassword.textColor ?? .labelColor).withAlphaComponent(0.09)
         }
     }
     func controlTextDidChange(_ note: Notification) {

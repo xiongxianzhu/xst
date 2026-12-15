@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import CoreText
 import Synchronization
 import UniformTypeIdentifiers
@@ -281,6 +282,20 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     var environment = [String: String]()
     let keyArgs = sshArguments(profile, "/tmp/xst-test/socket", &environment)
     check(keyArgs.contains("-i") && (environment["SSH_ASKPASS"] == nil), "旧主机仍使用 OpenSSH 私钥")
+    var grouped = profile
+    grouped["group"] = "开发"
+    grouped["id"] = UUID().uuidString
+    grouped["name"] = "跳板机"
+    for url in ["http://proxy:8080", "https://127.0.0.1:443", "socks5://[::1]:1080"] {
+        grouped["proxy"] = url
+        let args = sshArguments(grouped, "/tmp/xst-test/socket", &environment)
+        check(xRemoteHostError(grouped) == nil && args.contains("-oProxyCommand=\"$XST_PROXY_HELPER\" '\(url)' '%h' %p")
+            && environment["XST_PROXY_HELPER"]?.hasSuffix("/Contents/Helpers/xst-proxy") == true, "代理交给 OpenSSH")
+    }
+    for url in ["ftp://a:1", "http://a:0", "http://a:65536", "https://a:1 -v", "socks5://x@y:9", "http://%h:9"] {
+        check(!validSSHProxy(url), "拦截无效代理")
+    }
+    check(groupedHosts([grouped, profile, grouped]).map { $0.1.count } == [2, 1], "按首次出现顺序合并主机分组")
     var passwordHost = profile
     passwordHost["passwordRef"] = "prompt"
     check(xRemoteHostError(passwordHost) != nil, "拒绝私钥与密码引用并存")
@@ -342,6 +357,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     check(
         (button.title == "开发机") && button.sendAction(button.action, to: button.target) && (chosen == identifier),
         "点击保存的主机通过持久 ID 请求正确目标")
+    reopened.setValueAt(["remoteHosts"], value: [grouped, profile])
     let settings = Settings(config: reopened, page: .remoteHosts)!
     let window = settings.window!
     window.makeKeyAndOrderFront(nil)
@@ -353,8 +369,53 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     window.setContentSize(window.contentMinSize)
     pump(0.15)
     checkLocalGlass(dialog, in: window)
+    let controls = dialog.accessoryView!.subviews
+    let fields = controls.compactMap { $0 as? XSTCapsuleField }
+    let protocolMenu = controls.compactMap { $0 as? NSPopUpButton }.first { $0.itemTitles.contains("SOCKS5") }!
+    let endpoint = fields.first { $0.placeholderString == "127.0.0.1:1080" }!
+    check(endpoint.isHidden, "默认沿用 SSH 配置")
+    fields[0].stringValue = "应用服务"
+    fields[1].stringValue = " 开发 "
+    fields[2].stringValue = "app.example.test"
+    protocolMenu.selectItem(withTitle: "HTTPS")
+    _ = protocolMenu.sendAction(protocolMenu.action, to: protocolMenu.target)
+    check(!endpoint.isHidden && endpoint.currentEditor() != nil && settings._remoteHosts.draft() == nil,
+          "选择协议后聚焦代理地址，缺少地址不能保存")
+    endpoint.stringValue = "proxy.example.test:443"
+    let draft = settings._remoteHosts.draft()
+    check(draft?["group"] as? String == "开发" && draft?["proxy"] as? String == "https://proxy.example.test:443",
+          "主机分组和代理保存格式")
+    let proxyUser = fields.first { $0.placeholderString == "账号（可选）" }!
+    let proxyPassword = controls.compactMap { ($0 as? NSBox)?.contentView?.subviews.first as? NSSecureTextField }
+        .first { $0.accessibilityLabel() == "代理密码" }!
+    proxyUser.stringValue = "proxy-test"
+    check(settings._remoteHosts.draft() == nil, "新代理账号必须填写密码")
+    proxyPassword.stringValue = "fixture-only"
+    let authenticated = settings._remoteHosts.draft()!
+    let proxyArgs = sshArguments(authenticated, "/tmp/xst-test/socket", &environment)
+    let reference = authenticated["proxyPasswordRef"] as! String
+    check(proxyArgs.contains { $0.hasSuffix("%p " + reference) }
+        && !proxyArgs.joined().contains("fixture-only") && !proxyArgs.joined().contains("proxy-test")
+        && !String(describing: authenticated).contains("fixture-only"), "代理凭据只传引用")
+    var invalid = authenticated
+    invalid["proxyPassword"] = "fixture-only"
+    check(xRemoteHostError(invalid) != nil, "拒绝明文代理密码")
+    protocolMenu.selectItem(at: 0)
+    _ = protocolMenu.sendAction(protocolMenu.action, to: protocolMenu.target)
+    check(endpoint.isHidden && settings._remoteHosts.draft()?["proxy"] == nil
+        && proxyUser.stringValue.isEmpty && proxyPassword.stringValue.isEmpty, "切回默认清除代理和认证信息")
     cancel?.performClick(nil)
     check(waitFor(2) { window.attachedSheet == nil && dialog.hostBlur == nil }, "关闭添加主机后移除局部模糊")
+    settings._remoteHosts.editProfile(authenticated)
+    let close = waitForSheetButton(window, "取消")
+    check(settings._remoteHosts.draft()?["proxyPasswordRef"] as? String == reference, "留空保留已保存代理凭据")
+    let edit = window.attachedSheet as! GlassDialog
+    let address = edit.accessoryView!.subviews.compactMap { $0 as? XSTCapsuleField }
+        .first { $0.placeholderString == "127.0.0.1:1080" }!
+    address.stringValue = "other.example.test:443"
+    check(settings._remoteHosts.draft() == nil, "更换代理地址后禁止复用代理凭据")
+    close?.performClick(nil)
+    check(waitFor(2) { window.attachedSheet == nil }, "关闭代理编辑")
     settings.close()
     try! FileManager.default.removeItem(at: dir)
 }
@@ -1031,7 +1092,10 @@ let intelUpdateHash = String(repeating: "b", count: 64)
 @MainActor func paneContextMenuTest() {
     let dir: URL! = URL(fileURLWithPath: (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString))
     let cfg = Config(directory: dir)
-    cfg.setValueAt(["remoteHosts"], value: [["id": UUID().uuidString, "name": "测试主机", "host": "test.invalid"]])
+    cfg.setValueAt(["remoteHosts"], value: [
+        ["id": UUID().uuidString, "name": "测试主机", "host": "test.invalid"],
+        ["id": UUID().uuidString, "name": "分组主机", "host": "app.invalid", "group": "开发"],
+    ])
     let win: NSWindow! = NSWindow(
         contentRect: NSMakeRect(0, 0, 800, 480), styleMask: NSWindow.StyleMask.titled, backing: .buffered, defer: false)
     win.isReleasedWhenClosed = false
@@ -1076,6 +1140,8 @@ let intelUpdateHash = String(repeating: "b", count: 64)
         waitFor(3) { () -> Bool in
             return FileManager.default.fileExists(atPath: file)
         }, "原终端正在运行交互程序")
+    let group = remoteMenu(original)?.item(withTitle: "开发")?.submenu
+    check(group?.items.map(\.title) == ["分组主机"], "已分组主机放入对应子菜单")
     menuAction(remoteMenu(original), "测试主机")
     var remote: Terminal! = win.firstResponder as? Terminal
     check(
@@ -1242,6 +1308,316 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             && NSEqualRanges(editor.selectedRange, NSMakeRange(0, editor.string.utf16.count)), "默认全选已有分屏标题")
     return editor
 }
+@MainActor func commandLoginTest(_ cfg: Config) {
+    let window = XSTWindow(
+        contentRect: NSMakeRect(0, 0, 560, 320), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+    window.dialogConfig = cfg
+    window.isReleasedWhenClosed = false
+    let ws = Workspace(config: cfg, shell: "/bin/zsh")!
+    window.contentView = ws
+    window.center()
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    ws.newTab(nil)
+    defer { ws.stop(); window.close() }
+    let pane = window.firstResponder as! Terminal
+    var files: NSButton? {
+        ws.subviews.compactMap { $0 as? NSButton }.first { $0.action == #selector(Workspace.openRemoteFiles(_:)) }
+    }
+    check(waitFor(4) { firstPaintedRow(pane) != nil } && files?.isHidden != false, "本地单标签隐藏文件入口")
+    let socketFD = socket(AF_INET, SOCK_STREAM, 0)
+    defer { close(socketFD) }
+    var address = sockaddr_in()
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    var size = socklen_t(MemoryLayout.size(ofValue: address))
+    let bound = withUnsafeMutablePointer(to: &address) { addr in
+        addr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(socketFD, $0, size) == 0 && getsockname(socketFD, $0, &size) == 0
+        }
+    }
+    check(bound && listen(socketFD, 1) == 0, "启动本机 SSH 识别测试监听")
+    let port = UInt16(bigEndian: address.sin_port)
+    pane.session.send(Data(" /usr/bin/ssh -F /dev/null -p \(port) -l tester 127.0.0.1\r".utf8))
+    check(waitFor(5) { files?.isHidden == false && files?.isEnabled == true && pane.commandLogin?.port == port
+        && pane.commandLogin?.destination == "tester@127.0.0.1" }, "前台 ssh 命令显示 SFTP 入口并保留用户和端口")
+    let login = pane.commandLogin!
+    check(ws.monitorSession === login && ws.monitorSessions.contains { $0 === login }
+        && login.monitorName == "tester@127.0.0.1 · \(port)", "监控主机列表包含命令行登录和自定义端口")
+    ws.renameTab(nil)
+    (window.firstResponder as? NSTextView)?.string = "Custom SSH"
+    ws.finishRename(true)
+    window.makeFirstResponder(pane)
+    ws.splitRight(nil)
+    check(waitFor(2) { files?.isHidden == true && window.firstResponder !== pane }, "自定义标题下新建本地分屏隐藏入口")
+    window.makeFirstResponder(pane)
+    check(waitFor(2) { files?.isHidden == false }, "切回命令行 SSH 分屏恢复入口")
+    pane.session.send(Data([3]))
+    check(waitFor(4) { files?.isHidden != false && pane.commandLogin == nil }, "退出 ssh 后隐藏 SFTP 入口")
+    check(ws.monitorSession == nil && ws.monitorSessions.isEmpty, "退出命令行 SSH 后移除监控目标")
+}
+
+@MainActor func toolPanelsTest(_ cfg: Config) {
+    func sample(_ cpu: Double?) -> ResourceSample {
+        ResourceSample(
+            name: "test", system: "Alibaba Cloud Linux 4.0.5 (OpenAnolis Edition)", arch: "x86_64", model: "AMD EPYC",
+            cores: 4, uptime: 60, cpu: cpu, temperature: nil, load: nil, network: nil, io: nil,
+            memory: 1024, available: 768, swap: 0, swap_free: 0, disks: [], addresses: [])
+    }
+    let linux = sample(0.2)
+    check(linux.cpuText == "0.2%" && sample(0.05).cpuText == "<0.1%" && sample(0).cpuText == "0%"
+        && sample(nil).cpuText == "—", "区分低负载、空闲和首轮未采样")
+    for width: CGFloat in [216, 246, 388] {
+        let lines = linux.systemLines(width: width)
+        check(lines.joined(separator: " ").replacingOccurrences(of: "  ·  ", with: " ") == linux.system + " " + linux.arch
+            && lines.allSatisfy { $0.size(withAttributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)]).width <= width },
+            "窄面板完整显示系统版本和架构")
+    }
+    let window = XSTWindow(
+        contentRect: NSMakeRect(0, 0, 840, 480), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+    window.dialogConfig = cfg
+    window.isReleasedWhenClosed = false
+    let ws = Workspace(config: cfg, shell: "/bin/zsh")!
+    window.contentView = ws
+    window.center()
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    ws.newTab(nil)
+    let menu = ws.sessionMenu()
+    let pane = window.firstResponder as! Terminal
+    check(
+        waitFor(4) {
+            if !window.isKeyWindow {
+                window.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            return window.isKeyWindow && window.occlusionState.contains(.visible) && firstPaintedRow(pane) != nil
+        }, "工具面板测试窗口可见")
+    let full = pane.frame.width
+    func checkTools(_ monitor: Bool, _ otp: Bool) {
+        for (selector, enabled) in [
+            (#selector(Workspace.toggleMonitor(_:)), monitor), (#selector(Workspace.toggleOTP(_:)), otp),
+        ] {
+            let item = menu.items.first { $0.action == selector }!
+            check(ws.validateMenuItem(item) && item.state == (enabled ? .on : .off), "勾选状态必须对应已打开的工具")
+        }
+    }
+    checkTools(false, false)
+    check(toolDockZone(1137, 1005, 1283, 1287, 1) == ToolDockRight, "右侧距边缘 150 pt 的标题拖动点")
+    check(toolDockZone(210, 42, 320, 1020, 1) == ToolDockLeft, "浮层左边先抵达吸附区")
+    check(toolDockZone(320, 42, 600, 640, 1) == ToolDockNone, "宽浮层不占用窗口中央自由拖动区")
+    check(toolDockZone(-55, -160, 118, 840, 1) == ToolDockNone, "窗口外不扩大吸附区")
+    shortcut(menu, window, "M", [.command, .shift], 46)
+    let panel = ws.monitor!
+    checkTools(true, false)
+    check(!panel.hasTabs && ws.otpPanel == nil, "单独打开监控时只显示监控")
+    check(panel.surface?.material.isHidden == WindowTheme(cfg.colors()).solid, "玻璃材质遵循辅助功能")
+    check((panel.surface?.layer?.animation(forKey: "xst.tool") != nil) == xMotionEnabled(), "面板打开动效遵循系统设置")
+    check(waitFor(6) { panel.sample?.cpu != nil && panel.sample?.network != nil }, "资源监控采集本机 CPU 和网络")
+    check(panel.sample!.memory > 0 && panel.sample!.uptime > 0 && pane.frame.width < full, "停靠面板留出终端宽度")
+    check(panel.sample?.memoryUsage.map { (0...100).contains($0) } == true, "运行内存百分比范围")
+    if let t = panel.sample?.temperature { check(t > 0 && t <= 150, "CPU 温度为有效读数") }
+    func drag(_ tool: DockPanel, _ destination: NSPoint, from anchor: NSPoint = NSPoint(x: 108, y: 20)) {
+        if !window.isKeyWindow {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            pump(0.1)
+        }
+        let source = tool.window!
+        let start = tool.convert(anchor, to: nil)
+        let end = source.convertPoint(fromScreen: window.convertPoint(toScreen: destination))
+        for type in [NSEvent.EventType.leftMouseUp, .leftMouseDragged] {
+            let event = NSEvent.mouseEvent(
+                with: type, location: end, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: source.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            NSApp.postEvent(event, atStart: true)
+        }
+        let hit = source.contentView!.hitTest(source.contentView!.superview!.convert(start, from: nil))
+        check(hit === tool, "面板标题区域命中真实面板")
+        tabMouse(source, .leftMouseDown, start, 1)
+        pump(0.15)
+    }
+    check(
+        panel.pointer(at: NSPoint(x: 108, y: 20)) == .openHand && panel.pointer(at: NSPoint(x: 22, y: 20)) == .arrow,
+        "标题显示拖动光标，切换按钮不触发拖动")
+    let handle = panel.handle
+    drag(panel, NSPoint(x: 260, y: 320))
+    check(panel.detached && panel.window !== window && pane.frame.width == full && handle == panel.handle, "拖出监控保留采集")
+    drag(panel, NSPoint(x: 690, y: 310), from: NSPoint(x: 132, y: 20))
+    check(!panel.detached && pane.frame.width < full && handle == panel.handle, "拖到右侧吸附监控")
+    drag(panel, NSPoint(x: 150, y: 310))
+    check(panel.side == .left && !panel.detached && pane.frame.width < full && panel.surface!.frame.minX == 6, "左缘停靠")
+    let oldWidth = panel.frame.width
+    drag(panel, NSPoint(x: oldWidth + 46, y: 180), from: NSPoint(x: oldWidth - 2, y: 90))
+    check(panel.panelWidth > oldWidth && panel.frame.height == ws.bounds.height - 12, "左侧只调宽度")
+    drag(panel, NSPoint(x: 828, y: 285))
+    check(panel.side == .right && !panel.detached, "从左侧直接吸附到右边")
+    let vault = OTPVault.shared
+    let uri = "otpauth://totp/Test%3Adev?secret=JBSWY3DPEHPK3PXP&algorithm=SHA256&digits=8&period=45"
+    let account = OTPAccount.link(uri)!
+    let qr = CIFilter(name: "CIQRCodeGenerator", parameters: ["inputMessage": Data(uri.utf8)])!.outputImage!
+        .transformed(by: CGAffineTransform(scaleX: 6, y: 6))
+    let file = cfg.fileURL.deletingLastPathComponent().appendingPathComponent("sample-otp.png")
+    try! CIContext().writePNGRepresentation(of: qr, to: file, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+    check(OTPAccount.image(file) == account, "二维码与链接导入相同")
+    try! FileManager.default.removeItem(at: file)
+    var fixture = account
+    fixture.counter = 4
+    check(vault.save([fixture]), "独立测试钥匙串")
+    vault.reload()
+    check(vault.accounts == [fixture], "OTP 参数回读")
+    check(
+        waitFor(3) {
+            if !window.isKeyWindow { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
+            return window.isKeyWindow
+        }, "OTP 快捷键前窗口恢复焦点")
+    shortcut(menu, window, "K", [.command, .shift], 40)
+    guard let otp = ws.otpPanel else { fatalError("OTP 快捷键未打开面板") }
+    checkTools(true, true)
+    check(panel.isHidden && panel.handle == nil && otp.hasTabs, "切换到动态口令后停止监控，两工具仍然勾选")
+    let button = otp.scroll.documentView!.subviews.compactMap { $0 as? NSButton }.first!
+    button.performClick(nil)
+    let board = NSPasteboard(name: .init("xst-otp-test-" + String(getpid())))
+    check(board.string(forType: .string) == fixture.code(at: 0) && vault.accounts[0].counter == 4, "单击只复制口令，不推进 HOTP")
+    var last = fixture
+    last.name = "Third"
+    last.counter = 7
+    let original = [fixture, account, last]
+    check(vault.save(original), "保存排序用的测试账号")
+    otp.refresh()
+    pump(0.2)
+    func moveAccount(_ from: Int, _ to: Int, cancel: Bool = false) {
+        let host = otp.window!
+        let list = otp.scroll.documentView!
+        let cards = list.subviews.compactMap { $0 as? NSButton }.filter { !($0 is CircularIconButton) }
+        let card = cards[from]
+        let start = card.convert(NSPoint(x: 124, y: 48), to: nil)
+        let end = cards[to].convert(NSPoint(x: 124, y: 48), to: nil)
+        check(otp.pointer(at: otp.convert(start, from: nil)) == .openHand, "OTP 卡片悬停显示可拖动指针")
+        let more = list.subviews.compactMap { $0 as? CircularIconButton }[from]
+        check(otp.pointer(at: more.convert(NSPoint(x: 14, y: 14), to: otp)) == .arrow, "更多菜单不触发拖动")
+        let finish =
+            cancel
+            ? NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: host.windowNumber, context: nil, characters: "\u{1b}",
+                charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
+            : NSEvent.mouseEvent(
+                with: .leftMouseUp, location: end, modifierFlags: [], timestamp: 0, windowNumber: host.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 0)!
+        NSApp.postEvent(finish, atStart: true)
+        if from != to {
+            let movement = NSEvent.mouseEvent(
+                with: .leftMouseDragged, location: end, modifierFlags: [], timestamp: 0,
+                windowNumber: host.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            NSApp.postEvent(movement, atStart: true)
+        }
+        tabMouse(host, .leftMouseDown, start, 1)
+        pump(0.18)
+    }
+    let unchanged = board.changeCount
+    moveAccount(2, 0)
+    vault.reload()
+    check(vault.accounts == [last, fixture, account] && board.changeCount == unchanged, "第三项拖到首位后顺序持久化，未触发复制")
+    otp.refresh()
+    pump(0.15)
+    moveAccount(0, 2, cancel: true)
+    check(vault.accounts == [last, fixture, account] && board.changeCount == unchanged, "Esc 取消移动")
+    moveAccount(0, 0)
+    check(board.string(forType: .string) == last.code(at: 0) && vault.accounts[0].counter == 7, "排序后点击复制正确账号且不推进计数")
+    let copied = board.changeCount
+    drag(otp, NSPoint(x: 250, y: 330))
+    check(otp.detached && !panel.isHidden, "动态口令可独立浮动并显示停靠的资源监控")
+    check(!panel.hasTabs && !otp.hasTabs, "拆出后双方无另一工具的入口")
+    moveAccount(0, 2)
+    check(vault.accounts == original && board.changeCount == copied && otp.detached,"浮动面板可向下排序，不移动面板")
+    board.releaseGlobally()
+    check(vault.save([]), "回收测试凭据")
+    let initial = otp.frame.size
+    let corner = NSPoint(x: initial.width - 2, y: initial.height - 2)
+    let end = window.convertPoint(fromScreen: otp.window!.convertPoint(toScreen: otp.convert(corner, to: nil)))
+    drag(otp, NSPoint(x: end.x + 42, y: end.y - 24), from: corner)
+    check(otp.frame.width == initial.width + 42 && otp.frame.height == initial.height + 24, "浮层拖右下角调整宽高")
+    guard let floating = otp.floating else { fatalError("OTP 浮层丢失") }
+    for data in [nil, account] {
+        otp.edit(data, index: nil)
+        guard let editor = floating.dialog else { fatalError("缺少浮层口令表单") }
+        let controls = editor.accessoryView!.subviews
+        let fields = controls.compactMap { $0 as? XSTCapsuleField }
+        let field = fields.first!
+        let well = controls.compactMap { $0 as? NSBox }.first!
+        let key = well.contentView!.subviews.compactMap { $0 as? NSSecureTextField }.first!
+        check(
+            key.frame.height == key.intrinsicContentSize.height && abs(key.frame.midY - well.bounds.midY) <= 0.5,
+            "密钥按原生单行高度垂直居中")
+        for input in fields {
+            let line = input.cell!.drawingRect(forBounds: input.bounds)
+            check(abs(line.midY - input.bounds.midY) <= 0.5, "账号和周期使用居中的单行文字区域")
+        }
+        check(
+            waitFor(2) { editor.isVisible && editor.firstResponder is NSTextView && field.currentEditor() != nil },
+            "浮动口令表单可输入 \(String(describing:editor.firstResponder))")
+        check(
+            editor.parent === floating && floating.attachedSheet == nil
+                && floating.contentView!.layer?.masksToBounds == true
+                && floating.contentView!.layer!.cornerRadius == 16, "无系统直角遮罩，保留父面板圆角")
+        if #available(macOS 26, *) {
+            check(
+                (editor.surface.backdrop as? NSGlassEffectView)?.style == .regular
+                    && editor.surface.backdrop.isHidden == WindowTheme(cfg.colors()).solid, "添加和编辑弹窗使用实时液态玻璃")
+        }
+        editor.cancelOperation(nil)
+        check(floating.dialog == nil && floating.contentView!.subviews.count == 1, "取消后移除遮罩")
+    }
+    drag(otp, NSPoint(x: 8, y: 300))
+    check(
+        otp.side == .left && panel.side == .right && !panel.isHidden && !otp.isHidden && !panel.hasTabs && !otp.hasTabs,
+        "两侧独立停靠")
+    let paneRect = pane.convert(pane.bounds, to: ws)
+    check(
+        paneRect.minX >= otp.surface!.frame.maxX && paneRect.maxX <= panel.surface!.frame.minX && paneRect.width >= 140,
+        "默认窗口两侧停靠不遮挡正文")
+    window.setContentSize(NSMakeSize(1020, 580))
+    ws.layoutSubtreeIfNeeded()
+    check(otp.frame.height == 568 && panel.frame.height == 568 && pane.frame.width < 500, "两侧高度自适应，中间留给终端")
+    drag(otp, NSPoint(x: 1012, y: 300))
+    check(!otp.detached && panel.isHidden && panel.hasTabs && otp.hasTabs, "同侧合并成选项卡")
+    ws.showTool(otp: false)
+    check(!panel.isHidden && otp.isHidden, "合并后可切回资源监控")
+    panel.toggleDock()
+    check(!panel.hasTabs && !otp.hasTabs, "从合并面板拆出监控")
+    otp.toggleDock()
+    check(otp.frame.size == NSMakeSize(initial.width + 42, initial.height + 24), "重新浮动保留上次大小")
+    otp.detach(joining: panel.floating)
+    check(panel.floating === otp.floating && panel.isHidden && otp.hasTabs, "两块浮层可合并")
+    otp.toggleDock()
+    check(!otp.detached && !panel.isHidden && !otp.hasTabs, "浮层拆分后入口随之移除")
+    panel.toggleDock()
+    check(!panel.detached && panel.hasTabs && otp.isHidden, "按钮吸附重新合并")
+    checkTools(true, true)
+    ws.toggleOTP(nil)
+    checkTools(true, false)
+    check(ws.otpPanel == nil && !panel.hasTabs && !panel.isHidden, "取消勾选后台口令，删除口令标签")
+    ws.toggleOTP(nil)
+    ws.toggleMonitor(nil)
+    checkTools(false, true)
+    check(ws.monitor == nil && ws.otpPanel?.hasTabs == false, "只勾选动态口令时不显示监控入口")
+    ws.toggleOTP(nil)
+    checkTools(false, false)
+    check(ws.otpPanel == nil && pane.frame.width == ws.bounds.width, "全部取消后恢复终端宽度")
+    ws.toggleMonitor(nil)
+    let reopened = ws.monitor!
+    window.setContentSize(NSMakeSize(320, 220))
+    window.contentView?.layoutSubtreeIfNeeded()
+    check(pane.frame.width == ws.bounds.width && ws.bounds.contains(reopened.surface!.frame), "窄窗口覆盖模式")
+    ws.toggleMonitor(nil)
+    check(ws.monitor == nil && reopened.handle == nil && window.firstResponder === pane, "关闭回收监控，保留终端输入焦点")
+    verifyShellInput(window)
+    ws.stop()
+    window.close()
+    NSLog("PASS 资源监控、动态口令、浮层拖动与吸附")
+}
+
 @MainActor func workspaceTest(_ cfg: Config!) {
     let win: TabHoverTestWindow! = TabHoverTestWindow(
         contentRect: NSMakeRect(0, 0, 840, 500), styleMask: [NSWindow.StyleMask.titled, NSWindow.StyleMask.resizable],
@@ -1528,6 +1904,37 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     check(background.hitTest(hit) == closeButton, "右侧按钮单独接收点击")
     closeButton.performClick(nil)
     check(win.firstResponder == fresh && (first.window == nil), "关闭后台标签保留前台焦点")
+    // Move the full-height right pane beside the lower left pane, promoting its parent to root.
+    shortcut(menu, win, "d", .command, 2)
+    let moving = win.firstResponder as! Terminal
+    win.makeFirstResponder(fresh)
+    shortcut(menu, win, "D", [.command, .shift], 2)
+    let lower = win.firstResponder as! Terminal
+    win.makeFirstResponder(moving)
+    dragPaneTo(moving, lower, 0.9, 0.5)
+    pump(0.25)
+    let topRect = fresh.convert(fresh.bounds, to: ws)
+    let lowerRect = lower.convert(lower.bounds, to: ws)
+    let movingRect = moving.convert(moving.bounds, to: ws)
+    check(
+        topRect.width == ws.bounds.width && topRect.minY >= lowerRect.maxY
+            && lowerRect.maxX <= movingRect.minX && abs(lowerRect.width - movingRect.width) <= 1
+            && movingRect.maxX == ws.bounds.maxX && movingRect.height == lowerRect.height
+            && win.firstResponder == moving && firstPaintedRow(moving) != nil,
+        "跨层停靠后上方通栏，下方左右等宽且不越界")
+    verifyShellInput(win)
+    shortcut(menu, win, "w", .command, 13)
+    check(waitFor(3) {
+        moving.window == nil && win.firstResponder == lower && lower._caret != nil
+            && [fresh!, lower].allSatisfy {
+                $0.window == win && $0.visibleRect.width == ws.bounds.width && $0.visibleRect.height > 0
+                    && firstPaintedRow($0) != nil
+            }
+    }, "关闭拖入的分屏后上下终端可见，焦点和光标回到下方")
+    verifyShellInput(win)
+    shortcut(menu, win, "w", .command, 13)
+    check(win.firstResponder == fresh && fresh.visibleRect.width == ws.bounds.width, "继续关闭只保留上方会话")
+    verifyShellInput(win)
     var empty = false
     ws.empty = { () -> Void in
         empty = true
@@ -1694,7 +2101,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
         }, "命令提醒测试窗口已激活")
     check(writeFile("xst_startup=env\n", dir.appendingPathComponent(".zshenv"), true), "写入临时测试文件")
     check(
-        writeFile("xst_startup+=,rc\nPROMPT=\'xst-ready> \'\n", dir.appendingPathComponent(".zshrc"), true), "写入临时测试文件")
+        writeFile("xst_startup+=,rc\nunset HISTFILE\nPROMPT=\'xst-ready> \'\n", dir.appendingPathComponent(".zshrc"), true), "写入临时测试文件")
     check(writeFile("xst_startup+=,login\n", dir.appendingPathComponent(".zlogin"), true), "写入临时测试文件")
     let previous: String! = ProcessInfo.processInfo.environment["ZDOTDIR"]
     setenv("ZDOTDIR", dir.path, 1)
@@ -2235,7 +2642,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
         if #available(macOS 26, *), let tint = first.contentView as? WindowTint,
             tint.surface?.backdrop.isHidden == false
         {
-            let saved = cfg.values["opacity"] as? Double ?? 0.94
+            let saved = cfg.values["opacity"] as? Double ?? 1.0
             check(tint.ground.mask != nil, "无壁纸时关于面板局部透出环境光")
             cfg.setValueAt(["opacity"], value: 1.0)
             check(tint.ground.mask == nil, "不透明终端不透出桌面")
@@ -2261,7 +2668,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     for mode in ["light", "dark"] {
         cfg.setValueAt(["appearance"], value: mode)
         let theme = WindowTheme(cfg.colors())
-        for level in [1.0, 0.95, 0.45, 0.0] {
+        for level in [1.0, 0.95, 0.5, 0.45, 0.0] {
             cfg.setValueAt(["opacity"], value: level)
             first.displayIfNeeded()
             let expected = theme.solid ? 1.0 : level
@@ -2395,6 +2802,8 @@ let intelUpdateHash = String(repeating: "b", count: 64)
         waitFor(3) { () -> Bool in
             return survivor._renderer != nil && survivor._caret != nil
         }, "剩余终端已绘制光标")
+    shortcut(NSApp.mainMenu, second, "a", .command, 0)
+    check(survivor._head > survivor._anchor && second.firstResponder == survivor, "⌘A 全选当前终端并保留焦点")
     verifyShellInput(second)
     closeRootSplitTest(second, cfg)
     let original: NSRect = second.frame
@@ -2557,6 +2966,10 @@ let intelUpdateHash = String(repeating: "b", count: 64)
         indicator.window == win && indicator.doubleValue == 0 && indicator.knobProportion < 1
             && NSHeight(indicator.knobRect()) >= 28, "滚动到顶部显示滑块")
     check((firstRow() == "line 000") && latest != "line 000", "滚轮可向上查看并复制最早输出")
+    term.selectAll(nil)
+    term.copyToBoard(board)
+    check(board.string(forType: .string) == (0..<120).map { String(format: "line %03d", $0) }.joined(separator: "\n"),
+        "从历史顶部全选复制到最新输出，不附加空白行")
     let top: NSPoint = term.convert(NSMakePoint(12, NSMaxY(term.bounds) - 8), to: nil)
     let bottom: NSPoint = term.convert(NSMakePoint(12 + 8 * cw, 8), to: nil)
     tabMouse(win, NSEvent.EventType.leftMouseDown, top, 1)
@@ -2620,6 +3033,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             let cfg = Config(directory: dir)
             let file: URL! = dir.appendingPathComponent("config.json")
             let defaults = cfg.values
+            check(defaults["opacity"] as? Double == 0.5, "新配置默认背景不透明度为 50%")
             check((defaults["appIcon"] as? String == "cursor-cat"), "新配置默认使用幻彩光标猫")
             let cases: [(String, ComparisonResult)] = [
                 ("v0.2.0", ComparisonResult.orderedDescending), ("0.0.9", ComparisonResult.orderedAscending),
@@ -2864,6 +3278,8 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             tabHoverTest(cfg)
             paneContextMenuTest()
             workspaceTest(cfg)
+            commandLoginTest(cfg)
+            toolPanelsTest(cfg)
             searchPanelTest(cfg)
             dockTest(cfg)
             shellTest("/bin/zsh", cfg, dir)

@@ -48,10 +48,11 @@ extension App {
         file.addItem(.separator())
         edit.command(XText("拷贝", "Copy"), #selector(NSText.copy(_:)), "c")
         edit.command(XText("粘贴", "Paste"), #selector(NSText.paste(_:)), "v")
+        edit.command(XText("全选", "Select All"), #selector(NSText.selectAll(_:)), "a")
         edit.addItem(.separator())
         let destinations = [
             "findOutput:": edit, "findNext:": edit, "findPrevious:": edit, "renameTab:": edit,
-            "increaseFont:": view, "decreaseFont:": view, "closePane:": file, "closeTab:": file,
+            "toggleMonitor:": view, "toggleOTP:": view, "increaseFont:": view, "decreaseFont:": view, "closePane:": file, "closeTab:": file,
             "splitRight:": view, "splitDown:": view, "previousPane:": view, "nextPane:": view,
             "previousTab:": window, "nextTab:": window,
         ]

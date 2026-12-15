@@ -28,7 +28,7 @@ private func defaults() -> Profile {
         "shortcuts": [String: Any](),
         "shell": "",
         "font": ["family": "System Mono", "size": 14],
-        "opacity": 0.94,
+        "opacity": 0.5,
         "backgroundImagePath": "",
         "backgroundImageOpacity": 0.22,
         "appearance": "system",
@@ -98,10 +98,52 @@ func sshPasswordAccount(_ profile: Profile) -> String? {
     else { return nil }
     return [id, ref, String(profile["port"] as? Int ?? 0), sshDestination(profile)].joined(separator: "/")
 }
+let sshProxySchemes = ["http", "https", "socks5"]
+
+func validSSHProxy(_ proxy: String) -> Bool {
+    let parts = proxy.components(separatedBy: "://")
+    guard parts.count == 2, sshProxySchemes.contains(parts[0]), let colon = parts[1].lastIndex(of: ":") else {
+        return false
+    }
+    let host = String(parts[1][..<colon])
+    let port = parts[1][parts[1].index(after: colon)...]
+    guard port.utf8.allSatisfy({ (48...57).contains($0) }), let number = UInt16(port), number > 0 else { return false }
+    if host.hasPrefix("["), host.hasSuffix("]") {
+        var address = in6_addr()
+        return !host.utf8.contains(0) && inet_pton(AF_INET6, String(host.dropFirst().dropLast()), &address) == 1
+    }
+    return !host.isEmpty && !host.hasPrefix("-") && host.utf8.count <= 253
+        && host.rangeOfCharacter(from: CharacterSet(charactersIn: letters).inverted) == nil
+}
+
+func groupedHosts(_ profiles: [Profile]) -> [(String, [Profile])] {
+    var order = [String]()
+    var groups = [String: [Profile]]()
+    for profile in profiles {
+        let group = profile["group"] as? String ?? ""
+        if groups[group] == nil { order.append(group) }
+        groups[group, default: []].append(profile)
+    }
+    return order.map { ($0, groups[$0] ?? []) }
+}
+
 @MainActor func xRemoteHostError(_ p: Profile) -> String? {
     guard let id = p["id"] as? String, UUID(uuidString: id) != nil else { return "remoteHosts.id" }
     guard let name = p["name"] as? String, !name.isEmpty, name.rangeOfCharacter(from: .controlCharacters) == nil else {
         return XText("请输入主机名称。", "Enter a host name for this entry.")
+    }
+    guard let group = (p["group"] ?? "") as? String, group.rangeOfCharacter(from: .controlCharacters) == nil else {
+        return XText("请输入单行分组名称。", "Enter a single-line group name.")
+    }
+    if let proxy = p["proxy"], (proxy as? String).map(validSSHProxy) != true {
+        return XText("代理地址请填写主机和端口，例如 127.0.0.1:1080。", "Enter a proxy host and port, e.g. 127.0.0.1:1080.")
+    }
+    if p["proxyUser"] != nil || p["proxyPasswordRef"] != nil || p["proxyPassword"] != nil {
+        guard let proxy = p["proxy"] as? String, let user = p["proxyUser"] as? String, !user.isEmpty,
+            user.utf8.count <= 255, user.rangeOfCharacter(from: .controlCharacters) == nil,
+            proxy.hasPrefix("socks5://") || !user.contains(":"), p["proxyPassword"] == nil,
+            let ref = p["proxyPasswordRef"] as? String, UUID(uuidString: ref) != nil
+        else { return XText("请检查代理账号和密码，HTTP 账号不能包含冒号。", "Check proxy credentials. HTTP usernames cannot contain a colon.") }
     }
     guard let host = p["host"] as? String, !host.isEmpty, !host.hasPrefix("-"),
         host.rangeOfCharacter(from: hostCharacters.inverted) == nil

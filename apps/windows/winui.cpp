@@ -117,7 +117,7 @@ static bool motionEnabled() {
 
 // Animate only the compositor surface. Layout, focus and hit testing are final
 // before the first frame, and a new transition replaces the previous one.
-static void revealContent(X::UIElement const &element, std::chrono::milliseconds duration) {
+void revealContent(X::UIElement const &element, std::chrono::milliseconds duration) {
     auto visual=X::Hosting::ElementCompositionPreview::GetElementVisual(element);
     if (!motionEnabled()) {
         visual.StopAnimation(L"Opacity");
@@ -533,7 +533,8 @@ class GlassBar final : public WindowBar {
             return item;
         };
         auto add = [this](auto parent, int id, const wchar_t *title = nullptr) {
-            C::MenuFlyoutItem item;
+            C::MenuFlyoutItem item = (id==ResourceMonitor || id==OtpCodes)
+                ? C::ToggleMenuFlyoutItem().as<C::MenuFlyoutItem>() : C::MenuFlyoutItem();
             item.FontFamily(M::FontFamily(interfaceFontFamily()));
             item.Text(title ? title : actions[id].label);
             item.Click([this,id](auto &&, auto &&) { command(id); });
@@ -548,8 +549,9 @@ class GlassBar final : public WindowBar {
         add(file,MenuCloseWindow-100,L"关闭窗口");
         add(file,QuitApp);
         auto edit = group(L"编辑", L"E");
-        for (int id : {Copy, Paste, FindOutput, NextMatch, PreviousMatch, Rename}) add(edit,id);
+        for (int id : {Copy, Paste, SelectAll, FindOutput, NextMatch, PreviousMatch, Rename}) add(edit,id);
         auto view = group(L"视图", L"V");
+        add(view,ResourceMonitor); add(view,OtpCodes);
         add(view,LargerFont);
         add(view,SmallerFont);
         view.Items().Append(C::MenuFlyoutSeparator());
@@ -702,11 +704,14 @@ class GlassBar final : public WindowBar {
         paneMenu=C::MenuFlyout();
         paneMenu.ShouldConstrainToRootBounds(false);
         auto add=[&](auto parent,int id,const wchar_t *label=nullptr) {
-            C::MenuFlyoutItem item;
+            C::MenuFlyoutItem item = (id==ResourceMonitor || id==OtpCodes)
+                ? C::ToggleMenuFlyoutItem().as<C::MenuFlyoutItem>() : C::MenuFlyoutItem();
             item.FontFamily(M::FontFamily(interfaceFontFamily()));
             item.Text(label?label:actions[id].label);
             if(auto cmd=actionsInMenu.find(id);cmd!=actionsInMenu.end())
                 item.KeyboardAcceleratorTextOverride(cmd->second.KeyboardAcceleratorTextOverride());
+            if (id==ResourceMonitor || id==OtpCodes)
+                item.as<C::ToggleMenuFlyoutItem>().IsChecked(actionsInMenu.at(id).as<C::ToggleMenuFlyoutItem>().IsChecked());
             item.Click([choose,id](auto &&,auto &&){choose(id);});
             parent.Items().Append(item);
         };
@@ -715,14 +720,22 @@ class GlassBar final : public WindowBar {
         add(paneMenu,RenamePane);
         C::MenuFlyoutSubItem connect;connect.Text(L"连接远程主机");
         if(!error.empty()) {C::MenuFlyoutItem problem;problem.Text(error);problem.IsEnabled(false);connect.Items().Append(problem);}
-        for(size_t i=0;i<hosts.size();++i) add(connect,ActionCount+int(i),hosts[i].name.c_str());
+        for (const auto &[name,indices] : groupedHosts(hosts)) {
+            C::MenuFlyoutSubItem menu = name.empty() ? connect : C::MenuFlyoutSubItem();
+            if (!name.empty()) {
+                menu.Text(name);
+                connect.Items().Append(menu);
+            }
+            for (auto i : indices) add(menu,ActionCount+int(i),hosts[i].name.c_str());
+        }
         if(!hosts.empty()) connect.Items().Append(C::MenuFlyoutSeparator());
         add(connect,RemoteHosts,L"管理远程主机");
         paneMenu.Items().Append(connect);
         if(remoteFiles) add(paneMenu,RemoteFiles);
+        add(paneMenu,ResourceMonitor);add(paneMenu,OtpCodes);
         add(paneMenu,Close,L"关闭当前终端");
         paneMenu.Items().Append(C::MenuFlyoutSeparator());
-        for(int id:{Copy,Paste,FindOutput,Tab,Window,Rename,Next,SaveLayout,RestoreLayout,Settings}) add(paneMenu,id);
+        for(int id:{Copy,Paste,SelectAll,FindOutput,Tab,Window,Rename,Next,SaveLayout,RestoreLayout,Settings}) add(paneMenu,id);
         C::Primitives::FlyoutShowOptions placement;
         float scale=96.f/GetDpiForWindow(host);
         placement.Position(Windows::Foundation::Point{point.x*scale,point.y*scale});
@@ -735,6 +748,9 @@ class GlassBar final : public WindowBar {
         return true;
     }
     void setImageStrength(double strength) override {backdropImage.Opacity(std::clamp(strength,0.,1.));}
+    void setToolChecked(int id, bool checked) override {
+        actionsInMenu.at(id).as<C::ToggleMenuFlyoutItem>().IsChecked(checked);
+    }
     void setBindings(const Values &values) override {
         auto &path=values.at(L"image");
         if (path!=backdropPath) {
@@ -2957,10 +2973,53 @@ class GlassSettings final : public SettingsView {
             return box;
         };
         auto nameBox = input(L"名称",host.name);
+        auto groupBox = input(L"分组",host.group);
+        groupBox.PlaceholderText(L"未分组");
         auto address = input(L"主机 / SSH 别名",host.host);
         auto user = input(L"用户名（可选）",host.user);
         auto port = input(L"端口（可选）",host.port ? std::to_wstring(host.port) : L"");
         port.PlaceholderText(L"SSH 默认端口");
+        C::ComboBox protocol;
+        capsuleInput(protocol);
+        for (auto label : {L"默认",L"HTTP",L"HTTPS",L"SOCKS5"}) protocol.Items().Append(box_value(hstring(label)));
+        protocol.SelectedIndex(host.proxy.empty()?0:host.proxy.starts_with(L"http://")?1:host.proxy.starts_with(L"https://")?2:3);
+        X::Automation::AutomationProperties::SetName(protocol,L"代理协议");
+        C::TextBox endpoint;
+        capsuleInput(endpoint);
+        endpoint.PlaceholderText(L"127.0.0.1:1080");
+        if (!host.proxy.empty()) endpoint.Text(host.proxy.substr(host.proxy.find(L"://")+3));
+        X::Automation::AutomationProperties::SetName(endpoint,L"代理地址和端口");
+        endpoint.Visibility(host.proxy.empty()?X::Visibility::Collapsed:X::Visibility::Visible);
+        C::Grid proxyRow;
+        proxyRow.ColumnSpacing(8);
+        C::ColumnDefinition typeColumn, endpointColumn;
+        typeColumn.Width({112,X::GridUnitType::Pixel});
+        proxyRow.ColumnDefinitions().Append(typeColumn);
+        proxyRow.ColumnDefinitions().Append(endpointColumn);
+        protocol.HorizontalAlignment(X::HorizontalAlignment::Stretch);
+        proxyRow.Children().Append(protocol);
+        C::Grid::SetColumn(endpoint,1);
+        proxyRow.Children().Append(endpoint);
+        put(row(L"代理"),proxyRow);
+        C::Grid login;
+        login.ColumnSpacing(8);
+        login.ColumnDefinitions().Append(C::ColumnDefinition());
+        login.ColumnDefinitions().Append(C::ColumnDefinition());
+        C::TextBox proxyUser;
+        capsuleInput(proxyUser);
+        proxyUser.PlaceholderText(L"账号（可选）");
+        proxyUser.Text(host.proxyUser);
+        X::Automation::AutomationProperties::SetName(proxyUser,L"代理账号");
+        C::PasswordBox proxyPassword;
+        capsuleInput(proxyPassword);
+        proxyPassword.PlaceholderText(host.proxyPasswordRef.empty()?L"密码":L"留空保留密码");
+        X::Automation::AutomationProperties::SetName(proxyPassword,L"代理密码");
+        login.Children().Append(proxyUser);
+        C::Grid::SetColumn(proxyPassword,1);
+        login.Children().Append(proxyPassword);
+        proxyUser.IsEnabled(!host.proxy.empty());
+        proxyPassword.IsEnabled(!host.proxy.empty());
+        put(row(L"代理认证"),login);
         C::ComboBox method;
         capsuleInput(method);
         method.Items().Append(box_value(L"私钥 / SSH 配置"));
@@ -3011,7 +3070,21 @@ class GlassSettings final : public SettingsView {
         C::TextBlock message;
         message.TextWrapping(X::TextWrapping::Wrap);
         message.Visibility(X::Visibility::Collapsed);
-        for (auto field : {nameBox,address,user,port,key})
+        protocol.SelectionChanged([endpoint,message,proxyUser,proxyPassword](auto const &sender,auto &&) {
+            bool enabled=sender.template as<C::ComboBox>().SelectedIndex()>0;
+            endpoint.Visibility(enabled?X::Visibility::Visible:X::Visibility::Collapsed);
+            message.Visibility(X::Visibility::Collapsed);
+            proxyUser.IsEnabled(enabled);
+            proxyPassword.IsEnabled(enabled);
+            if (enabled) endpoint.Focus(X::FocusState::Programmatic);
+            else {
+                proxyUser.Text(L"");
+                proxyPassword.Password(L"");
+                proxyPassword.PlaceholderText(L"密码");
+            }
+        });
+        proxyPassword.PasswordChanged([message](auto &&,auto &&) { message.Visibility(X::Visibility::Collapsed); });
+        for (auto field : {nameBox,groupBox,address,user,port,key,endpoint,proxyUser})
             field.TextChanging([message](auto &&,auto &&) { message.Visibility(X::Visibility::Collapsed); });
         fields.Children().Append(message);
         C::StackPanel buttons;
@@ -3022,7 +3095,7 @@ class GlassSettings final : public SettingsView {
         cancel.Content(box_value(L"取消"));
         accept.Content(box_value(L"保存主机"));
         cancel.Click(whileOpen([this](auto &&,auto &&) { page(4); }));
-        accept.Click(whileOpen([this,original,nameBox,address,user,port,key,method,password,message](auto &&,auto &&) {
+        accept.Click(whileOpen([this,original,nameBox,groupBox,address,user,port,key,method,password,message,protocol,endpoint,proxyUser,proxyPassword](auto &&,auto &&) {
             std::wstring number(port.Text());
             unsigned long n = wcstoul(number.c_str(),nullptr,10);
             std::wstring problem;
@@ -3032,11 +3105,24 @@ class GlassSettings final : public SettingsView {
             } else {
                 RemoteHost updated{std::wstring(nameBox.Text()),std::wstring(address.Text()),std::wstring(user.Text()),
                                    std::wstring(key.Text()),static_cast<uint16_t>(n)};
+                auto trim=[](std::wstring value) {
+                    value.erase(0,value.find_first_not_of(L" \t"));
+                    value.erase(value.find_last_not_of(L" \t")+1);
+                    return value;
+                };
+                updated.group=trim(std::wstring(groupBox.Text()));
+                if (int i=protocol.SelectedIndex(); i>0) {
+                    const wchar_t *schemes[]={L"",L"http://",L"https://",L"socks5://"};
+                    updated.proxy=schemes[i]+trim(std::wstring(endpoint.Text()));
+                }
                 if (updated.host.size() > 2 && updated.host.front() == L'[' && updated.host.back() == L']')
                     updated.host = updated.host.substr(1,updated.host.size()-2);
                 if (updated.name.empty()) {
                     problem = L"请填写主机名称。";
                     nameBox.Focus(X::FocusState::Programmatic);
+                } else if (!validProxy(updated.proxy)) {
+                    problem=L"代理地址请填写主机和端口，例如 127.0.0.1:1080。";
+                    endpoint.Focus(X::FocusState::Programmatic);
                 } else if (!validRemoteHost(updated)) {
                     problem = L"请检查主机地址、用户名或私钥路径。";
                 } else {
@@ -3049,8 +3135,13 @@ class GlassSettings final : public SettingsView {
                             updated.passwordRef=original->passwordRef;
                         secret=password.Password();
                     }
-                    problem = saveHostForm(original ? &*original : nullptr,updated,std::wstring_view(secret));
-                    if (problem.empty()) password.Password(L"");
+                    updated.proxyUser=trim(std::wstring(proxyUser.Text()));
+                    auto proxySecret=proxyPassword.Password();
+                    problem = saveHostForm(original ? &*original : nullptr,updated,std::wstring_view(secret),std::wstring_view(proxySecret));
+                    if (problem.empty()) {
+                        password.Password(L"");
+                        proxyPassword.Password(L"");
+                    }
                 }
             }
             if (problem.empty()) { page(4); return; }
@@ -3070,72 +3161,84 @@ class GlassSettings final : public SettingsView {
         add.Click(whileOpen([this](auto &&, auto &&) { hostForm(std::nullopt); }));
         list.Children().Append(add);
         std::wstring problem;
-        for (const auto &host : remoteHosts(problem)) {
-            C::Grid row;
-            row.ColumnSpacing(8);
-            C::ColumnDefinition mainColumn, actionColumn;
-            actionColumn.Width({1,X::GridUnitType::Auto});
-            row.ColumnDefinitions().Append(mainColumn);
-            row.ColumnDefinitions().Append(actionColumn);
-            C::Button open, more;
-            auto clear=M::SolidColorBrush(Windows::UI::Color{0,0,0,0});
-            open.Background(clear);
-            more.Background(clear);
-            open.BorderThickness({0,0,0,0});
-            more.BorderThickness({0,0,0,0});
-            open.Padding({6,8,6,8});
-            open.HorizontalAlignment(X::HorizontalAlignment::Stretch);
-            open.HorizontalContentAlignment(X::HorizontalAlignment::Stretch);
-            C::Grid summary;
-            C::ColumnDefinition glyphColumn,nameColumn;
-            glyphColumn.Width({24,X::GridUnitType::Pixel});
-            summary.ColumnDefinitions().Append(glyphColumn);
-            summary.ColumnDefinitions().Append(nameColumn);
-            summary.ColumnSpacing(10);
-            C::FontIcon server;
-            server.Glyph(L"\uE968"); server.FontSize(18);
-            summary.Children().Append(server);
-            C::StackPanel details;
-            details.Spacing(2);
-            auto title=text(host.name.c_str(),14);
-            title.FontWeight(Windows::UI::Text::FontWeight{600});
-            title.TextTrimming(X::TextTrimming::CharacterEllipsis);
-            details.Children().Append(title);
-            auto endpoint=host.user.empty()?host.host:host.user+L"@"+host.host;
-            if (host.port) endpoint+=L" · "+std::to_wstring(host.port);
-            if (endpoint!=host.name) {
-                auto address=text(endpoint.c_str(),12);
-                address.Opacity(.76);
-                address.TextTrimming(X::TextTrimming::CharacterEllipsis);
-                details.Children().Append(address);
+        auto hosts=remoteHosts(problem);
+        auto sections=groupedHosts(hosts);
+        for (const auto &[name,indices] : sections) {
+            if (!name.empty() || sections.size()>1) {
+                auto heading=text(name.empty()?L"未分组":name.c_str(),12);
+                heading.TextTrimming(X::TextTrimming::CharacterEllipsis);
+                heading.Opacity(.74);
+                if (!name.empty()) C::ToolTipService::SetToolTip(heading,box_value(hstring(name)));
+                list.Children().Append(heading);
             }
-            C::Grid::SetColumn(details,1);
-            summary.Children().Append(details);
-            open.Content(summary);
-            X::Automation::AutomationProperties::SetName(open,L"连接 "+host.name);
-            C::ToolTipService::SetToolTip(open,box_value(hstring(endpoint)));
-            open.Click(whileOpen([this,host](auto &&,auto &&) {
-                if (flush() && connect(host)) PostMessageW(window,WM_CLOSE,0,0);
-            }));
-            C::FontIcon dots; dots.Glyph(L"\uE712"); dots.FontSize(16);
-            more.Content(dots); more.Width(36); more.Height(36); more.Padding({0,0,0,0});
-            more.VerticalAlignment(X::VerticalAlignment::Center);
-            X::Automation::AutomationProperties::SetName(more,L"更多操作 "+host.name);
-            C::ToolTipService::SetToolTip(more,box_value(L"更多操作"));
-            C::MenuFlyout flyout;
-            C::MenuFlyoutItem edit,remove;
-            edit.Text(L"编辑"); remove.Text(L"删除");
-            edit.Click(whileOpen([this,host](auto &&,auto &&) { hostForm(host); }));
-            remove.Click(whileOpen([this,host](auto &&,auto &&) { confirm(L"删除主机配置",L"从主机列表移除“"+host.name+L"”？",L"移除",[this,host] {
-                    auto problem=updateRemoteHost(&host,nullptr);
-                    if (problem.empty()) page(4); else error.Text(problem);
-                }); }));
-            flyout.Items().Append(edit); flyout.Items().Append(remove);
-            more.Flyout(flyout);
-            C::Grid::SetColumn(more,1);
-            row.Children().Append(open); row.Children().Append(more);
-            visibleSettings.emplace(L"host:"+host.name,open);
-            list.Children().Append(row);
+            for (auto index : indices) {
+                const auto &host=hosts[index];
+                C::Grid row;
+                row.ColumnSpacing(8);
+                C::ColumnDefinition mainColumn, actionColumn;
+                actionColumn.Width({1,X::GridUnitType::Auto});
+                row.ColumnDefinitions().Append(mainColumn);
+                row.ColumnDefinitions().Append(actionColumn);
+                C::Button open, more;
+                auto clear=M::SolidColorBrush(Windows::UI::Color{0,0,0,0});
+                open.Background(clear);
+                more.Background(clear);
+                open.BorderThickness({0,0,0,0});
+                more.BorderThickness({0,0,0,0});
+                open.Padding({6,8,6,8});
+                open.HorizontalAlignment(X::HorizontalAlignment::Stretch);
+                open.HorizontalContentAlignment(X::HorizontalAlignment::Stretch);
+                C::Grid summary;
+                C::ColumnDefinition glyphColumn,nameColumn;
+                glyphColumn.Width({24,X::GridUnitType::Pixel});
+                summary.ColumnDefinitions().Append(glyphColumn);
+                summary.ColumnDefinitions().Append(nameColumn);
+                summary.ColumnSpacing(10);
+                C::FontIcon server;
+                server.Glyph(L"\uE968"); server.FontSize(18);
+                summary.Children().Append(server);
+                C::StackPanel details;
+                details.Spacing(2);
+                auto title=text(host.name.c_str(),14);
+                title.FontWeight(Windows::UI::Text::FontWeight{600});
+                title.TextTrimming(X::TextTrimming::CharacterEllipsis);
+                details.Children().Append(title);
+                auto endpoint=host.user.empty()?host.host:host.user+L"@"+host.host;
+                if (host.port) endpoint+=L" · "+std::to_wstring(host.port);
+                if (endpoint!=host.name) {
+                    auto address=text(endpoint.c_str(),12);
+                    address.Opacity(.76);
+                    address.TextTrimming(X::TextTrimming::CharacterEllipsis);
+                    details.Children().Append(address);
+                }
+                C::Grid::SetColumn(details,1);
+                summary.Children().Append(details);
+                open.Content(summary);
+                X::Automation::AutomationProperties::SetName(open,L"连接 "+host.name);
+                C::ToolTipService::SetToolTip(open,box_value(hstring(endpoint)));
+                open.Click(whileOpen([this,host](auto &&,auto &&) {
+                    if (flush() && connect(host)) PostMessageW(window,WM_CLOSE,0,0);
+                }));
+                C::FontIcon dots; dots.Glyph(L"\uE712"); dots.FontSize(16);
+                more.Content(dots); more.Width(36); more.Height(36); more.Padding({0,0,0,0});
+                more.VerticalAlignment(X::VerticalAlignment::Center);
+                X::Automation::AutomationProperties::SetName(more,L"更多操作 "+host.name);
+                C::ToolTipService::SetToolTip(more,box_value(L"更多操作"));
+                C::MenuFlyout flyout;
+                C::MenuFlyoutItem edit,remove;
+                edit.Text(L"编辑"); remove.Text(L"删除");
+                edit.Click(whileOpen([this,host](auto &&,auto &&) { hostForm(host); }));
+                remove.Click(whileOpen([this,host](auto &&,auto &&) { confirm(L"删除主机配置",L"从主机列表移除“"+host.name+L"”？",L"移除",[this,host] {
+                        auto problem=updateRemoteHost(&host,nullptr);
+                        if (problem.empty()) page(4); else error.Text(problem);
+                    }); }));
+                flyout.Items().Append(edit); flyout.Items().Append(remove);
+                more.Flyout(flyout);
+                C::Grid::SetColumn(more,1);
+                row.Children().Append(open); row.Children().Append(more);
+                visibleSettings.emplace(L"host:"+host.name,open);
+                list.Children().Append(row);
+            }
         }
         if (!problem.empty()) list.Children().Append(text(problem.c_str(), 13));
         fields.Children().Append(list);
@@ -3183,8 +3286,8 @@ class GlassSettings final : public SettingsView {
             };
             shortcuts(L"标签页", {Tab, CloseTab, Rename, PreviousTab, Next});
             shortcuts(L"分屏", {Horizontal, Vertical, SplitLeft, SplitUp, PreviousPane, NextPane, RenamePane, Close});
-            shortcuts(L"编辑与搜索", {Copy, Paste, FindOutput, NextMatch, PreviousMatch});
-            shortcuts(L"视图与布局", {LargerFont, SmallerFont, SaveLayout, RestoreLayout});
+            shortcuts(L"编辑与搜索", {Copy, Paste, SelectAll, FindOutput, NextMatch, PreviousMatch});
+            shortcuts(L"视图与布局", {ResourceMonitor, OtpCodes, LargerFont, SmallerFont, SaveLayout, RestoreLayout});
             shortcuts(L"远程连接", {RemoteHosts, RemoteFiles});
             shortcuts(L"窗口与应用", {Window, MinimizeWindow, Settings, QuitApp});
             for (int id=FirstTab; id<=LastTab; ++id)
@@ -3415,7 +3518,7 @@ class GlassSettings final : public SettingsView {
             for(auto &hit:index) add(hit);
             std::wstring error;
             for(auto &host:remoteHosts(error))
-                add({4,host.name,L"远程主机",host.name+L" "+host.host+L" "+host.user+L" 远程主机 SSH",L"host:"+host.name});
+                add({4,host.name,L"远程主机",host.name+L" "+host.group+L" "+host.host+L" "+host.user+L" 远程主机 SSH",L"host:"+host.name});
             empty.Visibility(matches.empty()?X::Visibility::Visible:X::Visibility::Collapsed);
             if (opening) revealContent(resultsArea,std::chrono::milliseconds(120));
             if(!matches.empty()) resultsList.SelectedIndex(0);

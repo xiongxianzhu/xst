@@ -12,7 +12,7 @@ pub(super) fn regular(meta: &fs::Metadata) -> bool {
     meta.is_file() && !meta.is_symlink()
 }
 
-fn fingerprint(value: impl Hash) -> u64 {
+pub(super) fn fingerprint(value: impl Hash) -> u64 {
     let mut hash = DefaultHasher::new();
     value.hash(&mut hash);
     hash.finish()

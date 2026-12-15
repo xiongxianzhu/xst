@@ -1,8 +1,10 @@
 //! SFTP v3 over an OpenSSH subsystem. Authentication and host keys are handled by OpenSSH.
 mod cancel;
 mod ffi;
+mod login;
+pub(crate) use login::Login;
 mod resume;
-use cancel::XSftpCancel;
+pub(crate) use cancel::XSftpCancel;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
@@ -42,6 +44,151 @@ const ATTRS: u8 = 105;
 const FILE: u8 = 1;
 const DIR: u8 = 2;
 const LINK: u8 = 3;
+
+#[cfg(any(windows, test))]
+fn proxy_option(proxy: &str) -> io::Result<String> {
+    let bad = || invalid("Invalid SSH proxy");
+    let (proxy, id) = match proxy.split_once('#') {
+        Some((url, id))
+            if id.len() == 36
+                && id.bytes().enumerate().all(|(i, b)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_hexdigit()
+                    }
+                }) =>
+        {
+            (url, format!(" {id}"))
+        }
+        Some(_) => return Err(bad()),
+        None => (proxy, String::new()),
+    };
+    let (scheme, endpoint) = proxy.split_once("://").ok_or_else(bad)?;
+    let (name, port) = endpoint.rsplit_once(':').ok_or_else(bad)?;
+    if !matches!(scheme, "http" | "https" | "socks5")
+        || !port.bytes().all(|b| b.is_ascii_digit())
+        || port.parse::<u16>().unwrap_or_default() == 0
+        || name.is_empty()
+        || name.starts_with('-')
+        || name.len() > 253
+        || !(name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+            || name
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|s| s.parse::<std::net::Ipv6Addr>().is_ok()))
+    {
+        return Err(bad());
+    }
+    let helper = std::env::current_exe()?.with_file_name("xst-proxy.exe");
+    let path = helper
+        .to_str()
+        .ok_or_else(bad)?
+        .replace('\\', "/")
+        .replace('%', "%%");
+    Ok(format!(r#"-oProxyCommand="{path}" {proxy} %h %p{id}"#))
+}
+
+pub(crate) fn ssh_command(
+    host: &str,
+    port: u16,
+    identity: &str,
+    control: &str,
+    _password_ref: &str,
+    proxy: &str,
+) -> io::Result<Command> {
+    let (user, addr) = host.split_once('@').unwrap_or(("", host));
+    if addr.is_empty()
+        || addr.starts_with('-')
+        || host.starts_with(['-', '@'])
+        || !addr
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_:[]%".contains(&b))
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+    {
+        return Err(invalid("Invalid SSH destination"));
+    }
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let root =
+            std::env::var_os("SystemRoot").ok_or_else(|| Error::other("Missing SystemRoot"))?;
+        let mut c = Command::new(Path::new(&root).join("System32/OpenSSH/ssh.exe"));
+        c.creation_flags(0x08000000);
+        if !_password_ref.is_empty() {
+            c.arg("-oPreferredAuthentications=password");
+            if _password_ref != "prompt" {
+                c.arg("-oNumberOfPasswordPrompts=1");
+            }
+        }
+        c.env("XST_SSH_CREDENTIAL", _password_ref)
+            .env("XST_SSH_PORT", port.to_string());
+        c.env("SSH_ASKPASS", std::env::current_exe()?)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("XST_SFTP_ASKPASS_HOST", host)
+            .arg("-oBatchMode=no");
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("/usr/bin/ssh");
+        if control.is_empty() {
+            #[cfg(target_os = "macos")]
+            if let Some(helper) = std::env::current_exe()?
+                .parent()
+                .and_then(Path::parent)
+                .map(|p| p.join("Helpers/xst-settings.app/Contents/MacOS/xst-settings"))
+                .filter(|p| p.is_file())
+            {
+                c.env("SSH_ASKPASS", helper)
+                    .env("SSH_ASKPASS_REQUIRE", "force")
+                    .env_remove("XST_SSH_ACCOUNT")
+                    .env("XST_SFTP_ASKPASS_HOST", host);
+            } else {
+                c.arg("-oBatchMode=yes");
+            }
+            #[cfg(not(target_os = "macos"))]
+            c.arg("-oBatchMode=yes");
+        } else {
+            c.arg("-oBatchMode=yes");
+        }
+        c
+    };
+    if !proxy.is_empty() {
+        #[cfg(windows)]
+        cmd.arg(proxy_option(proxy)?).arg("-oControlPath=none");
+        #[cfg(not(windows))]
+        return Err(invalid("Use an SSH master for proxied SFTP"));
+    }
+    cmd.args([
+        "-T",
+        "-oStrictHostKeyChecking=yes",
+        "-oClearAllForwardings=yes",
+        "-oControlMaster=no",
+        "-oRemoteCommand=none",
+        "-oConnectTimeout=15",
+        "-oServerAliveInterval=15",
+        "-oServerAliveCountMax=2",
+    ]);
+    if port != 0 {
+        cmd.arg("-p").arg(port.to_string());
+    }
+    if !identity.is_empty() {
+        cmd.arg("-i").arg(identity);
+    }
+    if !control.is_empty() {
+        cmd.arg("-S").arg(control);
+        // A pane-owned transfer must use its authenticated master, even if
+        // the alias changes or the socket disappears before the new channel opens.
+        #[cfg(unix)]
+        cmd.arg("-oProxyCommand=/usr/bin/false");
+    }
+    Ok(cmd)
+}
 
 fn invalid(reason: &str) -> Error {
     Error::new(ErrorKind::InvalidData, reason)
@@ -386,71 +533,20 @@ impl XSftp {
         identity: &str,
         control: &str,
         _password_ref: &str,
+        proxy: &str,
         token: XSftpCancel,
     ) -> io::Result<Self> {
-        let (user, addr) = host.split_once('@').unwrap_or(("", host));
-        if addr.is_empty()
-            || addr.starts_with('-')
-            || host.starts_with(['-', '@'])
-            || !addr
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-_:[]%".contains(&b))
-            || !user
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
-        {
-            return Err(invalid("Invalid SSH destination"));
-        }
-        #[cfg(windows)]
-        let mut cmd = {
-            use std::os::windows::process::CommandExt;
-            let root =
-                std::env::var_os("SystemRoot").ok_or_else(|| Error::other("Missing SystemRoot"))?;
-            let mut c = Command::new(Path::new(&root).join("System32/OpenSSH/ssh.exe"));
-            c.creation_flags(0x08000000);
-            if !_password_ref.is_empty() {
-                c.arg("-oPreferredAuthentications=password");
-                if _password_ref != "prompt" {
-                    c.arg("-oNumberOfPasswordPrompts=1");
-                }
-            }
-            c.env("XST_SSH_CREDENTIAL", _password_ref)
-                .env("XST_SSH_PORT", port.to_string());
-            c.env("SSH_ASKPASS", std::env::current_exe()?)
-                .env("SSH_ASKPASS_REQUIRE", "force")
-                .env("XST_SFTP_ASKPASS_HOST", host)
-                .arg("-oBatchMode=no");
-            c
-        };
-        #[cfg(not(windows))]
-        let mut cmd = {
-            let mut c = Command::new("/usr/bin/ssh");
-            c.arg("-oBatchMode=yes");
-            c
-        };
-        cmd.args([
-            "-T",
-            "-oStrictHostKeyChecking=yes",
-            "-oClearAllForwardings=yes",
-            "-oControlMaster=no",
-            "-oRemoteCommand=none",
-            "-oConnectTimeout=15",
-            "-oServerAliveInterval=15",
-            "-oServerAliveCountMax=2",
-        ]);
-        if port != 0 {
-            cmd.arg("-p").arg(port.to_string());
-        }
-        if !identity.is_empty() {
-            cmd.arg("-i").arg(identity);
-        }
-        if !control.is_empty() {
-            cmd.arg("-S").arg(control);
-            // A pane-owned transfer must use its authenticated master, even if
-            // the alias changes or the socket disappears before the new channel opens.
-            #[cfg(unix)]
-            cmd.arg("-oProxyCommand=/usr/bin/false");
-        }
+        let cmd = ssh_command(host, port, identity, control, _password_ref, proxy)?;
+        Self::subsystem(cmd, host, port, identity, token)
+    }
+
+    fn subsystem(
+        mut cmd: Command,
+        host: &str,
+        port: u16,
+        identity: &str,
+        token: XSftpCancel,
+    ) -> io::Result<Self> {
         cmd.args(["-s", "--", host, "sftp"]);
         let mut client = Self::start_with_token(cmd, token)?;
         client.endpoint = format!("{host}:{port}:{identity}");
@@ -805,6 +901,32 @@ impl XSftp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn windows_proxy_option_uses_only_validated_endpoints() {
+        for url in [
+            "http://proxy:8080",
+            "https://127.0.0.1:443",
+            "socks5://[::1]:1080",
+        ] {
+            let option = proxy_option(url).unwrap();
+            assert!(option.ends_with(&format!("xst-proxy.exe\" {url} %h %p")));
+        }
+        let id = "80B6974C-A395-4F4D-B829-0590E3C11E40";
+        let authenticated = proxy_option(&format!("https://proxy:443#{id}")).unwrap();
+        assert!(authenticated.ends_with(&format!(" https://proxy:443 %h %p {id}")));
+        for url in [
+            "https://proxy:443#bad reference",
+            "ftp://a:1",
+            "http://a:0",
+            "http://a:65536",
+            "https://a:1 -v",
+            "socks5://x@y:9",
+            "http://%h:9",
+        ] {
+            assert!(proxy_option(url).is_err());
+        }
+    }
+
     struct TestDir(PathBuf);
     impl TestDir {
         fn new() -> Self {
@@ -1034,7 +1156,7 @@ mod tests {
             assert!(entry_path(path).is_err());
         }
         for host in ["-V", "user@-J", "@example.org", "x y", "a@b@c", "host;cmd"] {
-            assert!(XSftp::open(host, 0, "", "", "", XSftpCancel::default()).is_err());
+            assert!(XSftp::open(host, 0, "", "", "", "", XSftpCancel::default()).is_err());
         }
         assert!(attrs(&mut &[0, 0, 0, 1, 0][..]).is_err());
         assert!(text(&mut &[0, 0, 0, 1, 0][..]).is_err());

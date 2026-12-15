@@ -24,3 +24,18 @@ static inline PaneDrop paneDropZone(double x, double y, double width, double hei
         return y < height / 2 ? PaneTop : PaneBottom;
     return PaneSwap;
 }
+
+// Tool docking uses the pointer and the matching edge of the moving window.
+// Keep the middle third free, even with a very wide panel or a narrow terminal.
+typedef enum { ToolDockNone, ToolDockLeft, ToolDockRight } ToolDockZone;
+static inline ToolDockZone toolDockZone(double pointerX, double panelLeft, double panelRight,
+                                        double width, double scale) {
+    int left = pointerX < width / 2;
+    double distance = left ? pointerX : width - pointerX;
+    double gap = left ? panelLeft : width - panelRight;
+    if (width <= 0 || distance < -54 * scale || distance > width / 3)
+        return ToolDockNone;
+    if (distance <= 168 * scale || (gap >= -54 * scale && gap <= 54 * scale))
+        return left ? ToolDockLeft : ToolDockRight;
+    return ToolDockNone;
+}

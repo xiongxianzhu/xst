@@ -29,6 +29,18 @@ struct PaneTitleEditor {
     virtual std::wstring value() const=0;
 };
 std::unique_ptr<PaneTitleEditor> makePaneTitleEditor(HWND host, UINT_PTR token, const std::wstring &title, bool dark);
+constexpr UINT ToolLayoutChanged = WM_APP + 45;
+struct ToolPanel {
+    virtual ~ToolPanel() = default;
+    bool left = false;
+    virtual bool detached() const = 0;
+    virtual void detach() = 0;
+    virtual void reveal() = 0;
+    virtual int place(int width, int top, int height, bool dark, bool visible, bool tabs, int maxWidth) = 0;
+    virtual void track() = 0;
+    virtual void sample(uint64_t active, const std::map<uint64_t,RemoteHost> &hosts) = 0;
+};
+std::unique_ptr<ToolPanel> makeToolPanel(HWND host,int action);
 struct OutputSearchBar {
     static constexpr int barHeight = 36;
     virtual ~OutputSearchBar() = default;
@@ -47,6 +59,7 @@ struct WindowBar {
     virtual void update(const std::vector<std::wstring> &titles, size_t selected, bool dark,
                         bool compact, bool remoteFiles) = 0;
     virtual void setImageStrength(double strength) = 0;
+    virtual void setToolChecked(int id, bool checked) = 0;
     virtual void setBindings(const std::map<std::wstring, std::wstring> &values) = 0;
     virtual void showPaneMenu(POINT client,bool remoteFiles,const std::vector<RemoteHost> &hosts,
                               const std::wstring &error,std::function<void(int)> choose) = 0;

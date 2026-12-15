@@ -22,6 +22,8 @@ struct Shortcut {
         Shortcut(XText("重命名标签页…", "Rename Tab…"), "renameTab:", "R", [.command, .shift]),
         Shortcut(XText("上一个标签页", "Previous Tab"), "previousTab:", "[", [.command, .option]),
         Shortcut(XText("下一个标签页", "Next Tab"), "nextTab:", "]", [.command, .option]),
+        Shortcut(XText("动态口令", "OTP"), "toggleOTP:", "K", [.command, .shift]),
+        Shortcut(XText("资源监控", "Resource Monitor"), "toggleMonitor:", "M", [.command, .shift]),
         Shortcut(XText("放大字号", "Increase Font Size"), "increaseFont:", "+"),
         Shortcut(XText("缩小字号", "Decrease Font Size"), "decreaseFont:", "-"),
         Shortcut(XText("左右分屏", "Split Left and Right"), "splitRight:", "d"),
@@ -37,6 +39,7 @@ struct Shortcut {
     [
         Shortcut(XText("拷贝", "Copy"), "copy:", "c"),
         Shortcut(XText("粘贴", "Paste"), "paste:", "v"),
+        Shortcut(XText("全选", "Select All"), "selectAll:", "a"),
         Shortcut(XText("设置", "Settings"), "settings:", ","),
         Shortcut(XText("新建窗口", "New Window"), "newWindow:", "n"),
         Shortcut(XText("保存当前布局", "Save Current Layout"), "saveLayout:", "s", [.command, .shift]),
@@ -59,7 +62,7 @@ func xBinding(_ command: Shortcut, _ overrides: Any?) -> Profile {
     if let custom = all[action] { return custom as? Profile ?? [:] }
     let key = command.key.lowercased()
     let mask = command.modifiers.rawValue
-    if ["copy:", "paste:", "saveLayout:", "restoreLayout:"].contains(action) || action.hasPrefix("find")
+    if ["copy:", "paste:", "selectAll:", "saveLayout:", "restoreLayout:", "toggleMonitor:", "toggleOTP:"].contains(action) || action.hasPrefix("find")
         || action.hasSuffix("Font:") || action.hasPrefix("gotoTab")
     {
         for case let binding as Profile in all.values

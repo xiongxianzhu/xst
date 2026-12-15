@@ -91,6 +91,7 @@ jobs:
           cd build
           for binary in xst.app/Contents/MacOS/xst \
             xst.app/Contents/Helpers/xst-settings.app/Contents/MacOS/xst-settings \
+            xst.app/Contents/Helpers/xst-proxy \
             xst.app/Contents/Helpers/xst-install; do
             test "$(lipo -archs "$binary")" = "$ARCH"
           done

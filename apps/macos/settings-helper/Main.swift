@@ -14,6 +14,7 @@ final class SettingsPanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     static func main() {
         let args = CommandLine.arguments
+        if args.count == 2, getenv("XST_SFTP_ASKPASS_HOST") != nil { exit(connectionAskPass(args[1])) }
         if args.count == 2, getenv("XST_SSH_ACCOUNT") != nil { exit(sshAskPass(args[1])) }
         guard args.count == 4, args[1] == "--settings-panel" else { exit(2) }
         autoreleasepool {

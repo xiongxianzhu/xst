@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <iomanip>
 #include <mutex>
+#include <map>
 #include <memory>
 #include <utility>
 #include <thread>
@@ -60,6 +61,12 @@ std::wstring credentialTarget(std::wstring_view destination,unsigned port,std::w
 static std::wstring hostCredential(const RemoteHost &host) {
     return credentialTarget(host.user.empty() ? host.host : host.user + L"@" + host.host,host.port,host.passwordRef);
 }
+std::wstring proxyEndpoint(const RemoteHost &host) {
+    return host.proxyPasswordRef.empty() ? host.proxy : host.proxy + L"#" + host.proxyPasswordRef;
+}
+static std::wstring proxyCredential(const RemoteHost &host) {
+    return L"xst/proxy/" + proxyEndpoint(host);
+}
 std::wstring updateRemoteHost(const RemoteHost *before, const RemoteHost *after) {
     if ((!before && !after) || (after && !validRemoteHost(*after)))
         return L"远程主机配置无效。";
@@ -83,49 +90,95 @@ std::wstring updateRemoteHost(const RemoteHost *before, const RemoteHost *after)
     auto hosts = remoteHosts(error);
     if (!error.empty())
         return error;
+    auto position = hosts.end();
     if (before) {
         auto old = std::find(hosts.begin(), hosts.end(), *before);
         if (old == hosts.end())
             return L"这条主机配置已更改，请重新打开列表。";
-        hosts.erase(old);
+        position = hosts.erase(old);
     }
     if (after) {
         if (std::any_of(hosts.begin(), hosts.end(),
                         [&](const auto &h) { return !_wcsicmp(h.name.c_str(), after->name.c_str()); }))
             return L"名称已存在，请使用其他名称。";
-        hosts.push_back(*after);
+        hosts.insert(position,*after);
     }
     std::ostringstream out;
     for (const auto &h : hosts) {
         out << std::quoted(utf8(h.name)) << ' ' << std::quoted(utf8(h.host)) << ' '
             << std::quoted(utf8(h.user)) << ' ' << h.port << ' ' << std::quoted(utf8(h.identity));
-        if (!h.passwordRef.empty()) out << ' ' << std::quoted(utf8(h.passwordRef));
+        if (!h.group.empty() || !h.proxy.empty())
+            out << ' ' << std::quoted(utf8(h.passwordRef)) << ' ' << std::quoted(utf8(h.group)) << ' ' << std::quoted(utf8(h.proxy));
+        else if (!h.passwordRef.empty()) out << ' ' << std::quoted(utf8(h.passwordRef));
+        if (!h.proxyPasswordRef.empty())
+            out << ' ' << std::quoted(utf8(h.proxyUser)) << ' ' << std::quoted(utf8(h.proxyPasswordRef));
         out << '\n';
     }
     if (!writeAtomic(path,out.str())) return L"无法保存远程主机。";
     if (before && credentialId(before->passwordRef) && (!after || hostCredential(*before) != hostCredential(*after)))
         CredDeleteW(hostCredential(*before).c_str(),CRED_TYPE_GENERIC,0);
+    if (before && !before->proxyPasswordRef.empty() && (!after || proxyEndpoint(*before)!=proxyEndpoint(*after)))
+        CredDeleteW(proxyCredential(*before).c_str(),CRED_TYPE_GENERIC,0);
     return {};
 }
-std::wstring saveHostForm(const RemoteHost *original, RemoteHost updated, std::wstring_view password) {
-    if (updated.passwordRef.empty() || password.empty()) return updateRemoteHost(original,&updated);
-    if (password.size() > 1022 || password.find_first_of(L"\r\n") != password.npos ||
-        WideCharToMultiByte(CP_UTF8,0,password.data(),int(password.size()),nullptr,0,nullptr,nullptr)>1022)
-        return L"密码过长或含有换行符。";
+static std::wstring newCredentialId() {
     GUID guid{};
     wchar_t id[40]{};
-    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid,id,40)) return L"无法创建凭据。";
-    updated.passwordRef=id;
-    auto target=hostCredential(updated);
+    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid,id,40)) return {};
+    return id;
+}
+static bool storeCredential(std::wstring &target, const void *data, size_t size) {
     CREDENTIALW record{};
     record.Type=CRED_TYPE_GENERIC;
     record.TargetName=target.data();
-    record.CredentialBlobSize=DWORD(password.size()*sizeof(wchar_t));
-    record.CredentialBlob=reinterpret_cast<LPBYTE>(const_cast<wchar_t*>(password.data()));
+    record.CredentialBlobSize=DWORD(size);
+    record.CredentialBlob=static_cast<LPBYTE>(const_cast<void *>(data));
     record.Persist=CRED_PERSIST_LOCAL_MACHINE;
-    if (!CredWriteW(&record,0)) return L"无法将密码保存到当前用户的 Windows 凭据管理器。";
+    return CredWriteW(&record,0)!=FALSE;
+}
+std::wstring saveHostForm(const RemoteHost *original, RemoteHost updated, std::wstring_view password,
+                          std::wstring_view proxyPassword) {
+    std::wstring sshTarget, proxyTarget;
+    if (!updated.passwordRef.empty() && !password.empty()) {
+        if (password.size()>1022 || password.find_first_of(L"\r\n")!=password.npos ||
+            WideCharToMultiByte(CP_UTF8,0,password.data(),int(password.size()),nullptr,0,nullptr,nullptr)>1022)
+            return L"密码过长或含有换行符。";
+        updated.passwordRef=newCredentialId();
+        if (updated.passwordRef.empty()) return L"无法创建凭据。";
+        sshTarget=hostCredential(updated);
+    }
+    if (!proxyPassword.empty()) {
+        auto id=newCredentialId();
+        if (id.empty()) return L"无法创建代理凭据。";
+        updated.proxyPasswordRef=id.substr(1,36);
+        proxyTarget=proxyCredential(updated);
+    } else if (!updated.proxyUser.empty()) {
+        if (!original || original->proxy!=updated.proxy || original->proxyUser!=updated.proxyUser ||
+            original->proxyPasswordRef.empty()) return L"请同时填写代理账号和密码。";
+        updated.proxyPasswordRef=original->proxyPasswordRef;
+    } else {
+        updated.proxyPasswordRef.clear();
+    }
+    if (!validRemoteHost(updated)) return L"请检查代理账号和密码，HTTP 账号不能包含冒号。";
+    if (!proxyTarget.empty()) {
+        auto secret=utf8(std::wstring(proxyPassword));
+        if (secret.empty() || secret.find('\0')!=secret.npos || secret.size()>(updated.proxy.starts_with(L"socks5://")?255:1022))
+            return L"代理密码无效。SOCKS5 最长 255 字节，HTTP 和 HTTPS 最长 1022 字节。";
+        auto data=utf8(updated.proxyUser)+'\0'+secret;
+        const bool saved=storeCredential(proxyTarget,data.data(),data.size());
+        SecureZeroMemory(data.data(),data.size());
+        SecureZeroMemory(secret.data(),secret.size());
+        if (!saved) return L"无法将代理密码保存到 Windows 凭据管理器。";
+    }
+    if (!sshTarget.empty() && !storeCredential(sshTarget,password.data(),password.size()*sizeof(wchar_t))) {
+        if (!proxyTarget.empty()) CredDeleteW(proxyTarget.c_str(),CRED_TYPE_GENERIC,0);
+        return L"无法将密码保存到当前用户的 Windows 凭据管理器。";
+    }
     auto problem=updateRemoteHost(original,&updated);
-    if (!problem.empty()) CredDeleteW(target.c_str(),CRED_TYPE_GENERIC,0);
+    if (!problem.empty()) {
+        if (!sshTarget.empty()) CredDeleteW(sshTarget.c_str(),CRED_TYPE_GENERIC,0);
+        if (!proxyTarget.empty()) CredDeleteW(proxyTarget.c_str(),CRED_TYPE_GENERIC,0);
+    }
     return problem;
 }
 namespace {
@@ -146,12 +199,37 @@ std::wstring quotedArgument(const std::wstring &arg) {
 }
 } // namespace
 
+bool validProxy(const std::wstring &proxy) {
+    if (proxy.empty()) return true;
+    if (!singleLine(proxy) || proxy.find(L'#')!=proxy.npos) return false;
+    auto option = xst_ssh_proxy_option(utf8(proxy).c_str());
+    if (!option) return false;
+    xst_sftp_free_string(option);
+    return true;
+}
 bool validRemoteHost(const RemoteHost &h) {
-    return !h.name.empty() && h.name.size() <= 128 && singleLine(h.name) && !h.host.empty() &&
+    if (!h.proxyUser.empty() || !h.proxyPasswordRef.empty()) {
+        if (h.proxy.empty() || h.proxyUser.empty() || !singleLine(h.proxyUser) || utf8(h.proxyUser).size()>255 ||
+            (!h.proxy.starts_with(L"socks5://") && h.proxyUser.find(L':')!=h.proxyUser.npos) ||
+            !credentialId(L"{"+h.proxyPasswordRef+L"}")) return false;
+    }
+    return singleLine(h.group) && validProxy(h.proxy) &&
+           !h.name.empty() && h.name.size() <= 128 && singleLine(h.name) && !h.host.empty() &&
            h.host.size() <= 253 && h.host.front() != L'-' && token(h.host, L"-._:%") &&
            h.user.size() <= 128 && token(h.user, L"-._+") && (h.user.empty() || h.user.front() != L'-') &&
            singleLine(h.identity) && (h.passwordRef.empty() ||
                (h.identity.empty() && (h.passwordRef == L"prompt" || credentialId(h.passwordRef))));
+}
+std::vector<HostGroup> groupedHosts(const std::vector<RemoteHost> &hosts) {
+    std::map<std::wstring,size_t> positions;
+    std::vector<HostGroup> groups;
+    for (size_t i=0;i<hosts.size();++i) {
+        const auto &name=hosts[i].group;
+        auto [it,added]=positions.emplace(name,groups.size());
+        if (added) groups.push_back({name,{}});
+        groups[it->second].indices.push_back(i);
+    }
+    return groups;
 }
 std::vector<RemoteHost> remoteHosts(std::wstring &error) {
     error.clear();
@@ -166,13 +244,21 @@ std::vector<RemoteHost> remoteHosts(std::wstring &error) {
     }
     for (std::string line; std::getline(in, line);) {
         std::istringstream row(line);
-        std::string n, h, u, k, ref;
+        std::string n, h, u, k, ref, group, proxy, proxyUser, proxyRef;
         unsigned p;
-        if (row >> std::quoted(n) >> std::quoted(h) >> std::quoted(u) >> p >> std::quoted(k) &&
-            ((row >> std::ws).eof() || (row >> std::quoted(ref) && (row >> std::ws).eof())) && p <= 65535) {
+        bool valid = (row >> std::quoted(n) >> std::quoted(h) >> std::quoted(u) >> p >> std::quoted(k)) && p <= 65535;
+        // Older records end after the key or credential reference.
+        if (valid && !(row >> std::ws).eof()) valid = bool(row >> std::quoted(ref));
+        if (valid && !(row >> std::ws).eof())
+            valid = bool(row >> std::quoted(group) >> std::quoted(proxy));
+        if (valid && !(row >> std::ws).eof())
+            valid = (row >> std::quoted(proxyUser) >> std::quoted(proxyRef)) && (row >> std::ws).eof();
+        if (valid) {
             RemoteHost item{wide(n.data(), int(n.size())), wide(h.data(), int(h.size())),
                             wide(u.data(), int(u.size())), wide(k.data(), int(k.size())),
-                            static_cast<uint16_t>(p),wide(ref.data(),int(ref.size()))};
+                            static_cast<uint16_t>(p),wide(ref.data(),int(ref.size())),
+                            wide(group.data(),int(group.size())),wide(proxy.data(),int(proxy.size())),
+                            wide(proxyUser.data(),int(proxyUser.size())),wide(proxyRef.data(),int(proxyRef.size()))};
             if (validRemoteHost(item)) {
                 result.push_back(std::move(item));
                 continue;
@@ -198,6 +284,13 @@ std::wstring sshProgram(bool sftp) {
 }
 std::wstring sshCommand(const RemoteHost &h, bool sftp) {
     std::vector<std::wstring> args{sshProgram(sftp)};
+    if (!h.proxy.empty()) {
+        auto option = xst_ssh_proxy_option(utf8(proxyEndpoint(h)).c_str());
+        if (!option) return {};
+        args.push_back(wide(option, int(strlen(option))));
+        xst_sftp_free_string(option);
+        args.push_back(L"-oControlPath=none");
+    }
     if (h.port) {
         args.push_back(sftp ? L"-P" : L"-p");
         args.push_back(std::to_wstring(h.port));
@@ -292,9 +385,9 @@ class FileWorker : public std::enable_shared_from_this<FileWorker> {
             auto dest = utf8(host.user.empty() ? host.host : host.user + L"@" + host.host);
             auto identity = utf8(host.identity);
             char *error = nullptr;
-            client = xst_sftp_open_auth(dest.c_str(), host.port,
+            client = xst_sftp_open_proxy(dest.c_str(), host.port,
                                                identity.empty() ? nullptr : identity.c_str(), nullptr,utf8(host.passwordRef).c_str(),
-                                               cancel.get(), &error);
+                                               utf8(proxyEndpoint(host)).c_str(), cancel.get(), &error);
             auto details = takeString(error);
             if (!client) {
                 result.status =

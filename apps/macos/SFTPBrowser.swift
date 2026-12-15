@@ -43,7 +43,9 @@ private actor SFTPConnection {
     private let port: UInt16
     private let key: String?
     private let control: String?
-    init(host: String, port: UInt16, key: String?, control: String?) {
+    private let login: CommandLogin?
+    init(host: String, port: UInt16, key: String?, control: String?, login: CommandLogin?) {
+        self.login = login
         self.host = host
         self.port = port
         self.key = key?.isEmpty == false ? key : nil
@@ -66,7 +68,11 @@ private actor SFTPConnection {
         var result = Result(target: directory)
         if handle == nil {
             var error: UnsafeMutablePointer<CChar>?
-            handle = xst_sftp_open_cancellable(host, port, key, control, token.pointer, &error).map(RemoteHandle.init)
+            if let login {
+                handle = xst_sftp_open_login(login.pointer, login.directory, token.pointer, &error).map(RemoteHandle.init)
+            } else {
+                handle = xst_sftp_open_cancellable(host, port, key, control, token.pointer, &error).map(RemoteHandle.init)
+            }
             result.error = takeError(error)
         }
         guard let session = handle?.value else {
@@ -294,7 +300,8 @@ final class SFTPBrowser: NSWindowController {
     required init?(coder: NSCoder) { nil }
     private let _host: String
     private let _identityFile: String?
-    private let _controlPath: String
+    private let _controlPath: String?
+    private let login: CommandLogin?
     private var _directory: String?
     private let _port: UInt
     private var _generation: UInt = 0
@@ -333,7 +340,11 @@ final class SFTPBrowser: NSWindowController {
     private var showsCount = false
     private var appearanceObservation: NSKeyValueObservation?
 
-    init(config: Config, name: String?, host: String, port: UInt, identityFile: String?, controlPath: String) {
+    init(
+        config: Config, name: String?, host: String, port: UInt, identityFile: String?, controlPath: String?,
+        login: CommandLogin? = nil
+    ) {
+        self.login = login
         let window = XSTWindow(
             contentRect: NSRect(x: 0, y: 0, width: 720, height: 494),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered,
@@ -371,7 +382,7 @@ final class SFTPBrowser: NSWindowController {
             return
         }
         if connection == nil {
-            connection = SFTPConnection(host: _host, port: port, key: _identityFile, control: _controlPath)
+            connection = SFTPConnection(host: _host, port: port, key: _identityFile, control: _controlPath, login: login)
         }
         super.showWindow(sender)
         if opening { reload(nil) }

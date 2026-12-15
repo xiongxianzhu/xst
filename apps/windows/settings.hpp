@@ -23,7 +23,7 @@ inline std::string utf8(const std::wstring &s) {
         WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), result.data(), size, nullptr, nullptr);
     return result;
 }
-enum Action { Window, Tab, Horizontal, Vertical, Close, Next, Copy, Paste, Settings, Rename, FindOutput, SaveLayout, RestoreLayout, RemoteHosts, RemoteFiles, SplitLeft, SplitUp, PreviousTab, FirstTab, LastTab = FirstTab + 8, PreviousPane, NextPane, LargerFont, SmallerFont, CloseTab, NextMatch, PreviousMatch, MinimizeWindow, QuitApp, RenamePane, ActionCount };
+enum Action { Window, Tab, Horizontal, Vertical, Close, Next, Copy, Paste, Settings, Rename, FindOutput, SaveLayout, RestoreLayout, RemoteHosts, RemoteFiles, SplitLeft, SplitUp, PreviousTab, FirstTab, LastTab = FirstTab + 8, PreviousPane, NextPane, LargerFont, SmallerFont, CloseTab, NextMatch, PreviousMatch, MinimizeWindow, QuitApp, RenamePane, SelectAll, ResourceMonitor, OtpCodes, ActionCount };
 struct Binding {
     const wchar_t *id, *label, *key;
     const wchar_t *legacy = nullptr;
@@ -64,7 +64,10 @@ static const Binding actions[] = {{L"window", L"新建窗口", L"Ctrl+N", L"Ctrl
                                   {L"find-previous", L"上一个匹配项", L"Ctrl+Shift+G"},
                                   {L"minimize", L"最小化", L"Ctrl+M"},
                                   {L"quit", L"退出 xst", L"Ctrl+Q"},
-                                  {L"rename-pane", L"设置分屏标题", L""}};
+                                  {L"rename-pane", L"设置分屏标题", L""},
+                                  {L"select-all", L"全选", L"Ctrl+A"},
+                                  {L"resource-monitor", L"资源监控", L"Ctrl+Shift+M"},
+                                  {L"otp", L"动态口令", L"Ctrl+Shift+K"}};
 static_assert(sizeof(actions) / sizeof(actions[0]) == ActionCount);
 enum class OptionGroup { Appearance, Palette, Terminal, Shortcuts };
 struct Option {
@@ -86,7 +89,7 @@ inline std::vector<Option> options() {
                                  {L"cursor", L"光标（bar / underline / block）", L"bar"},
                                  {L"close-behavior", L"关闭终端窗口时", L"close"},
                                  {L"tray-icon", L"显示托盘图标", L"true"},
-                                 {L"opacity", L"不透明度（20–100%）", L"95"},
+                                 {L"opacity", L"不透明度（20–100%）", L"50"},
                                  {L"image", L"背景图片路径", L""},
                                  {L"dark-background", L"背景", L"#1E1E2E", OptionGroup::Palette},
                                  {L"dark-foreground", L"正文", L"#CDD6F4", OptionGroup::Palette},

@@ -76,6 +76,7 @@ final class GlassDialog: NSPanel {
     private(set) var wallpaperLayer: CALayer?
     private(set) var hostBlur: NSView?
     private weak var ownerWindow: XSTWindow?
+    private var finishChild: ((NSApplication.ModalResponse) -> Void)?
     private static let radius: CGFloat = 24
     private static let blurRadius: CGFloat = 5
     private(set) var surface: WindowSurface!
@@ -173,7 +174,14 @@ final class GlassDialog: NSPanel {
     }
 
     func dismiss(with response: NSApplication.ModalResponse) {
-        guard phase != .closing, let host = sheetParent else { return }
+        guard phase != .closing else {return}
+        if let finish = finishChild {
+            phase = .closing
+            finishChild = nil
+            finish(response)
+            return
+        }
+        guard let host = sheetParent else {return}
         phase = .closing
         removeHostBlur()
         sheetBacking?.alphaValue = 1
@@ -307,7 +315,16 @@ final class GlassDialog: NSPanel {
         contentView?.layer?.backgroundColor = theme.solid ? theme.background.cgColor : nil
         updateWallpaper(theme)
         // Changing the window background resets AppKit's sheet material.
-        if #available(macOS 26, *), let backing = sheetBacking {
+        if finishChild != nil {
+            sheetBacking?.isHidden = true
+            if #available(macOS 26, *), let glass = surface.backdrop as? NSGlassEffectView, let root = contentView {
+                glass.style = .regular
+                glass.frame = root.bounds.insetBy(dx: -2, dy: -2)
+                glass.cornerRadius = Self.radius + 2
+                glass.tintColor = theme.accent.withAlphaComponent(0.05)
+            }
+            surface.veil.layer?.backgroundColor = wash.withAlphaComponent(theme.dark ? 0.4 : 0.48).cgColor
+        } else if #available(macOS 26, *), let backing = sheetBacking {
             configureTransmission(theme, backing: backing)
             backing.isHidden = theme.solid
             backing.material = .hudWindow
@@ -325,6 +342,9 @@ final class GlassDialog: NSPanel {
         func tint(_ view: NSView) {
             if let field = view as? XSTCapsuleField {
                 field.theme = theme
+            } else if let box = view as? NSBox, let secure = box.contentView?.subviews.first as? NSSecureTextField {
+                secure.textColor = theme.foreground
+                box.fillColor = theme.foreground.withAlphaComponent(0.09)
             } else if let label = view as? NSTextField, !label.isEditable && label.textColor != .systemRed {
                 label.textColor = theme.foreground
             }
@@ -334,22 +354,32 @@ final class GlassDialog: NSPanel {
     }
 
     func present(
-        on host: NSWindow, focus: NSView? = nil, completionHandler: ((NSApplication.ModalResponse) -> Void)? = nil
+        on host: NSWindow?, focus: NSView? = nil, completionHandler: ((NSApplication.ModalResponse) -> Void)? = nil
     ) {
         guard let root = contentView else { return }
         if buttons.isEmpty { addButton(withTitle: XText("好", "OK")) }
         ownerWindow = host as? XSTWindow
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(hostResized), name: NSWindow.didResizeNotification, object: host)
-        let config = ownerWindow?.dialogConfig
-        let mode = host.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"
+        if let host {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(hostResized), name: NSWindow.didResizeNotification, object: host)
+        } else {
+            finishChild = { [weak self] response in
+                NSApp.stopModal(withCode: response)
+                self?.orderOut(nil)
+            }
+        }
+        var config = ownerWindow?.dialogConfig
+        #if TERMINAL
+            if let tool = host as? ToolWindow { config = tool.dialogConfig }
+        #endif
+        let mode = (host?.effectiveAppearance ?? NSApp.effectiveAppearance).bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"
         let colors = config?.colors() ?? xThemePresets(mode)["Codex"] ?? [:]
         let margin: CGFloat = 24
         let widths = buttons.map {
             max(84, ceil($0.title.size(withAttributes: [.font: $0.font ?? xInterfaceFont(13, .medium)]).width) + 32)
         }
         let rowWidth = widths.reduce(0, +) + CGFloat(buttons.count - 1) * 8
-        let maxWidth = min(500, (host.screen?.visibleFrame.width ?? 720) - 64)
+        let maxWidth = min(500, (host?.screen?.visibleFrame.width ?? 720) - 64)
         let column = rowWidth + 2 * margin > maxWidth
         let width = max(380, (accessoryView?.frame.width ?? 0) + 2 * margin, column ? 0 : rowWidth + 2 * margin)
         let inner = width - 2 * margin
@@ -403,6 +433,49 @@ final class GlassDialog: NSPanel {
         let theme = WindowTheme(colors)
         applyTheme(theme, icon: config?.values["appIcon"] as? String)
         initialFirstResponder = focus ?? buttons.first
+        guard let host else {
+            phase = .presented
+            hasShadow = true
+            center()
+            return
+        }
+        #if TERMINAL
+            if let tool = host as? ToolWindow, let canvas = tool.contentView {
+                // AppKit's document-modal dimmer is rectangular on a borderless panel.
+                // Keep the shade inside the rounded host and give the form its own live glass.
+                let shade = NSView(frame: canvas.bounds)
+                shade.wantsLayer = true
+                shade.autoresizingMask = [.width, .height]
+                shade.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.21).cgColor
+                shade.setAccessibilityElement(false)
+                canvas.addSubview(shade)
+                finishChild = { [weak self, weak tool] response in
+                    if let self {
+                        NotificationCenter.default.removeObserver(
+                            self, name: NSWindow.didResizeNotification, object: tool)
+                        tool?.removeChildWindow(self)
+                        self.orderOut(nil)
+                    }
+                    shade.removeFromSuperview()
+                    completionHandler?(response)
+                }
+                let region = tool.screen?.visibleFrame ?? tool.frame
+                let x = min(max(region.minX, tool.frame.midX - frame.width / 2), region.maxX - frame.width)
+                let top = min(max(region.minY + frame.height, tool.frame.midY + frame.height / 2), region.maxY)
+                setFrameTopLeftPoint(NSPoint(x: x, y: top))
+                tool.addChildWindow(self, ordered: .above)
+                phase = .presented
+                applyTheme(theme, icon: config?.values["appIcon"] as? String)
+                makeKeyAndOrderFront(nil)
+                if let field = focus as? NSTextField {
+                    field.selectText(nil)
+                } else {
+                    makeFirstResponder(focus ?? buttons.first)
+                }
+                xRevealContent(root, 0.15)
+                return
+            }
+        #endif
         transition {
             host.beginSheet(self) { [self] result in
                 NotificationCenter.default.removeObserver(self, name: NSWindow.didResizeNotification, object: host)
@@ -426,7 +499,7 @@ final class GlassDialog: NSPanel {
 }
 
 extension NSColor {
-    fileprivate var contrastingText: NSColor {
+    var contrastingText: NSColor {
         guard let rgb = usingColorSpace(.sRGB) else { return .labelColor }
         func linear(_ c: CGFloat) -> CGFloat {
             c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)

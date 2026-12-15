@@ -7,7 +7,7 @@ flags=(-swift-version 6 -parse-as-library -target "$target" -O -whole-module-opt
 files=("$src"/{Interface,Config,Shortcuts,Windows,GlassDialog,Menus,CapsuleField,Session,SettingsPipe}.swift)
 if [[ $mode != helper ]]; then
   flags+=(-D TERMINAL)
-  files+=("$src"/{App,Workspace,SFTPBrowser,Terminal,SettingsProcess,Updates}.swift "$core")
+  files+=("$src"/{App,Workspace,DockPanel,ResourceMonitor,OTPPanel,SFTPBrowser,Terminal,SettingsProcess,Updates}.swift "$core")
 fi
 if [[ $mode != app ]]; then
   flags+=(-D SETTINGS)

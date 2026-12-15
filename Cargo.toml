@@ -1,3 +1,7 @@
 [workspace]
-members = ["crates/xst-core"]
+members = ["crates/xst-core", "crates/xst-proxy"]
 resolver = "3"
+
+# Keep host proc-macro dylibs loadable with the macOS 27 linker.
+[profile.release.build-override]
+strip = "none"

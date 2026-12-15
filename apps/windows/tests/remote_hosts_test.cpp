@@ -46,7 +46,7 @@ int wmain(int argc, wchar_t **argv) {
                  {L"Ctrl+F",FindOutput},{L"Ctrl+G",NextMatch},{L"Ctrl+Shift+G",PreviousMatch},
                  {L"Ctrl+Alt+[",PreviousTab},{L"Ctrl+Alt+]",Next},{L"Ctrl+[",PreviousPane},{L"Ctrl+]",NextPane},
                  {L"Ctrl+1",FirstTab},{L"Ctrl+9",LastTab},{L"Ctrl+Shift+R",Rename},
-                 {L"Ctrl+M",MinimizeWindow},{L"Ctrl+Q",QuitApp},{L"Ctrl+=",LargerFont}})
+                 {L"Ctrl+Shift+M",ResourceMonitor},{L"Ctrl+Shift+K",OtpCodes},{L"Ctrl+M",MinimizeWindow},{L"Ctrl+Q",QuitApp},{L"Ctrl+=",LargerFont}})
             check(shortcutAction(defaults,key,true)==action, "Windows / macOS shortcut parity");
         check(shortcutAction(defaults,L"Ctrl+C",false)==-1,"preserve shell interrupt");
         check(writeAtomic(settingsPath(),"key.horizontal=Ctrl+Shift+D\nkey.vertical=Ctrl+Shift+E\n"
@@ -63,6 +63,9 @@ int wmain(int argc, wchar_t **argv) {
               !paneDragThresholdReached(0,5,1.5) && paneDragThresholdReached(0,6,1.5) &&
               !paneDragThresholdReached(7,0,2) && paneDragThresholdReached(6,6,2),
               "pane drag starts at four logical units across display scales");
+        check(toolDockZone(2274,2010,2566,2574,2)==ToolDockRight &&
+              toolDockZone(315,63,480,1530,1.5)==ToolDockLeft &&
+              toolDockZone(320,42,600,640,1)==ToolDockNone, "tool panel snapping with DPI scaling");
         check(paneDropZone(100,100,200,200)==PaneSwap && paneDropZone(1,100,200,200)==PaneLeft &&
               paneDropZone(199,100,200,200)==PaneRight && paneDropZone(100,4,200,200)==PaneTop &&
               paneDropZone(100,198,200,200)==PaneBottom && paneDropZone(1,1,60,60)==PaneSwap,
@@ -93,7 +96,16 @@ int wmain(int argc, wchar_t **argv) {
         check(updateRemoteHost(nullptr, &host).empty(), "save");
         check(!updateRemoteHost(nullptr, &host).empty(), "duplicate");
         check(remoteHosts(error) == std::vector<RemoteHost>{host} && error.empty(), "saved list round trip");
+        alias.group=L"测试";
+        alias.proxy=L"socks5://[::1]:1080";
+        for (bool sftp : {false,true}) {
+            auto argv=arguments(alias,sftp);
+            check(argv[1].starts_with(L"-oProxyCommand=") && argv[1].ends_with(L" socks5://[::1]:1080 %h %p"),"proxy argv");
+        }
+        auto sections=groupedHosts({alias,host,alias});
+        check(sections.size()==2 && sections[0].indices==std::vector<size_t>{0,2},"group order");
         check(updateRemoteHost(&host, &alias).empty(), "edit and rename");
+        check(remoteHosts(error)==std::vector<RemoteHost>{alias},"proxy and group persisted");
         check(!updateRemoteHost(&host, nullptr).empty(), "stale delete");
         check(updateRemoteHost(&alias, nullptr).empty(), "delete");
         check(remoteHosts(error).empty() && error.empty(), "delete persisted");
@@ -116,6 +128,28 @@ int wmain(int argc, wchar_t **argv) {
         check(updateRemoteHost(&saved[0],nullptr).empty(),"remove password profile");
         check(!CredReadW(key.c_str(),CRED_TYPE_GENERIC,0,&record) && GetLastError()==ERROR_NOT_FOUND,"credential removed");
         auto path = std::filesystem::path(argv[1]) / L"ssh-hosts.txt";
+        alias.proxyUser=L"proxy-user";
+        check(!saveHostForm(nullptr,alias,L"").empty(),"require new proxy password");
+        check(saveHostForm(nullptr,alias,L"",L"proxy-fixture-only").empty(),"store proxy credentials");
+        auto proxyHost=remoteHosts(error).at(0);
+        auto proxyKey=L"xst/proxy/"+proxyHost.proxy+L"#"+proxyHost.proxyPasswordRef;
+        check(CredReadW(proxyKey.c_str(),CRED_TYPE_GENERIC,0,&record)!=FALSE,"read proxy credentials");
+        SecureZeroMemory(record->CredentialBlob,record->CredentialBlobSize);
+        CredFree(record);
+        std::ifstream proxyFile(path);
+        std::getline(proxyFile,profileLine);
+        proxyFile.close();
+        check(profileLine.find("proxy-fixture-only")==profileLine.npos,"proxy password in profile");
+        for (bool sftp : {false,true}) {
+            auto option=arguments(proxyHost,sftp)[1];
+            check(option.ends_with(L"%p "+proxyHost.proxyPasswordRef) &&
+                  option.find(L"proxy-fixture-only")==option.npos,"only pass proxy reference");
+        }
+        check(saveHostForm(&proxyHost,alias,L"").empty(),"keep proxy password");
+        alias.proxy=L"http://localhost:8080";
+        check(!saveHostForm(&proxyHost,alias,L"").empty(),"cannot reuse across endpoints");
+        check(updateRemoteHost(&proxyHost,nullptr).empty(),"remove proxy profile");
+        check(!CredReadW(proxyKey.c_str(),CRED_TYPE_GENERIC,0,&record) && GetLastError()==ERROR_NOT_FOUND,"remove proxy credentials");
         {
             std::ofstream corrupt(path);
             corrupt << "broken line\n";

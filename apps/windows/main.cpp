@@ -385,6 +385,52 @@ struct Workspace {
     wchar_t surrogate = 0;
     uint32_t ansi[16]{};
 
+    std::map<int,std::unique_ptr<ToolPanel>> tools;
+    int docked = ResourceMonitor;
+    ULONGLONG sampleAfter = 0;
+    int leftInset = 0, rightInset = 0;
+    bool separateTools() const {
+        if (tools.size()!=2) return false;
+        auto &a=*tools.at(ResourceMonitor);
+        auto &b=*tools.at(OtpCodes);
+        return a.detached() || b.detached() || a.left!=b.left;
+    }
+    void arrangeTools(int preferred = -1) {
+        if (tools.contains(preferred) && !tools[preferred]->detached()) docked=preferred;
+        if (!tools.contains(docked) || tools[docked]->detached()) {
+            for (auto &[id,panel]:tools) if (!panel->detached()) docked=id;
+        }
+        sampleAfter=0;
+        SetFocus(hwnd);
+        if (!pages.empty()) layout();
+    }
+    void toggleTool(int id) {
+        if (tools.contains(id)) tools.erase(id);
+        else {
+            try {
+                auto tool=makeToolPanel(hwnd,id);
+                if (tools.size()==1 && !tools.begin()->second->detached()) tool->left=tools.begin()->second->left;
+                tools.emplace(id,std::move(tool));
+            }
+            catch (...) { showAppError(hwnd,L"xst",L"无法打开工具面板。"); return; }
+        }
+        if (toolbar) toolbar->setToolChecked(id,tools.contains(id));
+        arrangeTools(id);
+    }
+    void updateTools() {
+        if (tools.empty() || pages.empty()) return;
+        for (auto &[_,panel]:tools) panel->track();
+        auto now=GetTickCount64();
+        if (now<sampleAfter) return;
+        sampleAfter=now+500;
+        std::map<uint64_t,RemoteHost> hosts;
+        if (tools.contains(ResourceMonitor)) {
+            for (auto &tab:pages) visit(tab.root.get(),[&](Node *node) {
+                if (node->pane->remote) hosts.emplace(node->pane->id,*node->pane->remote);
+            });
+        }
+        for (auto &[_,panel]:tools) panel->sample(page().active->id,hosts);
+    }
     std::unique_ptr<OutputSearchBar> findBar;
     std::unique_ptr<PaneTitleEditor> paneEditor;
     uint64_t editingPane = 0;
@@ -417,6 +463,7 @@ struct Workspace {
                 return false;
             }
             command = sshCommand(*pane.remote, pane.interactiveSftp);
+            if (command.empty()) return false;
         }
         if (!_wcsicmp(command.c_str(), L"powershell.exe -NoLogo") ||
             !_wcsicmp(command.c_str(), L"powershell.exe -NoLogo -NoProfile")) {
@@ -485,8 +532,9 @@ struct Workspace {
         findBounds = {};
         if (!findBar) return;
         RECT r;GetClientRect(hwnd,&r);
+        r.left+=leftInset; r.right-=rightInset;
         int margin=dip(hwnd,5);
-        int width=std::min<int>(dip(hwnd,340),std::max(1L,r.right-2*margin));
+        int width=std::min<int>(dip(hwnd,340),std::max(1L,r.right-r.left-2*margin));
         int top=bar+margin;
         if (!pages.empty()) visit(page().root.get(),[&](Node *n) {
             if (n->bounds.top==bar && n->bounds.right>r.right-width-margin && (!page().root->pane || !n->caption.empty()))
@@ -545,10 +593,17 @@ struct Workspace {
     void writePane(std::ostream &out, const Pane &p) {
         if (p.remote) {
             const auto &h = *p.remote;
-            out << (h.passwordRef.empty() ? "remote " : "remote-password ") << (&p == page().active) << ' ' << p.interactiveSftp << ' ' << h.port
+            const char *kind = !h.proxyPasswordRef.empty() ? "remote-proxy-auth " :
+                !h.proxy.empty() || !h.group.empty() ? "remote-profile " :
+                h.passwordRef.empty() ? "remote " : "remote-password ";
+            out << kind << (&p == page().active) << ' ' << p.interactiveSftp << ' ' << h.port
                 << ' ' << std::quoted(utf8(h.name)) << ' ' << std::quoted(utf8(h.host))
                 << ' ' << std::quoted(utf8(h.user)) << ' ' << std::quoted(utf8(h.identity));
-            if (!h.passwordRef.empty()) out << ' ' << std::quoted(utf8(h.passwordRef));
+            if (!h.proxy.empty() || !h.group.empty())
+                out << ' ' << std::quoted(utf8(h.passwordRef)) << ' ' << std::quoted(utf8(h.group)) << ' ' << std::quoted(utf8(h.proxy));
+            else if (!h.passwordRef.empty()) out << ' ' << std::quoted(utf8(h.passwordRef));
+            if (!h.proxyPasswordRef.empty())
+                out << ' ' << std::quoted(utf8(h.proxyUser)) << ' ' << std::quoted(utf8(h.proxyPasswordRef));
             out << '\n';
         } else {
             out << "pane " << (&p == page().active) << ' ' << std::quoted(utf8(p.shell))
@@ -571,7 +626,7 @@ struct Workspace {
     }
     std::unique_ptr<Pane> readPane(std::istream &in, const std::string &kind, bool &active) {
         auto pane = std::make_unique<Pane>();
-        if (kind == "remote" || kind == "remote-password") {
+        if (kind == "remote" || kind == "remote-password" || kind == "remote-profile" || kind == "remote-proxy-auth") {
             bool sftp;
             unsigned port;
             std::string name, host, user, key;
@@ -579,9 +634,21 @@ struct Workspace {
                     >> std::quoted(key)) || port > 65535) return {};
             RemoteHost h{wide(name.data(), int(name.size())), wide(host.data(), int(host.size())),
                          wide(user.data(), int(user.size())), wide(key.data(), int(key.size())), uint16_t(port)};
-            if (kind == "remote-password") {
+            if (kind != "remote") {
                 std::string ref; if (!(in >> std::quoted(ref))) return {};
                 h.passwordRef=wide(ref.data(),int(ref.size()));
+            }
+            if (kind == "remote-profile" || kind == "remote-proxy-auth") {
+                std::string group, proxy;
+                if (!(in >> std::quoted(group) >> std::quoted(proxy))) return {};
+                h.group=wide(group.data(),int(group.size()));
+                h.proxy=wide(proxy.data(),int(proxy.size()));
+            }
+            if (kind == "remote-proxy-auth") {
+                std::string userName, reference;
+                if (!(in >> std::quoted(userName) >> std::quoted(reference)) || reference.empty()) return {};
+                h.proxyUser=wide(userName.data(),int(userName.size()));
+                h.proxyPasswordRef=wide(reference.data(),int(reference.size()));
             }
             if (!validRemoteHost(h)) return {};
             pane->remote = std::move(h);
@@ -603,7 +670,7 @@ struct Workspace {
             if (!(in >> std::quoted(caption) >> kind) || caption.size()>512 ||
                 caption.find_first_of("\r\n")!=std::string::npos || kind=="right" || kind=="down") return {};
         }
-        if (kind == "pane" || kind == "remote" || kind == "remote-password" || kind == "layers") {
+        if (kind == "pane" || kind == "remote" || kind == "remote-password" || kind == "remote-profile" || kind == "remote-proxy-auth" || kind == "layers") {
             auto node = std::make_unique<Node>();
             node->caption=wide(caption.data(),int(caption.size()));
             if (node->caption.size()>128) return {};
@@ -717,6 +784,20 @@ struct Workspace {
         if (canvas && r.right > 0 && r.bottom > 0)
             canvas->Resize(D2D1::SizeU(r.right, r.bottom));
         r.top = std::min<LONG>(bar, r.bottom);
+        leftInset=rightInset=0;
+        const bool separate=separateTools();
+        const bool opposite=separate && !tools.at(ResourceMonitor)->detached() && !tools.at(OtpCodes)->detached();
+        if (opposite && r.right>0 && r.right<dip(hwnd,660))
+            tools.at(docked==ResourceMonitor ? OtpCodes : ResourceMonitor)->detach();
+        const int limit=opposite ? (r.right-dip(hwnd,164))/2 : r.right;
+        for (auto &[id,panel]:tools) {
+            bool show=separate || panel->detached() || id==docked;
+            int inset=panel->place(r.right,r.top,r.bottom-r.top,dark,show,tools.size()==2 && !separate,limit);
+            if (panel->left) leftInset+=inset;else rightInset+=inset;
+        }
+        if (r.right-leftInset-rightInset<dip(hwnd,140)) leftInset=rightInset=0;
+        r.left+=leftInset;
+        r.right-=rightInset;
         if (!pages.empty())
             layoutNode(page().root.get(), r);
         if (paneEditor) {
@@ -1411,6 +1492,7 @@ struct Workspace {
         if (pages.empty())
             return;
         Pane &p = *page().active;
+        if (id==ResourceMonitor || id==OtpCodes) { toggleTool(id);return; }
         if (id == RemoteFiles) {
             if (p.remote && !p.interactiveSftp) {
                 auto host = *p.remote;
@@ -1461,6 +1543,10 @@ struct Workspace {
             break;
         case Rename:
             if (!toolbar->beginRename()) showEditor(hwnd, true);
+            break;
+        case SelectAll:
+            xst_select_all(p.grid, &p.anchor, &p.head);
+            InvalidateRect(hwnd, nullptr, FALSE);
             break;
         case Copy:
             if (p.anchor != p.head)
@@ -2087,6 +2173,15 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         ws->apply();
         return 0;
     }
+    case ToolLayoutChanged:
+        if (lp && (wp==ResourceMonitor || wp==OtpCodes)) {
+            if (!ws->tools.contains(int(wp))) ws->toggleTool(int(wp));
+            else {
+                ws->arrangeTools(int(wp));
+                ws->tools.at(int(wp))->reveal();
+            }
+        } else ws->arrangeTools(int(wp));
+        return 0;
     case WM_SIZE:
         ws->cancelPaneMove();
         if (wp != SIZE_MINIMIZED && ws->toolbar)
@@ -2172,6 +2267,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 InvalidateRect(w, nullptr, FALSE);
         }
         ws->tick();
+        ws->updateTools();
         ws->scrollDragSelection();
         ws->positionInput();
         return 0;
@@ -2429,6 +2525,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_DESTROY:
+        ws->tools.clear();
         closeAppPanel(w);
         RemovePropW(w,trayGroup().c_str());
         std::erase(hiddenTerminals,w);

@@ -477,6 +477,84 @@ class Workspace: NSView, NSMenuItemValidation {
     private(set) var _tabs: [SessionTab] = []
     private var _current: SessionTab!
     private var _body: NSView!
+    private(set) var monitor: ResourceMonitor?
+    var monitorSession: MonitorHost? { _current?.active?.monitorHost }
+    var monitorSessions: [MonitorHost] {
+        _tabs.flatMap { terminalLeaves($0.root) }.compactMap(\.monitorHost)
+    }
+    private(set) var otpPanel: OTPPanel?
+    private weak var frontTool: DockPanel?
+    private var tools: [DockPanel] { [monitor, otpPanel].compactMap { $0 } }
+    func companion(of tool: DockPanel) -> DockPanel? {
+        if tool === monitor { return otpPanel }
+        return monitor
+    }
+    // Two minimum-width panels, four 6 pt margins, and a usable terminal between them.
+    private static let twoToolWidth: CGFloat = 2 * (248 + 12) + 140
+    func toolRect(for tool: DockPanel, side: DockSide) -> NSRect {
+        let bar: CGFloat = _strip?.isHidden == false ? tabBarHeight : 0
+        var room = max(0, bounds.width - 12)
+        if let other = companion(of: tool), !other.detached && other.side != side && bounds.width >= Self.twoToolWidth {
+            let budget = bounds.width - 24 - 140
+            room = budget - min(other.panelWidth, budget / 2)
+        }
+        let width = min(tool.panelWidth, room)
+        return NSMakeRect(side == .left ? 6 : bounds.width - width - 6, 6, width, max(0, bounds.height - bar - 12))
+    }
+    func arrangeTools(prefer panel: DockPanel? = nil) {
+        let previous = frontTool
+        frontTool = panel ?? tools.first(where: { !$0.isHidden }) ?? tools.first
+        for tool in tools {
+            let other = companion(of: tool)
+            let together = other.map { tool.sharesPosition(with: $0) } ?? false
+            tool.shareTabs(together)
+            tool.isHidden = together && tool !== frontTool
+            tool.surface?.isHidden = tool.isHidden
+            if tool.isHidden {
+                tool.pause()
+            } else {
+                tool.floating?.title = tool.isOTP ? XText("动态口令", "OTP") : XText("资源监控", "Resources")
+                tool.start()
+            }
+        }
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        if let tool = frontTool, previous !== tool || panel != nil { tool.surface?.reveal(floating: tool.detached) }
+        if let active = _current?.active { window?.makeFirstResponder(active) }
+    }
+    func hideTool(_ tool: DockPanel) {
+        tool.stop()
+        if tool === monitor { monitor = nil } else { otpPanel = nil }
+        arrangeTools()
+    }
+    func showTool(otp: Bool) {
+        let tool: DockPanel
+        if otp {
+            let panel = otpPanel ?? OTPPanel(owner: self, config: _config)
+            otpPanel = panel
+            tool = panel
+        } else {
+            let panel = monitor ?? ResourceMonitor(owner: self, config: _config)
+            monitor = panel
+            tool = panel
+        }
+        if tool.detached {
+            tool.window?.orderFront(nil)
+        } else if tool.superview == nil {
+            tool.mount(in: self)
+            if let other = companion(of: tool), !other.detached {
+                tool.place(on: other.side)
+                return
+            }
+        }
+        arrangeTools(prefer: tool)
+    }
+    @objc func toggleMonitor(_ sender: AnyObject?) {
+        if let monitor { hideTool(monitor) } else { showTool(otp: false) }
+    }
+    @objc func toggleOTP(_ sender: AnyObject?) {
+        if let otpPanel { hideTool(otpPanel) } else { showTool(otp: true) }
+    }
     private var _buttons: NSView!
     private(set) var _strip: NSScrollView!
     private(set) var _selectedGlass: XSTSelectionGlass!
@@ -555,9 +633,30 @@ class Workspace: NSView, NSMenuItemValidation {
     override func layout() {
         super.layout()
         let bar: CGFloat = ((_strip == nil) || _strip.isHidden) ? 0 : tabBarHeight
-        _body.frame = NSMakeRect(0, 0, self.bounds.size.width, max(0, self.bounds.size.height - bar))
-        _remoteFiles?.isHidden = bar == 0 || _current?.active?.session.remoteHost == nil
-        _remoteFiles?.isEnabled = _current?.active?.session.controlPath?.isEmpty == false
+        let docked = tools.filter { !$0.isHidden && !$0.detached }
+        var left: CGFloat = 0
+        var right = bounds.width
+        for tool in docked {
+            let rect = toolRect(for: tool, side: tool.side)
+            tool.surface?.frame = rect
+            if tool.side == .left { left = rect.maxX + 6 } else { right = rect.minX - 6 }
+        }
+        if docked.count == 2 && bounds.width < Self.twoToolWidth,
+            let secondary = docked.first(where: { $0 !== frontTool })
+        {
+            // Two panels at their minimum widths no longer fit. Keep both accessible.
+            DispatchQueue.main.async { [weak self, weak secondary] in
+                guard let self, let secondary, self.bounds.width < Self.twoToolWidth, !secondary.detached,
+                    !secondary.isHidden,
+                    let other = self.companion(of: secondary), !other.detached, !other.isHidden
+                else { return }
+                secondary.detach()
+            }
+        }
+        if bounds.width < 620 || right - left < 140 { left = 0; right = bounds.width }
+        _body.frame = NSMakeRect(left, 0, right - left, max(0, bounds.height - bar))
+        _remoteFiles?.isHidden = bar == 0 || _current?.active?.hasFileTarget != true
+        _remoteFiles?.isEnabled = _current?.active?.canOpenFiles == true
         guard let _strip, let _add, let _remoteFiles else {
             _current?.root?.frame = _body.bounds
             layoutSearchBar()
@@ -577,7 +676,7 @@ class Workspace: NSView, NSMenuItemValidation {
         if _searchBar == nil {
             return
         }
-        let width: CGFloat = CGFloat(min(330, max(0, NSWidth(self.bounds) - 8)))
+        let width: CGFloat = CGFloat(min(330, max(0, NSWidth(_body.bounds) - 8)))
         var gap: CGFloat = (_current.root is NSSplitView) ? 14 : searchInset
         for pane in terminalLeaves(_current.root) {
             if pane.paneTitle?.isEmpty == false
@@ -587,7 +686,7 @@ class Workspace: NSView, NSMenuItemValidation {
             }
         }
         _searchBar.frame = NSMakeRect(
-            NSMaxX(self.bounds) - width - searchInset, NSMaxY(_body.frame) - gap - searchHeight, width, searchHeight)
+            NSMaxX(_body.frame) - width - searchInset, NSMaxY(_body.frame) - gap - searchHeight, width, searchHeight)
     }
     func viewingCurrentTab() -> Bool {
         guard let window else { return false }
@@ -641,7 +740,7 @@ class Workspace: NSView, NSMenuItemValidation {
     }
     func refreshTabs() {
         guard _current != nil else { return }
-        if _tabs.count < 2 && !_current.renamed && _current.active.session.remoteHost == nil && (_editingTab == nil) {
+        if _tabs.count < 2 && !_current.renamed && !_current.active.hasFileTarget && (_editingTab == nil) {
             self.updateCompletionIndicator(_current)
             if _strip != nil && !_strip.isHidden {
                 _strip.isHidden = true
@@ -998,10 +1097,23 @@ class Workspace: NSView, NSMenuItemValidation {
             self.showTab(_tabs[Int(index)])
         }
     }
-    func updateDirectory(_ tab: SessionTab!) {
-        if (tab == nil) || tab.renamed || tab == _editingTab || !_tabs.contains(tab) {
-            return
+    // Refresh even when a custom title suppresses automatic directory labels.
+    private func refreshLogin(_ pane: Terminal) {
+        let changed = pane.refreshLogin { [weak self, weak pane] in
+            guard let self, let pane else { return }
+            self.refreshLogin(pane)
+            if self._current?.active === pane { self.updateDirectory(self._current) }
         }
+        guard changed else { return }
+        _fileWindows?.object(forKey: pane)?.close()
+        _fileWindows?.removeObject(forKey: pane)
+        if _current?.active === pane { refreshTabs() }
+        monitor?.refresh()
+    }
+    func updateDirectory(_ tab: SessionTab!) {
+        guard let tab, _tabs.contains(tab) else { return }
+        refreshLogin(tab.active)
+        if tab.renamed || tab == _editingTab { return }
         let path = tab.active.session.workingDirectory ?? tab.directory ?? NSHomeDirectory()
         let home = (path as NSString).resolvingSymlinksInPath == (NSHomeDirectory() as NSString).resolvingSymlinksInPath
         let fallback = home ? XText("主目录", "Home") : (path as NSString).lastPathComponent
@@ -1029,7 +1141,7 @@ class Workspace: NSView, NSMenuItemValidation {
         }
     }
     func scheduleDirectoryCheck(_ tab: SessionTab!) {
-        if (tab == nil) || tab.renamed || tab.needsDirectoryCheck {
+        if (tab == nil) || tab.needsDirectoryCheck {
             return
         }
         tab.needsDirectoryCheck = true
@@ -1059,9 +1171,11 @@ class Workspace: NSView, NSMenuItemValidation {
         pane.focused = { [weak workspace = self, weak view = pane, weak owner = tab] in
             let t = owner
             if (t != nil) && view?.window != nil {
-                let changedConnectionType = (t?.active.session.remoteHost != nil) != (view?.session.remoteHost != nil)
+                // Split creation and removal can set tab.active before AppKit switches focus.
+                let showingFiles = workspace?._remoteFiles?.isHidden == false
                 t?.active = view
-                if changedConnectionType {
+                workspace?.monitor?.refresh()
+                if showingFiles != (view?.hasFileTarget == true) {
                     workspace?.refreshTabs()
                 }
                 workspace?.bindSearchPane()
@@ -1117,10 +1231,12 @@ class Workspace: NSView, NSMenuItemValidation {
         self.start(pane)
     }
     @objc func openRemoteFiles(_ sender: AnyObject!) {
-        guard let pane = _current?.active, let profile = pane.session.remoteHost, let path = pane.session.controlPath,
-            !path.isEmpty, let window
-        else { return }
-        guard FileManager.default.fileExists(atPath: path) else {
+        guard let pane = _current?.active, let window else { return }
+        refreshLogin(pane)
+        guard pane.canOpenFiles else { return }
+        let profile = pane.session.remoteHost
+        let path = pane.session.controlPath
+        if let path, !FileManager.default.fileExists(atPath: path) {
             let alert = GlassDialog(XText("请先在此标签页完成 SSH 登录。", "Finish signing in to SSH in this tab first."))
             alert.present(on: window)
             return
@@ -1128,10 +1244,16 @@ class Workspace: NSView, NSMenuItemValidation {
         if _fileWindows == nil { _fileWindows = NSMapTable.weakToStrongObjects() }
         var browser = _fileWindows?.object(forKey: pane)
         if browser == nil {
-            browser = SFTPBrowser(
-                config: _config, name: profile["name"] as? String, host: sshDestination(profile),
-                port: profile["port"] as? UInt ?? 0,
-                identityFile: (profile["identityFile"] as? NSString)?.expandingTildeInPath, controlPath: path)
+            if let profile, let path {
+                browser = SFTPBrowser(
+                    config: _config, name: profile["name"] as? String, host: sshDestination(profile),
+                    port: profile["port"] as? UInt ?? 0,
+                    identityFile: (profile["identityFile"] as? NSString)?.expandingTildeInPath, controlPath: path)
+            } else if let login = pane.commandLogin {
+                browser = SFTPBrowser(
+                    config: _config, name: nil, host: login.destination, port: UInt(login.port),
+                    identityFile: nil, controlPath: nil, login: login)
+            }
             _fileWindows.setObject(browser, forKey: pane)
         }
         guard let browser else { return }
@@ -1139,6 +1261,8 @@ class Workspace: NSView, NSMenuItemValidation {
         browser.window?.makeKeyAndOrderFront(nil)
     }
     func replace(_ old: NSView!, with replacement: NSView!, inTab tab: SessionTab!) {
+        // NSSplitView manages its children with constraints. A promoted root is frame-sized by _body.
+        if tab.root === old { replacement.translatesAutoresizingMaskIntoConstraints = true }
         replacement.frame = old.frame
         replacement.autoresizingMask = [NSView.AutoresizingMask.width, NSView.AutoresizingMask.height]
         if old.superview != nil {
@@ -1168,18 +1292,27 @@ class Workspace: NSView, NSMenuItemValidation {
         let hosts = NSMenu(title: title)
         xStyleMenu(hosts)
         menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = hosts
-        for profile in _config.values["remoteHosts"] as? [Profile] ?? [] {
-            let item: NSMenuItem! = hosts.addItem(
-                withTitle: profile["name"] as? String ?? "", action: #selector(connectContextPane(_:)),
-                keyEquivalent: "")
-            item.toolTip = sshDestination(profile)
-            item.target = self
-            item.representedObject = [pane, profile["id"]]
+        for (group, profiles) in groupedHosts(_config.values["remoteHosts"] as? [Profile] ?? []) {
+            let menu = group.isEmpty ? hosts : NSMenu(title: group)
+            if !group.isEmpty {
+                xStyleMenu(menu)
+                hosts.addItem(withTitle: group, action: nil, keyEquivalent: "").submenu = menu
+            }
+            for profile in profiles {
+                let item = menu.addItem(
+                    withTitle: profile["name"] as? String ?? "", action: #selector(connectContextPane(_:)),
+                    keyEquivalent: "")
+                item.toolTip = sshDestination(profile)
+                item.target = self
+                item.representedObject = [pane, profile["id"]]
+            }
         }
         if hosts.numberOfItems == 0 {
             hosts.addItem(withTitle: XText("暂无已保存的主机", "No saved hosts"), action: nil, keyEquivalent: "").isEnabled =
                 false
         }
+        menu.command(XText("动态口令", "OTP"), #selector(toggleOTP(_:)), target: self)
+        menu.command(XText("资源监控", "Resource Monitor"), #selector(toggleMonitor(_:)), target: self)
         menu.command(XText("设置", "Settings"), #selector(App.settings(_:)), target: NSApp.delegate)
         menu.addItem(NSMenuItem.separator())
         let close: NSMenuItem! = menu.addItem(
@@ -1505,6 +1638,9 @@ class Workspace: NSView, NSMenuItemValidation {
         }
     }
     func searchCursorAtWindowPoint(_ point: NSPoint) -> NSCursor? {
+        for tool in tools where !tool.isHidden && !tool.detached && pointerInVisibleRect(tool, point) {
+            return tool.pointer(at:tool.convert(point,from:nil))
+        }
         if (_searchBar == nil) || !pointerInVisibleRect(_searchBar, point) {
             return nil
         }
@@ -1905,6 +2041,9 @@ class Workspace: NSView, NSMenuItemValidation {
         tab.button?.removeFromSuperview()
         _tabs.remove(at: i)
         if _tabs.count == 0 {
+            for panel in tools { panel.stop() }
+            monitor = nil
+            otpPanel = nil
             tab.root.removeFromSuperview()
             _current = nil
             _empty?()
@@ -1958,6 +2097,7 @@ class Workspace: NSView, NSMenuItemValidation {
         self.removeTab(_current)
     }
     func applyConfig() {
+        for panel in tools { panel.apply(_config) }
         for case let browser as SFTPBrowser in _fileWindows?.objectEnumerator()?.allObjects ?? [] {
             browser.applyConfig()
         }
@@ -1978,6 +2118,9 @@ class Workspace: NSView, NSMenuItemValidation {
         }
     }
     func stop() {
+        for panel in tools { panel.stop() }
+        monitor = nil
+        otpPanel = nil
         self.cancelTabDrag()
         self.finishRename(false)
         for tab in _tabs {
@@ -2003,8 +2146,16 @@ class Workspace: NSView, NSMenuItemValidation {
         if self.window?.isKeyWindow != true || self.window?.attachedSheet != nil || (_current == nil) {
             return false
         }
+        if item.action == #selector(toggleOTP(_:)) {
+            item.state = otpPanel == nil ? .off : .on
+            return true
+        }
+        if item.action == #selector(toggleMonitor(_:)) {
+            item.state = monitor == nil ? .off : .on
+            return true
+        }
         if item.action == #selector(openRemoteFiles(_:)) {
-            return _current.active.session.remoteHost != nil && _current.active.session.controlPath?.isEmpty == false
+            return _current.active.canOpenFiles
         }
         if item.action == #selector(findNext(_:)) || item.action == #selector(findPrevious(_:)) {
             return _searchBar != nil && _nextMatch.isEnabled

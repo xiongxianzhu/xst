@@ -69,6 +69,37 @@ extern "C" fn xst_sftp_open_auth(
     token: *const XSftpCancel,
     error: *mut *mut c_char,
 ) -> *mut XSftp {
+    xst_sftp_open_proxy(
+        host,
+        port,
+        identity,
+        control,
+        password_ref,
+        ptr::null(),
+        token,
+        error,
+    )
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+extern "C" fn xst_ssh_proxy_option(proxy: *const c_char) -> *mut c_char {
+    argument(proxy)
+        .and_then(proxy_option)
+        .map_or(ptr::null_mut(), |s| owned(&s))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn xst_sftp_open_proxy(
+    host: *const c_char,
+    port: u16,
+    identity: *const c_char,
+    control: *const c_char,
+    password_ref: *const c_char,
+    proxy: *const c_char,
+    token: *const XSftpCancel,
+    error: *mut *mut c_char,
+) -> *mut XSftp {
     let mut client = ptr::null_mut();
     let failure = result(|| {
         let s = XSftp::open(
@@ -89,6 +120,11 @@ extern "C" fn xst_sftp_open_auth(
             } else {
                 argument(password_ref)?
             },
+            if proxy.is_null() {
+                ""
+            } else {
+                argument(proxy)?
+            },
             unsafe { token.as_ref() }.cloned().unwrap_or_default(),
         )?;
         client = Box::into_raw(Box::new(s));
@@ -100,6 +136,38 @@ extern "C" fn xst_sftp_open_auth(
         }
     } else {
         xst_sftp_free_string(failure);
+    }
+    client
+}
+#[unsafe(no_mangle)]
+extern "C" fn xst_sftp_open_login(
+    login: *const login::Login,
+    directory: *const c_char,
+    token: *const XSftpCancel,
+    error: *mut *mut c_char,
+) -> *mut XSftp {
+    let mut client = ptr::null_mut();
+    let failure = result(|| {
+        let login = unsafe { login.as_ref() }.ok_or_else(|| invalid("Missing SSH login"))?;
+        let directory = (!directory.is_null()).then(|| unsafe { CStr::from_ptr(directory) });
+        let (cmd, host) = login.command(directory)?;
+        let identity = login.transfer_identity(cmd.get_current_dir());
+        let session = XSftp::subsystem(
+            cmd,
+            host,
+            login.port,
+            &identity,
+            unsafe { token.as_ref() }.cloned().unwrap_or_default(),
+        )?;
+        client = Box::into_raw(Box::new(session));
+        Ok(())
+    });
+    if error.is_null() {
+        xst_sftp_free_string(failure);
+    } else {
+        unsafe {
+            *error = failure;
+        }
     }
     client
 }

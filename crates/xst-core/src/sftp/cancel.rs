@@ -15,7 +15,7 @@ struct State {
 pub struct XSftpCancel(Arc<Mutex<State>>);
 
 impl XSftpCancel {
-    pub(super) fn attach(&self, mut child: Child) -> io::Result<()> {
+    pub(crate) fn attach(&self, mut child: Child) -> io::Result<()> {
         let mut state = self.0.lock().unwrap();
         if state.cancelled || state.child.is_some() {
             drop(state);
@@ -26,14 +26,14 @@ impl XSftpCancel {
         state.child = Some(child);
         Ok(())
     }
-    pub(super) fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         let mut state = self.0.lock().unwrap();
         state.cancelled = true;
         if let Some(child) = &mut state.child {
             let _ = child.kill();
         }
     }
-    pub(super) fn reap(&self) {
+    pub(crate) fn reap(&self) {
         let child = self.0.lock().unwrap().child.take();
         if let Some(mut child) = child {
             let _ = child.kill();

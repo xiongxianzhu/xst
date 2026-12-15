@@ -4,6 +4,8 @@ mod history;
 mod search_hits;
 use history::History;
 use search_hits::Hits;
+mod monitor;
+mod otp;
 mod sftp;
 use std::time::{Duration, Instant};
 use std::{ffi::c_void, mem, slice};
@@ -959,6 +961,23 @@ impl Grid {
     fn viewport_origin(&self) -> u64 {
         (self.top_line - self.offset as u64) * (self.cols + 1) as u64
     }
+    fn select_all(&self) -> (u64, u64) {
+        let stride = (self.cols + 1) as u64;
+        let start = (self.top_line - self.history.len() as u64) * stride;
+        // Ignore unused rows below the output, even when viewing scrollback.
+        for y in (0..self.history.len() + self.rows.len()).rev() {
+            let mut end = 0;
+            self.visit_absolute(y, |x, bytes, width, _| {
+                if !bytes.is_empty() {
+                    end = x + usize::from(width);
+                }
+            });
+            if end > 0 {
+                return (start, start + y as u64 * stride + end as u64);
+            }
+        }
+        (0, 0)
+    }
     fn history_selection(&self, anchor: u64, head: u64) -> String {
         let stride = self.cols + 1;
         let first = (self.top_line - self.history.len() as u64) * stride as u64;
@@ -1662,6 +1681,10 @@ mod abi {
         g.viewport_origin()
     }
     #[unsafe(no_mangle)]
+    pub extern "C" fn xst_select_all(g: &Grid, start: &mut u64, end: &mut u64) {
+        (*start, *end) = g.select_all();
+    }
+    #[unsafe(no_mangle)]
     pub extern "C" fn xst_history_selection(
         g: &Grid,
         a: u64,
@@ -1972,6 +1995,18 @@ mod tests {
         g.scroll(i32::MAX);
         g.feed(b"\x1b[3J");
         assert_eq!((g.history.len(), g.offset, g.history_cells), (0, 0, 0));
+    }
+    #[test]
+    fn select_all_includes_history_and_skips_unused_rows() {
+        let mut g = Grid::new(4, 4);
+        assert_eq!(g.select_all(), (0, 0));
+        g.feed("abcd中\r\n\r\n尾\r\n".as_bytes());
+        g.scroll(i32::MAX);
+        let (start, end) = g.select_all();
+        assert_eq!(g.history_selection(start, end), "abcd中\n\n尾");
+        g.feed(b"\x1b[3J");
+        let (start, end) = g.select_all();
+        assert_eq!(g.history_selection(start, end), "中\n\n尾");
     }
     #[test]
     fn drag_selection_spans_history_and_live_rows_in_both_directions() {

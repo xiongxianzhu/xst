@@ -208,6 +208,10 @@ class Terminal: NSView, @MainActor NSTextInputClient, NSMenuItemValidation {
     private var _paintingRow: Int = 0
     private(set) var _blink: DispatchSourceTimer!
     private var _sshPID: pid_t = 0
+    private var sshExit: DispatchSourceProcess?
+    private(set) var commandLogin: CommandLogin?
+    var hasFileTarget: Bool { session.remoteHost != nil || commandLogin != nil }
+    var canOpenFiles: Bool { session.remoteHost == nil ? commandLogin != nil : session.controlPath?.isEmpty == false }
     private var _sshHost: String!
     private var _marked = ""
     private var _selection: NSRange = NSRange()
@@ -694,13 +698,31 @@ class Terminal: NSView, @MainActor NSTextInputClient, NSMenuItemValidation {
     }
     private static let prompt = try? NSRegularExpression(
         pattern: #"^\s*\[?[A-Za-z0-9_.-]+@([A-Za-z0-9_.-]{1,255})(?:[ :][^#$%]*)?\]?[#$%](?:\s|$)"#)
-    func remoteTitle() -> String? {
+    func refreshLogin(onExit: @escaping @MainActor () -> Void) -> Bool {
+        guard session.remoteHost == nil else { return false }
         let pid = session.foregroundSSH
-        if pid != _sshPID {
-            _sshPID = pid
-            _sshHost = pid == 0 ? nil : session.sshDestination(forPID: pid)
+        guard pid != _sshPID else { return false }
+        sshExit?.cancel()
+        sshExit = nil
+        _sshPID = pid
+        let previous = commandLogin
+        commandLogin = pid == 0 ? nil : session.login(forPID: pid)
+        _sshHost = commandLogin?.destination.components(separatedBy: "@").last
+        if commandLogin != nil {
+            // A background split can lose its SSH client without printing a new prompt.
+            let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+            source.setEventHandler { [weak self] in
+                guard self?._sshPID == pid else { return }
+                onExit()
+            }
+            sshExit = source
+            source.resume()
         }
-        guard pid != 0 else { return nil }
+        return previous !== commandLogin
+    }
+
+    func remoteTitle() -> String? {
+        guard _sshPID != 0 else { return nil }
         let bytes = NSMutableData()
         xst_prompt_line(_grid, Unmanaged.passUnretained(bytes).toOpaque(), copyBytes)
         let line = String(decoding: bytes as Data, as: UTF8.self)
@@ -714,10 +736,17 @@ class Terminal: NSView, @MainActor NSTextInputClient, NSMenuItemValidation {
         xStyleMenu(menu)
         menu.addItem(withTitle: XText("拷贝", "Copy"), action: #selector(copy(_:)), keyEquivalent: "").target = self
         menu.addItem(withTitle: XText("粘贴", "Paste"), action: #selector(paste(_:)), keyEquivalent: "").target = self
+        menu.addItem(withTitle: XText("全选", "Select All"), action: #selector(selectAll(_:)), keyEquivalent: "").target = self
         if self.addContextItems != nil {
             self.addContextItems?(menu)
         }
         return menu
+    }
+    override func selectAll(_ sender: Any?) {
+        endSelectionDrag()
+        xst_select_all(_grid, &_anchor, &_head)
+        _force = true
+        _renderer?.needsDisplay = true
     }
     @objc func copy(_ sender: AnyObject!) {
         self.copyToBoard(NSPasteboard.general)

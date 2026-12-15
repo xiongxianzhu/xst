@@ -4,11 +4,13 @@ let settingsFieldHeight: CGFloat = 32
 
 private final class CapsuleFieldCell: NSTextFieldCell {
     var textOffsetY: CGFloat = 0
+    var editorOffsetY: CGFloat?
     private var positioningEditor = false
     private func textFrame(_ rect: NSRect) -> NSRect {
         let height = min(rect.height, super.cellSize.height)
+        let offset = positioningEditor ? editorOffsetY ?? textOffsetY : textOffsetY
         return NSRect(
-            x: rect.minX + 8, y: floor(rect.midY - height / 2) + textOffsetY, width: max(0, rect.width - 16),
+            x: rect.minX + 8, y: floor(rect.midY - height / 2) + offset, width: max(0, rect.width - 16),
             height: height)
     }
     override func drawingRect(forBounds rect: NSRect) -> NSRect {
@@ -47,9 +49,10 @@ final class XSTCapsuleField: NSTextField {
         get { CapsuleFieldCell.self }
         set { super.cellClass = newValue }
     }
-    static func field(withText text: String, textOffsetY: CGFloat = 0) -> XSTCapsuleField {
+    static func field(withText text: String, textOffsetY: CGFloat = 0, editorOffsetY: CGFloat? = nil) -> XSTCapsuleField {
         let field = XSTCapsuleField(frame: .zero)
         (field.cell as? CapsuleFieldCell)?.textOffsetY = textOffsetY
+        (field.cell as? CapsuleFieldCell)?.editorOffsetY = editorOffsetY
         field.isEditable = true
         field.isSelectable = true
         field.usesSingleLineMode = true

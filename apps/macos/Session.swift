@@ -25,6 +25,11 @@ func xTerminalTypeInDatabase(_ directory: String) -> String {
 }
 func sshArguments(_ profile: [String: Any], _ control: String, _ environment: inout [String: String]) -> [String] {
     var args = ["ssh", "-t", "-M", "-S", control, "-oControlPersist=no"]
+    if let proxy = profile["proxy"] as? String {
+        environment["XST_PROXY_HELPER"] = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/xst-proxy").path
+        let auth = (profile["proxyPasswordRef"] as? String).map { " " + $0 } ?? ""
+        args.append("-oProxyCommand=\"$XST_PROXY_HELPER\" '\(proxy)' '%h' %p\(auth)")
+    }
     if let port = profile["port"] as? Int, port != 0 { args += ["-p", String(port)] }
     if profile["passwordRef"] != nil {
         args += ["-oPreferredAuthentications=password", "-oPasswordAuthentication=yes"]
@@ -45,6 +50,26 @@ func sshArguments(_ profile: [String: Any], _ control: String, _ environment: in
     }
     return args + ["--", sshDestination(profile)]
 }
+
+#if TERMINAL
+// Immutable Rust login metadata is shared with the file worker for the lifetime of the browser.
+final class CommandLogin: @unchecked Sendable {
+    let pointer: OpaquePointer
+    let destination: String
+    let port: UInt16
+    let directory: String?
+    init?(arguments: ArraySlice<UInt8>, directory: String?) {
+        guard let login = arguments.withUnsafeBufferPointer({ xst_ssh_login_parse($0.baseAddress, $0.count) }) else {
+            return nil
+        }
+        pointer = login
+        self.directory = directory
+        destination = String(cString: xst_ssh_login_destination(login))
+        port = xst_ssh_login_port(login)
+    }
+    deinit { xst_ssh_login_free(pointer) }
+}
+#endif
 
 @MainActor class Session {
     var output: ((Data) -> Void)?
@@ -167,7 +192,8 @@ func sshArguments(_ profile: [String: Any], _ control: String, _ environment: in
         return group
     }
 
-    func sshDestination(forPID pid: pid_t) -> String? {
+    #if TERMINAL
+    func login(forPID pid: pid_t) -> CommandLogin? {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var count = 0
         guard sysctl(&mib, 3, nil, &count, nil, 0) == 0, count > 4, count <= 4 * 1024 * 1024 else { return nil }
@@ -175,37 +201,22 @@ func sshArguments(_ profile: [String: Any], _ control: String, _ environment: in
         guard sysctl(&mib, 3, &buffer, &count, nil, 0) == 0, count > 4 else { return nil }
         let argc = buffer.withUnsafeBytes { Int($0.loadUnaligned(as: Int32.self)) }
         guard argc > 1, let end = buffer[4..<count].firstIndex(of: 0) else { return nil }
-        var tail = buffer[end..<count].drop(while: { $0 == 0 })
-        var skip = true
-        var options = true
-        for _ in 0..<argc {
-            guard let zero = tail.firstIndex(of: 0) else { break }
-            let bytes = tail[..<zero]
-            tail = tail[(zero + 1)...]
-            if skip {
-                skip = false
-                continue
-            }
-            guard let arg = String(bytes: bytes, encoding: .utf8) else { return nil }
-            if options && arg == "--" {
-                options = false
-                continue
-            }
-            if options && arg.hasPrefix("-") {
-                if let option = arg.dropFirst().firstIndex(where: { "BbcDEeFIiJLlmOoPpQRSWw".contains($0) }) {
-                    skip = arg.index(after: option) == arg.endIndex
-                }
-                continue
-            }
-            if arg.hasPrefix("ssh://") { return URL(string: arg)?.host }
-            let host = arg.components(separatedBy: "@").last ?? ""
-            return !host.isEmpty && host.count <= 255 && host.rangeOfCharacter(from: hostCharacters.inverted) == nil
-                ? host : nil
+        let tail = buffer[end..<count].drop(while: { $0 == 0 })
+        // KERN_PROCARGS2 also contains the environment. Pass only argv[1...] to the parser.
+        guard let executableEnd = tail.firstIndex(of: 0) else { return nil }
+        let start = executableEnd + 1
+        var limit = start
+        for _ in 1..<argc {
+            guard let end = tail[limit...].firstIndex(of: 0) else { return nil }
+            limit = end + 1
         }
-        return nil
+        return CommandLogin(arguments: tail[start..<limit], directory: directory(of: pid))
     }
+    #endif
 
-    var workingDirectory: String? {
+    var workingDirectory: String? { directory(of: pid) }
+
+    private func directory(of pid: pid_t) -> String? {
         var info = proc_vnodepathinfo()
         let size = Int32(MemoryLayout.size(ofValue: info))
         guard pid > 0, proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }

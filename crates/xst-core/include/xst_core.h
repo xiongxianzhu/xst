@@ -6,6 +6,28 @@
 extern "C" {
 #endif
 typedef struct Grid Grid;
+/* Import one otpauth record as JSON, or NULL. Free with xst_otp_free.
+   gray is a tightly packed 8-bit image. Invalid OTP parameters return UINT32_MAX. */
+char *xst_otp_parse(const char *uri);
+char *xst_otp_qr(const uint8_t *gray, size_t width, size_t height);
+uint32_t xst_otp_code(const char *secret, const char *algorithm, uint32_t digits, uint64_t factor);
+void xst_otp_free(char *);
+/* NUL-separated UTF-8 OpenSSH arguments, excluding argv[0]. Only an interactive
+   destination and connection options are retained. Borrowed strings live until free. */
+typedef struct XSshLogin XSshLogin;
+XSshLogin *xst_ssh_login_parse(const uint8_t *bytes, size_t length);
+const char *xst_ssh_login_destination(const XSshLogin *);
+uint16_t xst_ssh_login_port(const XSshLogin *);
+void xst_ssh_login_free(XSshLogin *);
+typedef struct XMonitor XMonitor;
+/* UI-thread owned. NULL host samples the local machine. The returned JSON is borrowed
+   until the next read/close. NULL means no update, {} means the SSH channel ended. */
+XMonitor *xst_monitor_open(const char *host, uint16_t port, const char *identity, const char *control,
+                           const char *password_ref, const char *proxy);
+/* Copies login arguments synchronously. Only explicit host selection may request authentication. */
+XMonitor *xst_monitor_open_login(const XSshLogin *, const char *directory, bool interactive);
+const char *xst_monitor_read(XMonitor *);
+void xst_monitor_close(XMonitor *);
 enum { XST_DIRECTORY_LINK = 64 };
 bool xst_directory_hover(Grid *, int32_t row, int32_t col);
 void xst_output_directory(Grid *, const char *cwd);
@@ -22,9 +44,16 @@ XSftp *xst_sftp_open(const char *host, uint16_t port, const char *identity_file,
 /* One token per file window. Cancel may be called concurrently with a worker
    operation, including the initial SSH handshake. Close the session on its worker. */
 typedef struct XSftpCancel XSftpCancel;
+XSftp *xst_sftp_open_login(const XSshLogin *, const char *directory, const XSftpCancel *, char **error);
 XSftpCancel *xst_sftp_cancel_new(void);
 void xst_sftp_cancel(const XSftpCancel *);
 void xst_sftp_cancel_free(XSftpCancel *);
+#ifdef _WIN32
+/* Returns an owned OpenSSH argument or NULL for an invalid proxy URL. */
+char *xst_ssh_proxy_option(const char *proxy);
+#endif
+XSftp *xst_sftp_open_proxy(const char *host, uint16_t port, const char *identity, const char *control,
+                           const char *password_ref, const char *proxy, const XSftpCancel *token, char **error);
 XSftp *xst_sftp_open_auth(const char *host, uint16_t port, const char *identity, const char *control,
                           const char *password_ref, const XSftpCancel *token, char **error);
 XSftp *xst_sftp_open_cancellable(const char *host, uint16_t port, const char *identity_file,
@@ -73,6 +102,7 @@ void xst_prompt_line(const Grid *, void *, void (*)(void *, const uint8_t *, siz
 bool xst_word_range(const Grid *, uint32_t row, uint32_t col, uint32_t *start, uint32_t *end);
 /* Add a viewport boundary to this origin to anchor a selection across scrolls. */
 uint64_t xst_viewport_origin(const Grid *);
+void xst_select_all(const Grid *, uint64_t *start, uint64_t *end);
 void xst_history_selection(const Grid *, uint64_t, uint64_t, void *, void (*)(void *, const uint8_t *, size_t));
 void xst_selection(const Grid *, uint32_t, uint32_t, void *, void (*)(void *, const uint8_t *, size_t));
 void xst_reply(Grid *, void *, void (*)(void *, const uint8_t *, size_t));

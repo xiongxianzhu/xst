@@ -169,7 +169,7 @@ try {
     if ($LASTEXITCODE) { throw '更新测试构建失败' }
     & "$testOut/update-tests.exe" $runDir
     if ($LASTEXITCODE) { throw '更新包选择或校验测试失败' }
-    cl.exe /nologo /utf-8 /std:c++20 /EHsc /MD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 "/I$testRoot/crates/xst-core/include" "$testRoot/apps/windows/tests/remote_hosts_test.cpp" "$testRoot/apps/windows/remote.cpp" "/Fo$testOut\" "/Fe$testOut/remote-tests.exe" /link "$testRoot/target/release/xst_core.lib" comctl32.lib uxtheme.lib dwmapi.lib gdi32.lib ole32.lib shell32.lib user32.lib advapi32.lib userenv.lib ws2_32.lib bcrypt.lib ntdll.lib uuid.lib
+    cl.exe /nologo /utf-8 /std:c++20 /EHsc /MD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 "/I$testRoot/crates/xst-core/include" "$testRoot/apps/windows/tests/remote_hosts_test.cpp" "$testRoot/apps/windows/remote.cpp" "/Fo$testOut\" "/Fe$testOut/remote-tests.exe" /link "$testRoot/target/release/xst_core.lib" comctl32.lib uxtheme.lib dwmapi.lib gdi32.lib ole32.lib shell32.lib user32.lib advapi32.lib userenv.lib ws2_32.lib bcrypt.lib ntdll.lib uuid.lib credui.lib secur32.lib dbghelp.lib iphlpapi.lib pdh.lib
     if ($LASTEXITCODE) { throw 'Windows 远程主机测试构建失败' }
     & "$testOut/remote-tests.exe" (Join-Path $runDir 'remote-test')
     if ($LASTEXITCODE) { throw 'Windows 远程主机保存或 SSH 参数检测失败' }
@@ -231,12 +231,12 @@ try {
         $handle=[XstTestWindow]::Find($app.Id)
         if ($handle -ne [IntPtr]::Zero -and [XstTestWindow]::IsWindowVisible($handle)) {
             $ready=[XstTestWindow]::GetLayeredWindowAttributes($handle,[ref]$defaultColor,[ref]$defaultAlpha,[ref]$defaultFlags)
-            if ($ready -and ($defaultFlags -band 2) -and $defaultAlpha -eq 242) { break }
+            if ($ready -and ($defaultFlags -band 2) -and $defaultAlpha -eq 127) { break }
         }
         Start-Sleep -Milliseconds 100
     }
-    if (!$ready -or !($defaultFlags -band 2) -or $defaultAlpha -ne 242) {
-        throw "未配置窗口透明度时应为 95% (hwnd=$handle, flags=$defaultFlags, alpha=$defaultAlpha)"
+    if (!$ready -or !($defaultFlags -band 2) -or $defaultAlpha -ne 127) {
+        throw "未配置窗口透明度时应为 50% (hwnd=$handle, flags=$defaultFlags, alpha=$defaultAlpha)"
     }
     [XstTestWindow]::CheckMinimum($handle)
     Add-Type -AssemblyName @('UIAutomationClient','UIAutomationTypes')
