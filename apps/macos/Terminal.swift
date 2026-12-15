@@ -331,15 +331,23 @@ class Terminal: NSView, @MainActor NSTextInputClient, NSMenuItemValidation {
         let col = max(0, min(cols, Int(round((p.x - terminalPadding) / _cw))))
         return xst_viewport_origin(_grid) + UInt64(row * (cols + 1) + col)
     }
-    func directoryAtWindowPoint(_ location: NSPoint) -> String? {
+    var openWebLink: (URL) -> Void = { url in
+        if !NSWorkspace.shared.open(url) { NSSound.beep() }
+    }
+    private func linkAtWindowPoint(_ location: NSPoint) -> URL? {
         let point: NSPoint = self.convert(location, from: nil)
         let row: Int = Int(floor((NSHeight(self.bounds) - self.topInset - point.y) / _ch))
         let col: Int = Int(floor((point.x - terminalPadding) / _cw))
-        if row < 0 || col < 0 || row >= rows || col >= cols || session.remoteHost != nil {
+        if row < 0 || col < 0 || row >= rows || col >= cols {
             return nil
         }
-        let link: UnsafePointer<CChar>! = xst_directory_at(_grid, UInt32(row), UInt32(col))
-        return link.map { String(cString: $0) }
+        if let raw = xst_web_at(_grid, UInt32(row), UInt32(col)) {
+            guard let url = URL(string: String(cString: raw)), url.host?.isEmpty == false,
+                ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+            return url
+        }
+        guard session.remoteHost == nil, let path = xst_directory_at(_grid, UInt32(row), UInt32(col)) else { return nil }
+        return URL(fileURLWithPath: String(cString: path), isDirectory: true)
     }
     func paneGripRect() -> NSRect {
         if let paneTitle, !paneTitle.isEmpty {
@@ -412,7 +420,7 @@ class Terminal: NSView, @MainActor NSTextInputClient, NSMenuItemValidation {
             let col = command ? Int32(floor((point.x - terminalPadding) / _cw)) : -1
             if xst_directory_hover(_grid, row, col) { _renderer?.needsDisplay = true }
         }
-        (command && directoryAtWindowPoint(location) != nil ? NSCursor.pointingHand : NSCursor.iBeam).set()
+        (command && linkAtWindowPoint(location) != nil ? NSCursor.pointingHand : NSCursor.iBeam).set()
     }
     override func mouseExited(with event: NSEvent) {
         if xst_directory_hover(_grid, -1, -1) {
@@ -442,16 +450,20 @@ class Terminal: NSView, @MainActor NSTextInputClient, NSMenuItemValidation {
             _gripState = .pressed
             return
         }
-        if event.modifierFlags.contains(.command), session.foregroundSSH == 0,
-            let path = directoryAtWindowPoint(event.locationInWindow)
-        {
+        if event.modifierFlags.contains(.command), let link = linkAtWindowPoint(event.locationInWindow) {
+            if !link.isFileURL {
+                openWebLink(link)
+                return
+            }
             var directory: ObjCBool = false
-            if FileManager.default.fileExists(atPath: path, isDirectory: &directory), directory.boolValue {
+            if session.foregroundSSH == 0, FileManager.default.fileExists(atPath: link.path, isDirectory: &directory),
+                directory.boolValue
+            {
                 guard let finder = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.finder") else {
                     return NSSound.beep()
                 }
                 NSWorkspace.shared.open(
-                    [URL(fileURLWithPath: path, isDirectory: true)], withApplicationAt: finder,
+                    [link], withApplicationAt: finder,
                     configuration: NSWorkspace.OpenConfiguration()
                 ) { [weak self] _, error in
                     if let error { DispatchQueue.main.async { GlassDialog.show(error, on: self?.window) } }

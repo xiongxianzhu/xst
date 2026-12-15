@@ -1308,6 +1308,49 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             && NSEqualRanges(editor.selectedRange, NSMakeRange(0, editor.string.utf16.count)), "默认全选已有分屏标题")
     return editor
 }
+@MainActor func webLinkTest(_ cfg: Config) {
+    final class LinkWindow: XSTWindow {
+        var pointer = NSPoint.zero
+        override var mouseLocationOutsideOfEventStream: NSPoint { pointer }
+    }
+    let window = LinkWindow(contentRect: NSMakeRect(0, 0, 560, 210), styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    let term = Terminal(config: cfg, session: Session())
+    var opened: URL?
+    term.openWebLink = { opened = $0 }
+    window.contentView = term
+    window.center()
+    window.makeKeyAndOrderFront(nil)
+    window.makeFirstResponder(term)
+    NSApp.activate(ignoringOtherApps: true)
+    defer { window.close() }
+    check(waitFor(3) { window.isKeyWindow }, "链接测试窗口已激活")
+    let url = "http://127.0.0.1:8000/docs"
+    term.consume(Data("Server started at http://127.0.0.1:8000\r\nDocs: \(url)\r\n".utf8))
+    term.paintTerminal()
+    func point(_ column: Int) -> NSPoint {
+        term.convert(NSPoint(x: 12 + CGFloat(column) * term._cw + 1, y: term.bounds.height - term.topInset - 1.5 * term._ch), to: nil)
+    }
+    func mouse(_ type: NSEvent.EventType, _ column: Int, _ flags: NSEvent.ModifierFlags = []) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: point(column), modifierFlags: flags, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+    }
+    window.pointer = point(8)
+    term.updateDirectoryCursor([])
+    check(NSCursor.current == .iBeam, "普通悬停保留文本光标")
+    term.mouseDown(with: mouse(.leftMouseDown, 6))
+    term.mouseDragged(with: mouse(.leftMouseDragged, 10))
+    term.mouseUp(with: mouse(.leftMouseUp, 10))
+    check(opened == nil && term.selectionText() == "http", "普通拖选网址不跳转")
+    term.updateDirectoryCursor(.command)
+    check(NSCursor.current == .pointingHand, "按住 Command 才显示手形")
+    term.mouseDown(with: mouse(.leftMouseDown, 8, .command))
+    check(opened?.absoluteString == url, "Command 单击保留端口和路径")
+    term.updateDirectoryCursor([])
+    check(NSCursor.current == .iBeam, "松开 Command 恢复文本光标")
+    NSLog("PASS 终端网址、修饰键与拖选")
+}
+
 @MainActor func commandLoginTest(_ cfg: Config) {
     let window = XSTWindow(
         contentRect: NSMakeRect(0, 0, 560, 320), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
@@ -3278,6 +3321,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             tabHoverTest(cfg)
             paneContextMenuTest()
             workspaceTest(cfg)
+            webLinkTest(cfg)
             commandLoginTest(cfg)
             toolPanelsTest(cfg)
             searchPanelTest(cfg)

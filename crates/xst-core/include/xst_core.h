@@ -34,6 +34,8 @@ void xst_output_directory(Grid *, const char *cwd);
 void xst_directory_links(Grid *, const char *cwd);
 /* Borrowed until the next refresh. NULL outside a directory link. */
 const char *xst_directory_at(const Grid *, uint32_t row, uint32_t col);
+/* Visible HTTP(S) URL, borrowed until the next link refresh. Works without a local cwd. */
+const char *xst_web_at(const Grid *, uint32_t row, uint32_t col);
 /* One owner serializes all calls to a session on a worker thread. All paths
    are UTF-8. Each operation returns NULL on success or an owned error string.
    Port 0 and NULL identity/control paths use the user's OpenSSH configuration. */

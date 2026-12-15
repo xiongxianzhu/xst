@@ -1,4 +1,4 @@
-//! Local directory links use terminal cell positions, not UTF-8 byte offsets.
+//! Directory and web links use terminal cell positions, not UTF-8 byte offsets.
 use super::Grid;
 use std::{
     collections::HashMap,
@@ -28,6 +28,41 @@ impl Links {
     pub(super) fn at(&self, pos: usize) -> Option<&CStr> {
         self.span(pos).map(|s| s.2.as_c_str())
     }
+}
+
+// Read the displayed text independently of shell quoting. Only HTTP(S) may
+// leave the terminal, never an arbitrary escape sequence or custom URI scheme.
+fn web_target(token: &str) -> Option<&str> {
+    if token.len() > 8192 {
+        return None;
+    }
+    let (scheme, rest) = token.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let mut url = token.trim_end_matches(['.', ',', ';', '!', '?', ':']);
+    for (left, right) in [('(', ')'), ('[', ']')] {
+        if url.ends_with(right) {
+            let extra = url
+                .matches(right)
+                .count()
+                .saturating_sub(url.matches(left).count());
+            url = &url[..url.len() - extra.min(url.len() - url.trim_end_matches(right).len())];
+        }
+    }
+    let authority = url
+        .get(token.len() - rest.len()..)?
+        .split(['/', '?', '#'])
+        .next()?;
+    if authority.is_empty()
+        || authority.starts_with(':')
+        || authority.contains('@')
+        || url.contains(['\\', '"'])
+        || url.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(url)
 }
 
 fn resolve(word: &str, cwd: &Path) -> Option<PathBuf> {
@@ -79,7 +114,7 @@ impl Grid {
         }
         links.cwd = cwd.map(Path::to_owned);
         let mut spans = Vec::new();
-        if cwd.is_some() && !self.alternate {
+        if !self.alternate {
             let mut word = String::new();
             let mut start = None;
             let mut end = 0;
@@ -92,11 +127,47 @@ impl Grid {
             let mut prompt_ends = Vec::with_capacity(self.rows.len());
             let mut leading = String::new();
             let mut found_marker = false;
+            let mut web = Vec::new();
+            let mut token = String::new();
+            let mut boundary = true;
+            let mut token_start = 0;
+            let mut token_end = 0;
+            let mut finish_url = |token: &mut String, start, end: usize| {
+                if let Some(url) = web_target(token)
+                    && let Ok(target) = CString::new(url)
+                {
+                    // Only single-column ASCII punctuation is trimmed.
+                    web.push((start, end - (token.len() - url.len()), target, false));
+                }
+                token.clear();
+            };
             for y in 0..self.rows.len() {
                 let mut prefix = 0;
                 let mut seen_text = false;
                 let mut marked_input = false;
                 let wrapped = self.visit_row(y, |x, b, w, style| {
+                    let text = str::from_utf8(b).unwrap_or("");
+                    let ch = text.chars().next().unwrap_or(' ');
+                    if ch.is_whitespace() || "<>\"'`|，。；：！？、（）【】“”‘’".contains(ch)
+                    {
+                        if !token.is_empty() {
+                            finish_url(&mut token, token_start, token_end);
+                        }
+                        boundary = true;
+                    } else if !token.is_empty() || (boundary && matches!(ch, 'h' | 'H')) {
+                        if token.is_empty() {
+                            token_start = y * self.cols + x;
+                        }
+                        if token.len() <= 8192 {
+                            token.push_str(text);
+                        }
+                        token_end = y * self.cols + x + usize::from(w);
+                    } else {
+                        boundary = "([=".contains(ch);
+                    }
+                    if cwd.is_none() {
+                        return;
+                    }
                     let marker = matches!(b, b">" | b"$" | b"#" | b"%")
                         || b == "❯".as_bytes()
                         || b == "›".as_bytes();
@@ -124,6 +195,13 @@ impl Grid {
                     marked_input |= style.flags & 128 != 0;
                     seen_text = true;
                 });
+                if !wrapped || y + 1 == self.rows.len() {
+                    finish_url(&mut token, token_start, token_end);
+                    boundary = true;
+                }
+                if cwd.is_none() {
+                    continue;
+                }
                 if prefix > 0 {
                     prompt_ends[logical_start..].fill(self.cols);
                 }
@@ -206,6 +284,14 @@ impl Grid {
                 }
             }
             finish(&mut word, &mut start, end);
+            if !web.is_empty() {
+                spans.retain(|s| {
+                    let i = web.partition_point(|url| url.1 <= s.0);
+                    web.get(i).is_none_or(|url| url.0 >= s.1)
+                });
+                spans.extend(web);
+                spans.sort_unstable_by_key(|s| s.0);
+            }
         }
         if spans != links.spans {
             self.dirty.fill(true);
@@ -237,11 +323,30 @@ extern "C" fn xst_directory_links(g: &mut Grid, cwd: *const c_char) {
 }
 #[unsafe(no_mangle)]
 extern "C" fn xst_directory_at(g: &Grid, row: u32, col: u32) -> *const c_char {
+    link_at(g, row, col, false)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn xst_web_at(g: &Grid, row: u32, col: u32) -> *const c_char {
+    link_at(g, row, col, true)
+}
+
+fn link_at(g: &Grid, row: u32, col: u32, web: bool) -> *const c_char {
     if row as usize >= g.rows.len() || col as usize >= g.cols {
         return std::ptr::null();
     }
     g.links
         .at(row as usize * g.cols + col as usize)
+        .filter(|link| {
+            let bytes = link.to_bytes();
+            let is_web = bytes
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"http://"))
+                || bytes
+                    .get(..8)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"https://"));
+            is_web == web
+        })
         .map_or(std::ptr::null(), CStr::as_ptr)
 }
 
@@ -278,6 +383,38 @@ extern "C" fn xst_directory_hover(g: &mut Grid, row: i32, col: i32) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn web_links_in_local_and_remote_output() {
+        for cwd in [None, Some(Path::new("/"))] {
+            let mut grid = Grid::new(19, 8);
+            grid.feed("文档 (\x1b[4mhttp://127.0.0.1:8000/docs?a=1&b=2#api\x1b[0m).\r\nHTTPS://example.org/a(b) 。".as_bytes());
+            grid.refresh_links(cwd);
+            assert_eq!(grid.links.spans.len(), 2);
+            assert_eq!(
+                grid.links.spans[0].2.to_bytes(),
+                b"http://127.0.0.1:8000/docs?a=1&b=2#api"
+            );
+            assert_eq!(
+                grid.links.spans[1].2.to_bytes(),
+                b"HTTPS://example.org/a(b)"
+            );
+            assert!(xst_web_at(&grid, 0, 5).is_null());
+            assert!(!xst_web_at(&grid, 1, 3).is_null());
+            assert!(xst_directory_at(&grid, 1, 3).is_null());
+            assert_eq!(grid.links.underline(6), Some(false));
+            assert!(xst_directory_hover(&mut grid, 1, 3));
+            assert_eq!(grid.links.underline(6), Some(true));
+        }
+        for bad in [
+            "file:///tmp",
+            "javascript:alert(1)",
+            "https:///path",
+            "http://",
+            "https://a@b",
+        ] {
+            assert!(web_target(bad).is_none());
+        }
+    }
     #[test]
     fn old_listing_keeps_its_directory_after_cd_scroll_and_reflow() {
         let root = std::env::temp_dir().join(format!("xst-cd-links-{}", std::process::id()));

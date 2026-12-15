@@ -2045,10 +2045,13 @@ static void updateDirectoryHover(HWND window, Workspace *ws, POINT point, bool c
             InvalidateRect(window,&n->bounds,FALSE);
     });
 }
-static const char *directoryAtPoint(Workspace *ws, Node *n, POINT pt) {
-    if (!n || !n->pane || n->pane->remote) return nullptr;
+static const char *linkAtPoint(Workspace *ws, Node *n, POINT pt, bool &web) {
+    if (!n || !n->pane) return nullptr;
     int x = pt.x - n->bounds.left - ws->pad, y = pt.y - n->contentTop;
-    return x >= 0 && y >= 0 ? xst_directory_at(n->pane->grid, y/ws->ch, x/ws->cw) : nullptr;
+    if (x < 0 || y < 0) return nullptr;
+    auto url = xst_web_at(n->pane->grid, y/ws->ch, x/ws->cw);
+    web = url != nullptr;
+    return web || n->pane->remote ? url : xst_directory_at(n->pane->grid, y/ws->ch, x/ws->cw);
 }
 static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_GETMINMAXINFO) {
@@ -2295,7 +2298,8 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));
             return TRUE;
         }
-        if ((GetKeyState(VK_CONTROL) & 0x8000) && directoryAtPoint(ws,hit,pt)) {
+        bool web = false;
+        if ((GetKeyState(VK_CONTROL) & 0x8000) && linkAtPoint(ws,hit,pt,web)) {
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
             return TRUE;
         }
@@ -2312,10 +2316,15 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (!n)
             break;
         SetFocus(w);
-        if (m == WM_LBUTTONDOWN && (wp & MK_CONTROL) && n->pane && !n->pane->remote) {
-            const char *link = directoryAtPoint(ws,n,{x,y});
+        if (m == WM_LBUTTONDOWN && (wp & MK_CONTROL) && n->pane) {
+            bool web = false;
+            const char *link = linkAtPoint(ws,n,{x,y},web);
             if (link) {
                 auto path = wide(link, static_cast<int>(strlen(link)));
+                if (web) {
+                    ShellExecuteW(w, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    return 0;
+                }
                 std::error_code ec;
                 if (std::filesystem::is_directory(path, ec)) {
                     ShellExecuteW(w, L"explore", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
