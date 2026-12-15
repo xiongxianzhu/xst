@@ -1254,6 +1254,7 @@ class Settings: NSWindowController {
         }
         self.popup("font.size", label: XText("字号（pt）", "Font size (pt)"), names: sizes, values: sizes)
         self.group(XText("窗口", "Window"))
+        self.switchRow(XText("关闭时粒子消散", "Dissolve on close"), key: "closeParticles")
         let slider = NSSlider(value: _config.values["opacity"] as? Double ?? 1, minValue: 0, maxValue: 1, target: nil, action: nil)
         slider.isContinuous = true
         slider.widthAnchor.constraint(equalToConstant: 200).isActive = true

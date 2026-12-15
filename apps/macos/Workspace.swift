@@ -797,7 +797,7 @@ class Workspace: NSView, NSMenuItemValidation {
                     NSImage.SymbolConfiguration(pointSize: 10, weight: NSFont.Weight.semibold))
                 b.addSubview(b.closeButton)
                 b.closeTab = { [weak workspace = self, weak owner = tab] in
-                    workspace?.requestClose(owner)
+                    workspace?.requestClose(owner, fromButton: true)
                 }
                 b.wantsLayer = true
                 b.rename = { [weak workspace = self] in
@@ -2057,12 +2057,13 @@ class Workspace: NSView, NSMenuItemValidation {
         let detail = XText("关闭可能会中断以下程序。", "Closing may interrupt these programs.")
             + "\n\n" + programs.joined(separator: "\n")
         let alert = GlassDialog(title, detail: detail)
+        alert.dissolvesOnDismiss = false
         alert.addButton(withTitle: XText("取消", "Cancel"))
         alert.addButton(withTitle: quitting ? XText("仍然退出", "Quit Anyway") : XText("仍然关闭", "Close Anyway"))
         alert.present(on: window) { completion($0 == .alertSecondButtonReturn) }
     }
 
-    private func requestClose(_ tab: SessionTab?, pane: Terminal? = nil) {
+    private func requestClose(_ tab: SessionTab?, pane: Terminal? = nil, fromButton: Bool = false) {
         guard let tab, _tabs.contains(tab) else { return }
         let programs = runningPrograms(in: pane.map { [$0] } ?? terminalLeaves(tab.root))
         func close() {
@@ -2071,6 +2072,9 @@ class Workspace: NSView, NSMenuItemValidation {
                 guard terminalLeaves(tab.root).contains(pane) else { return }
                 removePane(pane, fromTab: tab)
             } else {
+                if fromButton, let button = tab.button, _tabs.count > 1 {
+                    CloseDust.play(button, config: _config)
+                }
                 removeTab(tab)
             }
         }

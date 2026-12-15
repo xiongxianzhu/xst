@@ -1311,6 +1311,73 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             && NSEqualRanges(editor.selectedRange, NSMakeRange(0, editor.string.utf16.count)), "默认全选已有分屏标题")
     return editor
 }
+@MainActor func closeDustTest(_ cfg: Config) {
+    let win = XSTWindow(contentRect: NSMakeRect(0, 0, 740, 460), styleMask: [.titled, .closable],
+                        backing: .buffered, defer: false)
+    win.isReleasedWhenClosed = false
+    win.dialogConfig = cfg
+    let ws = Workspace(config: cfg, shell: "/bin/zsh")!
+    ws.wantsLayer = true
+    win.contentView = ws
+    win.center()
+    win.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    ws.newTab(nil)
+    defer { ws.stop(); win.close() }
+    let enabled = xMotionEnabled() && !ProcessInfo.processInfo.isLowPowerModeEnabled
+    func dust(_ window: NSWindow) -> [CALayer] {
+        window.contentView?.layer?.sublayers?.filter { $0.name == "xst.closeDust" } ?? []
+    }
+    func close(_ panel: DockPanel) {
+        let button = panel.subviews.compactMap { $0 as? NSButton }.first { $0.action == NSSelectorFromString("hidePanel") }!
+        button.performClick(nil)
+    }
+    ws.newTab(nil)
+    check(waitFor(4) { ws._tabs.count == 2 && ws.runningPrograms().isEmpty }, "两个标签已就绪")
+    ws._tabs[1].button.closeFromButton(nil)
+    check(ws._tabs.count == 1 && dust(win).count == (enabled ? 1 : 0), "标签立即关闭，减少动效时无粒子")
+    ws.toggleMonitor(nil)
+    let panel = ws.monitor!
+    pump(0.22)
+    close(panel)
+    check(ws.monitor == nil && panel.handle == nil, "关闭立即停止采集")
+    check(dust(win).count == (enabled ? 1 : 0), "面板粒子不叠加")
+    if enabled { check(panel.surface?.dissolving == true, "停靠面板保留玻璃") }
+    pump(0.75)
+    check(dust(win).isEmpty && panel.window == nil, "面板粒子自动回收")
+    ws.toggleOTP(nil)
+    let otp = ws.otpPanel!
+    otp.detach()
+    let floating = otp.floating!
+    pump(0.25)
+    close(otp)
+    check(ws.otpPanel == nil && (!floating.isVisible || floating.ignoresMouseEvents), "关闭浮层立即释放交互")
+    if enabled { check(otp.surface?.dissolving == true, "浮动面板保留玻璃") }
+    check(waitFor(1) { !floating.isVisible && dust(floating).isEmpty }, "浮层消散结束后回收")
+    let dialog = GlassDialog("关于 xst", detail: "版本 0.1", branded: true)
+    dialog.addButton(withTitle: "关闭")
+    dialog.present(on: win)
+    let dismiss = waitForSheetButton(win, "关闭")!
+    NSApp.sendAction(dismiss.action!, to: dismiss.target, from: dismiss)
+    if enabled {
+        check(dialog.sheetParent === win && dialog.animationBehavior == .none
+            && dialog.contentView?.layer?.mask is CAGradientLayer, "玻璃弹窗使用原位遮罩，不叠加原生滑出")
+    }
+    if enabled {
+        pump(0.24)
+        check(dialog.alphaValue == 1 && dust(win).first?.contents != nil, "玻璃仍然可见且只绘制已脱离的粒子")
+    }
+    check(waitFor(2) { win.attachedSheet == nil }, "粒子完成后释放弹窗")
+    check(waitFor(1) { dust(win).isEmpty }, "弹窗动画完成后无残留")
+    let previous = cfg.values["closeParticles"]
+    cfg.setValueAt(["closeParticles"], value: false)
+    ws.toggleMonitor(nil)
+    close(ws.monitor!)
+    check(ws.monitor == nil && dust(win).isEmpty, "关闭消散开关后不再创建动画图层")
+    cfg.setValueAt(["closeParticles"], value: previous)
+    NSLog("PASS 关闭动效与回收")
+}
+
 @MainActor func closeGuardTest(_ cfg: Config) {
     let win = XSTWindow(contentRect: NSMakeRect(0, 0, 560, 320), styleMask: [.titled, .closable],
                         backing: .buffered, defer: false)
@@ -3320,7 +3387,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
                     (cfg.values["commandCompletionAlert"] as? String == mode)
                         && alerts.selectedItem?.representedObject as? String == mode, "命令完成提醒设置保存并回显")
             }
-            for key in ["cursor.follow", "cursor.blink", "menuBarExtra", "confirmRunningPrograms"] {
+            for key in ["cursor.follow", "cursor.blink", "menuBarExtra", "confirmRunningPrograms", "closeParticles"] {
                 let control = controls.first { $0.identifier?.rawValue == key }
                 check(control is NSSwitch, key)
                 let toggle = control as! NSSwitch
@@ -3368,6 +3435,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             tabHoverTest(cfg)
             paneContextMenuTest()
             workspaceTest(cfg)
+            closeDustTest(cfg)
             closeGuardTest(cfg)
             webLinkTest(cfg)
             commandLoginTest(cfg)

@@ -12,6 +12,8 @@ final class ToolWindow: NSPanel {
 // One live material travels with the panel. It sits behind text and never participates in hit testing.
 final class ToolSurface: NSView {
     let material: NSView
+    var dissolving = false
+    override func hitTest(_ point: NSPoint) -> NSView? { dissolving ? nil : super.hitTest(point) }
     init(panel: DockPanel) {
         if #available(macOS 26, *) {
             let glass = NSGlassEffectView()
@@ -215,7 +217,24 @@ class DockPanel: NSView {
         timer?.invalidate()
         timer = nil
     }
-    @objc private func hidePanel() { owner?.hideTool(self) }
+    @objc private func hidePanel() {
+        guard let owner, floating?.dialog == nil else { return }
+        let last = floating?.contentView?.subviews.compactMap { $0 as? ToolSurface }.count == 1
+        if let surface, let layer = surface.layer,
+            CloseDust.play(self, config: config, glass: [layer], completion: { [self] in
+                surface.dissolving = false
+                stop()
+            })
+        {
+            surface.dissolving = true
+            layer.zPosition = 999
+            if last {
+                floating?.ignoresMouseEvents = true
+                floating?.hasShadow = false
+            }
+        }
+        owner.hideTool(self)
+    }
     @objc private func switchTool(_ sender: NSButton) {
         let otp = sender === codes
         if hasTabs && otp != isOTP { owner?.showTool(otp: otp) }
@@ -240,6 +259,7 @@ class DockPanel: NSView {
     func stop() {
         pause()
         preview?.removeFromSuperview()
+        if surface?.dissolving == true { return }
         surface?.removeFromSuperview()
         leaveWindow()
         removeFromSuperview()

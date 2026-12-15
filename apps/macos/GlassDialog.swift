@@ -76,6 +76,40 @@ final class GlassDialog: NSPanel {
     private(set) var wallpaperLayer: CALayer?
     private(set) var hostBlur: NSView?
     private weak var ownerWindow: XSTWindow?
+    var dissolvesOnDismiss = true
+    private weak var animationConfig: Config?
+    private func beginDissolve(completion: (() -> Void)? = nil) -> Bool {
+        guard dissolvesOnDismiss, animationConfig?.values["closeParticles"] as? Bool != false,
+            let root = contentView, let host = sheetParent ?? parent else { return false }
+        // Sample the foreground only. AppKit continues drawing the live glass.
+        let backdrop = surface.backdrop.layer
+        let hidden = backdrop?.isHidden ?? false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer {
+            backdrop?.isHidden = hidden
+            CATransaction.commit()
+        }
+        backdrop?.isHidden = true
+        let layers = [root.layer, sheetBacking?.layer, hostBlur?.layer].compactMap { $0 }
+        guard !layers.isEmpty else { return false }
+        // Fill the terminal's glass cutout progressively as the sheet retreats.
+        var restore: CALayer?
+        #if TERMINAL
+        if let blur = hostBlur, let tint = host.contentView as? WindowTint, let cutout = tint.ground.mask {
+            let fill = CALayer()
+            fill.frame = blur.frame
+            fill.cornerRadius = Self.radius
+            fill.backgroundColor = NSColor.white.cgColor
+            cutout.addSublayer(fill)
+            restore = fill
+        }
+        #endif
+        let started = CloseDust.play(root, config: animationConfig, host: host, glass: layers,
+                                     restore: restore, completion: completion)
+        if !started { restore?.removeFromSuperlayer() }
+        return started
+    }
     private var finishChild: ((NSApplication.ModalResponse) -> Void)?
     private static let radius: CGFloat = 24
     private static let blurRadius: CGFloat = 5
@@ -154,7 +188,7 @@ final class GlassDialog: NSPanel {
 
     @objc private func choose(_ sender: NSButton) {
         guard sender.isEnabled else { return }
-        dismiss(with: .init(rawValue: sender.tag))
+        dismiss(with: .init(rawValue: sender.tag), animated: true)
     }
     override func cancelOperation(_ sender: Any?) {
         dismiss(with: .cancel)
@@ -173,22 +207,40 @@ final class GlassDialog: NSPanel {
         }
     }
 
-    func dismiss(with response: NSApplication.ModalResponse) {
-        guard phase != .closing else {return}
+    func dismiss(with response: NSApplication.ModalResponse, animated: Bool = false) {
+        guard phase != .closing, finishChild != nil || sheetParent != nil else { return }
+        phase = .closing
+        if animated && beginDissolve(completion: { [weak self] in
+            self?.alphaValue = 0
+            self?.finishDismissal(response, dissolved: true)
+        }) {
+            ignoresMouseEvents = true
+            animationBehavior = .none
+        } else {
+            finishDismissal(response, dissolved: false)
+        }
+    }
+
+    private func finishDismissal(_ response: NSApplication.ModalResponse, dissolved: Bool) {
         if let finish = finishChild {
-            phase = .closing
             finishChild = nil
             finish(response)
             return
         }
-        guard let host = sheetParent else {return}
-        phase = .closing
+        guard let host = sheetParent else { return }
         removeHostBlur()
-        sheetBacking?.alphaValue = 1
-        transition { host.endSheet(self, returnCode: response) }
+        if dissolved {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                host.endSheet(self, returnCode: response)
+            }
+        } else {
+            sheetBacking?.alphaValue = 1
+            transition { host.endSheet(self, returnCode: response) }
+        }
     }
 
-    override func performClose(_ sender: Any?) { cancelOperation(sender) }
+    override func performClose(_ sender: Any?) { dismiss(with: .cancel, animated: true) }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.keyCode == 53, (firstResponder as? NSTextView)?.hasMarkedText() != true {
             cancelOperation(nil)
@@ -372,6 +424,7 @@ final class GlassDialog: NSPanel {
         #if TERMINAL
             if let tool = host as? ToolWindow { config = tool.dialogConfig }
         #endif
+        animationConfig = config
         let mode = (host?.effectiveAppearance ?? NSApp.effectiveAppearance).bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"
         let colors = config?.colors() ?? xThemePresets(mode)["Codex"] ?? [:]
         let margin: CGFloat = 24

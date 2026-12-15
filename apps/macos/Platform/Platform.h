@@ -1,5 +1,6 @@
 #pragma once
 #include <libproc.h>
+#include "Dissolve.h"
 enum { XSTPathCapacity = PROC_PIDPATHINFO_MAXSIZE };
 #include <readpassphrase.h>
 #include <util.h>
