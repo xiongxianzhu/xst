@@ -323,8 +323,7 @@ final class SFTPBrowser: NSWindowController {
     private let toolbar = NSStackView()
     private let empty = NSTextField(labelWithString: "")
     private let _table = FileTable()
-    // Optical centering for 14 pt PingFang paths, including the live field editor.
-    private let _path = XSTCapsuleField.field(withText: "", textOffsetY: 2)
+    private let _path = XSTCapsuleField.field(withText: "")
     private let _status = NSTextField(wrappingLabelWithString: "")
     private let _progress = NSProgressIndicator()
     private let _up = FileCommand()

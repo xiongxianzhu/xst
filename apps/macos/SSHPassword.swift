@@ -94,28 +94,6 @@ func sshAskPass(_ prompt: String) -> Int32 {
     }
 }
 
-@MainActor func secureField(_ input: NSRect, _ caption: String, delegate: NSTextFieldDelegate? = nil) -> (NSBox, NSSecureTextField) {
-    let well = NSBox(frame: input)
-    well.boxType = .custom
-    well.borderWidth = 0
-    well.titlePosition = .noTitle
-    well.cornerRadius = input.height / 2
-    well.contentViewMargins = NSZeroSize
-    well.fillColor = NSColor.labelColor.withAlphaComponent(0.09)
-    let secret = NSSecureTextField()
-    secret.isBordered = false
-    secret.isBezeled = false
-    secret.drawsBackground = false
-    secret.focusRingType = .none
-    secret.font = xInterfaceFont(13, NSFont.Weight.regular)
-    secret.delegate = delegate
-    secret.setAccessibilityLabel(caption)
-    let h: CGFloat = secret.intrinsicContentSize.height
-    secret.frame = NSMakeRect(10, (input.height - h) / 2, NSWidth(input) - 20, h)
-    well.contentView?.addSubview(secret)
-    return (well, secret)
-}
-
 // A manually started client has no saved account. Only answer the requesting SSH process.
 @MainActor func connectionAskPass(_ prompt: String) -> Int32 {
     let env = ProcessInfo.processInfo.environment

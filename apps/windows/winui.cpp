@@ -96,8 +96,7 @@ static void capsuleInput(C::Control const &control) {
     padding.Right=std::max(padding.Right,12.);
     if (control.try_as<C::TextBox>() || control.try_as<C::PasswordBox>()) {
         control.VerticalContentAlignment(X::VerticalAlignment::Center);
-        padding.Top=std::max(padding.Top,6.);
-        padding.Bottom=std::max(padding.Bottom,2.);
+        padding.Top = padding.Bottom = 4;
     }
     control.Padding(padding);
     control.SizeChanged([](auto const &sender,auto const &args) {

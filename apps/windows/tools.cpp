@@ -438,6 +438,8 @@ class SideTool final : public ToolPanel {
             children.Append(label(name));
             C::TextBox box;
             box.Text(value);
+            box.VerticalContentAlignment(X::VerticalAlignment::Center);
+            box.Padding({12, 4, 12, 4});
             box.BorderThickness({});
             box.CornerRadius({16, 16, 16, 16});
             X::Automation::AutomationProperties::SetName(box, name);
@@ -463,6 +465,8 @@ class SideTool final : public ToolPanel {
         children.Append(label(L"密钥"));
         C::PasswordBox secret;
         secret.PlaceholderText(old ? L"留空保留密钥" : L"Base32 密钥");
+        secret.VerticalContentAlignment(X::VerticalAlignment::Center);
+        secret.Padding({12, 4, 12, 4});
         secret.BorderThickness({});
         secret.CornerRadius({16, 16, 16, 16});
         X::Automation::AutomationProperties::SetName(secret, L"密钥");

@@ -600,31 +600,18 @@ final class OTPPanel: DockPanel, NSTextFieldDelegate {
             _ = row(title, i, picker)
             return picker
         }
-        let name = XSTCapsuleField.field(withText: account?.name ?? "", textOffsetY: 0.5, editorOffsetY: 0)
+        let name = XSTCapsuleField.field(withText: account?.name ?? "")
         _ = row(XText("账号名称", "Account"), 0, name)
-        let key = NSSecureTextField()
-        key.isBordered = false
-        key.isBezeled = false
-        key.focusRingType = .none
-        key.drawsBackground = false
+        let secretLabel = XText("密钥", "Secret")
+        let (well, key) = secureField(NSMakeRect(0, 0, 256, settingsFieldHeight), secretLabel)
         key.placeholderString =
             account == nil ? XText("Base32 密钥", "Base32 secret") : XText("留空保留密钥", "Leave blank to keep")
-        key.setAccessibilityLabel(XText("密钥", "Secret"))
-        let well = NSBox()
-        well.boxType = .custom
-        well.titlePosition = .noTitle
-        well.borderWidth = 0
-        well.contentViewMargins = .zero
-        well.cornerRadius = 16
-        _ = row(XText("密钥", "Secret"), 1, well)
-        let keyHeight = key.intrinsicContentSize.height
-        key.frame = NSMakeRect(10, (well.bounds.height - keyHeight) / 2, well.bounds.width - 20, keyHeight)
-        well.contentView?.addSubview(key)
+        _ = row(secretLabel, 1, well)
         let kind = choice(XText("类型", "Type"), 2, ["TOTP", "HOTP"], account?.counter == nil ? "TOTP" : "HOTP")
         let algorithm = choice(XText("算法", "Algorithm"), 3, ["SHA1", "SHA256", "SHA512"], account?.algorithm ?? "SHA1")
         let digits = choice(XText("位数", "Digits"), 4, ["6", "7", "8"], String(account?.digits ?? 6))
         let period = XSTCapsuleField.field(
-            withText: String(account?.counter ?? account?.period ?? 30), textOffsetY: 0.5, editorOffsetY: 0)
+            withText: String(account?.counter ?? account?.period ?? 30))
         let caption = row("", 5, period)
         let message = NSTextField(wrappingLabelWithString: "")
         message.textColor = .systemRed

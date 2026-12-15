@@ -3,18 +3,29 @@ import AppKit
 let settingsFieldHeight: CGFloat = 32
 
 private final class CapsuleFieldCell: NSTextFieldCell {
-    var textOffsetY: CGFloat = 0
-    var editorOffsetY: CGFloat?
     private var positioningEditor = false
     private func textFrame(_ rect: NSRect) -> NSRect {
         let height = min(rect.height, super.cellSize.height)
-        let offset = positioningEditor ? editorOffsetY ?? textOffsetY : textOffsetY
         return NSRect(
-            x: rect.minX + 8, y: floor(rect.midY - height / 2) + offset, width: max(0, rect.width - 16),
+            x: rect.minX + 8, y: rect.midY - height / 2, width: max(0, rect.width - 16),
             height: height)
     }
     override func drawingRect(forBounds rect: NSRect) -> NSRect {
         super.drawingRect(forBounds: positioningEditor ? rect : textFrame(rect))
+    }
+    override func drawInterior(withFrame frame: NSRect, in view: NSView) {
+        guard !stringValue.isEmpty, let font, let field = view as? NSTextField, field.currentEditor() == nil else {
+            super.drawInterior(withFrame: frame, in: view)
+            return
+        }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = alignment
+        paragraph.lineBreakMode = .byTruncatingTail
+        // AppKit's tall cell renderer uses a different baseline from its field editor.
+        // Draw a single line in the same text container, including the editor's horizontal padding.
+        (stringValue as NSString).draw(in: textFrame(frame).insetBy(dx: 2, dy: 0), withAttributes: [
+            .font: font, .foregroundColor: textColor ?? .labelColor, .paragraphStyle: paragraph,
+        ])
     }
     override func select(
         withFrame frame: NSRect, in view: NSView, editor: NSText, delegate: Any?, start: Int, length: Int
@@ -49,10 +60,8 @@ final class XSTCapsuleField: NSTextField {
         get { CapsuleFieldCell.self }
         set { super.cellClass = newValue }
     }
-    static func field(withText text: String, textOffsetY: CGFloat = 0, editorOffsetY: CGFloat? = nil) -> XSTCapsuleField {
+    static func field(withText text: String) -> XSTCapsuleField {
         let field = XSTCapsuleField(frame: .zero)
-        (field.cell as? CapsuleFieldCell)?.textOffsetY = textOffsetY
-        (field.cell as? CapsuleFieldCell)?.editorOffsetY = editorOffsetY
         field.isEditable = true
         field.isSelectable = true
         field.usesSingleLineMode = true
@@ -85,6 +94,28 @@ final class XSTCapsuleField: NSTextField {
         super.draw(dirtyRect)
     }
 }
+@MainActor func secureField(_ input: NSRect, _ caption: String, delegate: NSTextFieldDelegate? = nil) -> (NSBox, NSSecureTextField) {
+    let well = NSBox(frame: input)
+    well.boxType = .custom
+    well.borderWidth = 0
+    well.titlePosition = .noTitle
+    well.cornerRadius = input.height / 2
+    well.contentViewMargins = NSZeroSize
+    well.fillColor = NSColor.labelColor.withAlphaComponent(0.09)
+    let secret = NSSecureTextField()
+    secret.isBordered = false
+    secret.isBezeled = false
+    secret.drawsBackground = false
+    secret.focusRingType = .none
+    secret.font = xInterfaceFont(13, NSFont.Weight.regular)
+    secret.delegate = delegate
+    secret.setAccessibilityLabel(caption)
+    let h: CGFloat = secret.intrinsicContentSize.height
+    secret.frame = NSMakeRect(10, (input.height - h) / 2, NSWidth(input) - 20, h)
+    well.contentView?.addSubview(secret)
+    return (well, secret)
+}
+
 final class CapsuleSearchField: NSSearchField {
     weak var well: NSBox?
     override func becomeFirstResponder() -> Bool {

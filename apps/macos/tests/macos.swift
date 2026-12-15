@@ -223,7 +223,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             check(rest == buttonSnapshot(button), "移开后清除导航背景")
         }
         let textRect = path.cell!.drawingRect(forBounds: path.bounds)
-        check(abs(textRect.midY - path.bounds.midY - 2) <= 0.5, "路径字形在胶囊内视觉居中")
+        check(abs(textRect.midY - path.bounds.midY) <= 0.5, "路径字形在胶囊内视觉居中")
         check(window.makeFirstResponder(path) && path.currentEditor() != nil, "键盘进入路径输入框")
         if let editor = path.currentEditor() as? NSTextView {
             let editorRect = path.convert(editor.bounds, from: editor)
@@ -1636,9 +1636,13 @@ let intelUpdateHash = String(repeating: "b", count: 64)
         check(
             key.frame.height == key.intrinsicContentSize.height && abs(key.frame.midY - well.bounds.midY) <= 0.5,
             "密钥按原生单行高度垂直居中")
-        for input in fields {
+        for input in fields.reversed() {
             let line = input.cell!.drawingRect(forBounds: input.bounds)
             check(abs(line.midY - input.bounds.midY) <= 0.5, "账号和周期使用居中的单行文字区域")
+            check(editor.makeFirstResponder(input), "表单允许切换焦点")
+            let active = input.currentEditor()!
+            let editing = input.convert(active.bounds, from: active)
+            check(abs(editing.midY - line.midY) <= 0.5, "聚焦前后文字中线一致")
         }
         check(
             waitFor(2) { editor.isVisible && editor.firstResponder is NSTextView && field.currentEditor() != nil },
