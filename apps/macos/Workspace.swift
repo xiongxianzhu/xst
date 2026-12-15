@@ -797,7 +797,7 @@ class Workspace: NSView, NSMenuItemValidation {
                     NSImage.SymbolConfiguration(pointSize: 10, weight: NSFont.Weight.semibold))
                 b.addSubview(b.closeButton)
                 b.closeTab = { [weak workspace = self, weak owner = tab] in
-                    workspace?.removeTab(owner)
+                    workspace?.requestClose(owner)
                 }
                 b.wantsLayer = true
                 b.rename = { [weak workspace = self] in
@@ -1409,7 +1409,7 @@ class Workspace: NSView, NSMenuItemValidation {
     @objc func closeContextPane(_ item: NSMenuItem!) {
         let pane = item.representedObject as? Terminal
         if self.containsCurrentPane(pane) {
-            self.removePane(pane, fromTab: _current)
+            requestClose(_current, pane: pane)
         }
     }
     @objc func connectContextPane(_ item: NSMenuItem!) {
@@ -2028,6 +2028,57 @@ class Workspace: NSView, NSMenuItemValidation {
         pane.session.stop()
         reclaimClosedSessions()
     }
+    func runningPrograms(in panes: [Terminal]? = nil) -> [String] {
+        guard _config.values["confirmRunningPrograms"] as? Bool != false else { return [] }
+        var programs = [String]()
+        for leaf in panes ?? _tabs.flatMap({ terminalLeaves($0.root) }) {
+            var current: Terminal? = leaf
+            while let pane = current {
+                let session = pane.session
+                let names = session.runningPrograms
+                if !names.isEmpty {
+                    let directory = session.workingDirectory.map { ($0 as NSString).lastPathComponent } ?? ""
+                    for name in names {
+                        let context = name == "ssh" ? pane.commandLogin?.destination : pane.paneTitle ?? directory
+                        programs.append(session.remoteHost == nil && context?.isEmpty == false
+                            ? name + " · " + (context ?? "") : name)
+                    }
+                }
+                current = _paneReturns?.object(forKey: pane)?.previous
+            }
+        }
+        return programs
+    }
+
+    static func confirmClose(_ programs: [String], on window: NSWindow, quitting: Bool = false,
+                             completion: @escaping (Bool) -> Void) {
+        guard window.attachedSheet == nil else { completion(false); return }
+        let title = quitting ? XText("确定退出 xst 吗？", "Quit xst?") : XText("确定关闭终端吗？", "Close terminal?")
+        let detail = XText("关闭可能会中断以下程序。", "Closing may interrupt these programs.")
+            + "\n\n" + programs.joined(separator: "\n")
+        let alert = GlassDialog(title, detail: detail)
+        alert.addButton(withTitle: XText("取消", "Cancel"))
+        alert.addButton(withTitle: quitting ? XText("仍然退出", "Quit Anyway") : XText("仍然关闭", "Close Anyway"))
+        alert.present(on: window) { completion($0 == .alertSecondButtonReturn) }
+    }
+
+    private func requestClose(_ tab: SessionTab?, pane: Terminal? = nil) {
+        guard let tab, _tabs.contains(tab) else { return }
+        let programs = runningPrograms(in: pane.map { [$0] } ?? terminalLeaves(tab.root))
+        func close() {
+            guard _tabs.contains(tab) else { return }
+            if let pane {
+                guard terminalLeaves(tab.root).contains(pane) else { return }
+                removePane(pane, fromTab: tab)
+            } else {
+                removeTab(tab)
+            }
+        }
+        guard !programs.isEmpty else { return close() }
+        guard let window else { return }
+        Self.confirmClose(programs, on: window) { if $0 { close() } }
+    }
+
     func removeTab(_ tab: SessionTab!) {
         if tab == _editingTab {
             self.finishRename(false)
@@ -2091,10 +2142,10 @@ class Workspace: NSView, NSMenuItemValidation {
         window?.makeFirstResponder(target)
     }
     @objc func closePane(_ sender: AnyObject!) {
-        self.removePane(_current.active, fromTab: _current)
+        requestClose(_current, pane: _current?.active)
     }
     @objc func closeTab(_ sender: AnyObject!) {
-        self.removeTab(_current)
+        requestClose(_current)
     }
     func applyConfig() {
         for panel in tools { panel.apply(_config) }

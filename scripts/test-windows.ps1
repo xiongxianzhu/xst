@@ -266,7 +266,15 @@ try {
     # MenuAbout, MenuCheckUpdate and QuitApp. Never accept an installation or quit.
     Test-AppPanel 305 '关于 xst' 'GitHub' 27
     Test-AppPanel 308 '检查更新' '关闭' 27
+    # A waiting child keeps the shell busy. Esc and Return must both leave it running.
+    $null=Record-Shell 'before-close-confirm'
+    $busyMarker=Join-Path $runDir 'waiting-child'
+    Send-Command ('cmd.exe /d /c ''echo ready >"{0}" & pause''' -f $busyMarker.Replace("'","''"))
+    for ($i=0;$i -lt 100 -and !(Test-Path -LiteralPath $busyMarker);$i++) { Start-Sleep -Milliseconds 50 }
+    if (!(Test-Path -LiteralPath $busyMarker)) { throw '未启动关闭提醒测试任务' }
     foreach ($key in 27,13) { Test-AppPanel 135 '退出 xst？' '取消' $key }
+    Send-Command ' '
+    $null=Record-Shell 'after-close-confirm'
     function Wait-TrayIcon([bool]$expected) {
         for ($i=0;$i -lt 50;$i++) {
             $hostWindow=[XstTestWindow]::Find($app.Id,'xst-tray')

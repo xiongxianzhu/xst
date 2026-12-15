@@ -144,6 +144,25 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         return window
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard let window = sender as? TerminalWindow, let workspace = window.workspace else { return true }
+        let programs = workspace.runningPrograms()
+        guard !programs.isEmpty else { return true }
+        Workspace.confirmClose(programs, on: window) { [weak window] confirmed in
+            if confirmed { window?.close() }
+        }
+        return false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !updates.restarting else { return .terminateNow }
+        let programs = windows.flatMap { $0.workspace?.runningPrograms() ?? [] }
+        guard !programs.isEmpty, let host = activateTerminalWindow() else { return .terminateNow }
+        guard host.attachedSheet == nil else { return .terminateCancel }
+        Workspace.confirmClose(programs, on: host, quitting: true) { sender.reply(toApplicationShouldTerminate: $0) }
+        return .terminateLater
+    }
+
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? TerminalWindow else { return }
         window.workspace?.stop()

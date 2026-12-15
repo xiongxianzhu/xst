@@ -3274,6 +3274,7 @@ class GlassSettings final : public SettingsView {
             add(L"深色 ANSI 调色板", L"深色 ANSI 调色板", [&](auto) { palette(L"dark-ansi"); });
             add(L"浅色 ANSI 调色板", L"浅色 ANSI 调色板", [&](auto) { palette(L"light-ansi"); });
         } else if (section == 2) {
+            add(L"会话", L"关闭时提醒正在运行的程序", [&](auto label) { toggle(label, L"confirm-running"); });
             add(L"会话", L"命令完成提醒", [&](auto label) {
                 choices(label, L"completion", {L"静音提醒", L"提醒并播放声音", L"关闭"}, {L"silent", L"sound", L"off"});
             });

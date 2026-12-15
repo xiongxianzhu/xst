@@ -1423,6 +1423,8 @@ class Settings: NSWindowController {
         self.popup(
             "language", label: XText("界面语言", "Language"), names: ["简体中文", "English"], values: ["zh-Hans", "en"])
         self.switchRow(XText("显示菜单栏图标", "Show menu bar icon"), key: "menuBarExtra")
+        self.switchRow(
+            XText("关闭时提醒正在运行的程序", "Warn before closing running programs"), key: "confirmRunningPrograms")
         let completion = self.popup(
             "commandCompletionAlert", label: XText("命令完成提醒", "Command alerts"),
             names: [XText("关闭", "Off"), XText("仅视觉提醒", "Visual only"), XText("视觉提醒和系统声音", "Visual and system sound")],

@@ -35,6 +35,7 @@ protocol DownloadProgress: AnyObject {
 }
 extension URLSessionDownloadTask: DownloadProgress {}
 @MainActor class Updates: NSObject {
+    private(set) var restarting = false
     var availabilityChanged: (() -> Void)?
     private var _busy: Bool = false
     private var _manual: Bool = false
@@ -370,6 +371,7 @@ extension URLSessionDownloadTask: DownloadProgress {}
             consent.closeFile()
             updates._consent = nil
             if sent == 1 {
+                updates.restarting = true
                 NSApp.terminate(nil)
             } else {
                 updates.transferFailed(updates.releasePageForTag(updates._transferTag ?? ""))

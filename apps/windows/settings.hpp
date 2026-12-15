@@ -84,6 +84,7 @@ inline std::vector<Option> options() {
                                  {L"image-strength", L"图片强度", L"10"},
                                  {L"cursor-color", L"光标颜色", L"#CBA6F7"},
                                  {L"cursor-accent", L"跟随强调色", L"true"},
+                                 {L"confirm-running", L"关闭时提醒正在运行的程序", L"true", OptionGroup::Terminal},
                                  {L"completion", L"命令完成提醒", L"silent", OptionGroup::Terminal},
                                  {L"cursor-blink", L"光标闪烁", L"true"},
                                  {L"cursor", L"光标（bar / underline / block）", L"bar"},

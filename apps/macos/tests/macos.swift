@@ -1172,6 +1172,9 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             return (remote.session.ended == nil)
         } && win.firstResponder == nested, "被覆盖的 SSH 退出时不会抢占仍在使用的终端")
     menuAction(paneMenu(nested), "关闭当前终端")
+    check(nested.window === win, "关闭 SSH 前保留原会话")
+    waitForSheetButton(win, "仍然关闭")?.performClick(nil)
+    check(waitFor(3) { nested.window == nil }, "确认后关闭 SSH")
     check(
         (original.session.workingDirectory == nil) && (nested.session.workingDirectory == nil)
             && win.firstResponder == other, "关闭整块面板释放覆盖中的 SSH 及原始 PTY")
@@ -1308,6 +1311,46 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             && NSEqualRanges(editor.selectedRange, NSMakeRange(0, editor.string.utf16.count)), "默认全选已有分屏标题")
     return editor
 }
+@MainActor func closeGuardTest(_ cfg: Config) {
+    let win = XSTWindow(contentRect: NSMakeRect(0, 0, 560, 320), styleMask: [.titled, .closable],
+                        backing: .buffered, defer: false)
+    win.isReleasedWhenClosed = false
+    win.dialogConfig = cfg
+    let ws = Workspace(config: cfg, shell: "/bin/zsh")!
+    win.contentView = ws
+    win.center()
+    win.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    ws.newTab(nil)
+    defer { ws.stop(); win.close() }
+    let pane = win.firstResponder as! Terminal
+    check(waitFor(5) { firstPaintedRow(pane) != nil && ws.runningPrograms().isEmpty }, "空闲 shell 不提示")
+    pane.session.send(Data(" /bin/sleep 60\r".utf8))
+    check(waitFor(4) { ws.runningPrograms().contains { $0.hasPrefix("sleep") } }, "识别前台任务")
+    ws.splitRight(nil)
+    let other = win.firstResponder as! Terminal
+    check(waitFor(5) { firstPaintedRow(other) != nil && other.session.runningPrograms.isEmpty }, "新分屏空闲")
+    ws.closePane(nil)
+    check(other.window == nil && win.attachedSheet == nil, "只关闭空闲分屏不受其他任务影响")
+    check(cfg.values["confirmRunningPrograms"] as? Bool == true, "关闭提醒默认开启")
+    cfg.setValueAt(["confirmRunningPrograms"], value: false)
+    check(ws.runningPrograms().isEmpty && !pane.session.runningPrograms.isEmpty, "关闭提醒不影响任务")
+    cfg.setValueAt(["confirmRunningPrograms"], value: true)
+    ws.closeTab(nil)
+    let cancel = waitForSheetButton(win, "取消")!
+    check(cancel.keyEquivalent == "\r", "回车默认取消关闭")
+    cancel.performClick(nil)
+    check(waitFor(3) { win.attachedSheet == nil && !ws.runningPrograms().isEmpty }, "取消保留进程")
+    pane.session.send(Data([3]))
+    check(waitFor(4) { ws.runningPrograms().isEmpty }, "前台程序退出后恢复空闲")
+    pane.session.send(Data(" /bin/sleep 60 & /bin/sleep 61\r".utf8))
+    check(waitFor(4) { ws.runningPrograms().filter { $0.hasPrefix("sleep") }.count == 2 }, "汇总前后台任务")
+    ws.closePane(nil)
+    waitForSheetButton(win, "仍然关闭")?.performClick(nil)
+    check(waitFor(3) { ws._tabs.isEmpty }, "确认后关闭目标")
+    NSLog("PASS 空闲分屏、运行程序、取消和确认关闭")
+}
+
 @MainActor func webLinkTest(_ cfg: Config) {
     final class LinkWindow: XSTWindow {
         var pointer = NSPoint.zero
@@ -3273,7 +3316,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
                     (cfg.values["commandCompletionAlert"] as? String == mode)
                         && alerts.selectedItem?.representedObject as? String == mode, "命令完成提醒设置保存并回显")
             }
-            for key in ["cursor.follow", "cursor.blink", "menuBarExtra"] {
+            for key in ["cursor.follow", "cursor.blink", "menuBarExtra", "confirmRunningPrograms"] {
                 let control = controls.first { $0.identifier?.rawValue == key }
                 check(control is NSSwitch, key)
                 let toggle = control as! NSSwitch
@@ -3321,6 +3364,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             tabHoverTest(cfg)
             paneContextMenuTest()
             workspaceTest(cfg)
+            closeGuardTest(cfg)
             webLinkTest(cfg)
             commandLoginTest(cfg)
             toolPanelsTest(cfg)

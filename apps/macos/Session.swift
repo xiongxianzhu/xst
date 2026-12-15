@@ -185,6 +185,28 @@ final class CommandLogin: @unchecked Sendable {
         return (data, eof)
     }
 
+    // Inspect only this PTY at close time. Never put command arguments in a dialog.
+    var runningPrograms: [String] {
+        guard pid > 0, master >= 0 else { return [] }
+        if let remoteHost { return ["ssh · " + (remoteHost["name"] as? String ?? sshDestination(remoteHost))] }
+        let group = tcgetpgrp(master)
+        var children = [pid_t](repeating: 0, count: 64)
+        let bytes = Int32(children.count * MemoryLayout<pid_t>.stride)
+        _ = proc_listchildpids(pid, &children, bytes)
+        var groups = Set<pid_t>()
+        var names = [String]()
+        for child in [group] + children where child > 0 {
+            let job = getpgid(child)
+            guard job > 0, job != pid, getsid(child) == pid, !groups.contains(job) else { continue }
+            var buffer = [CChar](repeating: 0, count: 256)
+            guard proc_name(child, &buffer, UInt32(buffer.count)) > 0 else { continue }
+            let name = buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+            groups.insert(job)
+            names.append(name)
+        }
+        return names
+    }
+
     var foregroundSSH: pid_t {
         let group = master >= 0 ? tcgetpgrp(master) : -1
         var name = [CChar](repeating: 0, count: 64)

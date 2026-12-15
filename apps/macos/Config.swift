@@ -24,6 +24,7 @@ private func defaults() -> Profile {
     return [
         "language": "zh-Hans",
         "menuBarExtra": false,
+        "confirmRunningPrograms": true,
         "commandCompletionAlert": "visual",
         "shortcuts": [String: Any](),
         "shell": "",
@@ -177,6 +178,7 @@ func groupedHosts(_ profiles: [Profile]) -> [(String, [Profile])] {
 
 @MainActor private func validate(_ v: Profile) -> String? {
     for key in ["dark", "light", "font", "cursor"] where !(v[key] is Profile) { return key }
+    if let value = v["confirmRunningPrograms"], !boolean(value) { return "confirmRunningPrograms" }
     if let value = v["menuBarExtra"], !boolean(value) { return "menuBarExtra" }
     for (key, choices) in [
         ("commandCompletionAlert", ["off", "visual", "sound"]), ("language", ["zh-Hans", "en"]),
@@ -271,7 +273,7 @@ func groupedHosts(_ profiles: [Profile]) -> [(String, [Profile])] {
                 changed?()
                 return
             }
-            for key in ["language", "commandCompletionAlert", "appIcon"] where next[key] == nil {
+            for key in ["language", "commandCompletionAlert", "appIcon", "confirmRunningPrograms"] where next[key] == nil {
                 next[key] = defaults()[key]
             }
             errorMessage = validate(next)

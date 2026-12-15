@@ -110,6 +110,41 @@ class Session {
         changed.notify_all();
         return !eof && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
     }
+    // Query only the job owned by this ConPTY, and only on an explicit close.
+    std::wstring runningPrograms(const std::wstring &remote) const {
+        if (!job || !process || WaitForSingleObject(process, 0) != WAIT_TIMEOUT) return {};
+        if (!remote.empty()) return remote;
+        std::vector<ULONG_PTR> storage(32);
+        auto list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>(storage.data());
+        while (!QueryInformationJobObject(job, JobObjectBasicProcessIdList, list,
+                                           static_cast<DWORD>(storage.size() * sizeof(ULONG_PTR)), nullptr)) {
+            if (GetLastError() != ERROR_MORE_DATA || storage.size() >= 65536) return L"终端任务";
+            storage.resize(storage.size() * 2);
+            list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>(storage.data());
+        }
+        std::wstring names;
+        for (DWORD i = 0; i < list->NumberOfProcessIdsInList; ++i) {
+            DWORD id = static_cast<DWORD>(list->ProcessIdList[i]);
+            if (id == GetProcessId(process)) continue;
+            HANDLE child = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, id);
+            if (!child) continue;
+            wchar_t path[1024];
+            DWORD length = 1024;
+            BOOL member = FALSE;
+            bool ok = IsProcessInJob(child, job, &member) && member &&
+                      QueryFullProcessImageNameW(child, 0, path, &length);
+            CloseHandle(child);
+            if (!ok && !member) continue;
+            if (!names.empty()) names += L", ";
+            if (!ok) {
+                names += L"PID " + std::to_wstring(id);
+                continue;
+            }
+            auto slash = wcsrchr(path, L'\\');
+            names += slash ? slash + 1 : path;
+        }
+        return names;
+    }
     void resize(COORD size) {
         if (console)
             ResizePseudoConsole(console, size);

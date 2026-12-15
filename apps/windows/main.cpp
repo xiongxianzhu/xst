@@ -235,6 +235,8 @@ struct Node {
     double ratio = .5;
 };
 struct Page {
+    static inline uint64_t nextId = 0;
+    uint64_t id = ++nextId;
     std::unique_ptr<Node> root;
     Pane *active = nullptr;
     bool completed = false;
@@ -1006,6 +1008,48 @@ struct Workspace {
         }
         activate(index);
     }
+    std::wstring runningPrograms(Node *root = nullptr) {
+        if (config.at(L"confirm-running") == L"false") return {};
+        std::wstring programs;
+        auto append = [&](Pane &p) {
+            auto names = p.session.runningPrograms(p.remote ? (p.interactiveSftp ? L"sftp · " : L"ssh · ") + p.remote->name : L"");
+            if (!names.empty()) programs += L"\n" + names;
+        };
+        auto collect = [&](Node *n) {
+            append(*n->pane);
+            for (auto &under : n->underneath) append(*under);
+        };
+        if (root) visit(root, collect);
+        else for (auto &tab : pages) visit(tab.root.get(), collect);
+        return programs;
+    }
+    bool warnClose(const std::wstring &programs, std::function<void()> close) {
+        if (programs.empty()) return false;
+        auto detail = L"关闭可能会中断以下程序。\n" + programs;
+        confirmAppAction(hwnd, L"确定关闭终端吗？", detail.c_str(), L"仍然关闭",
+            [close](bool accepted) { if (accepted) close(); });
+        return true;
+    }
+    void requestClose(size_t i, Pane *pane = nullptr) {
+        if (i >= pages.size()) return;
+        auto &tab = pages[i];
+        auto root = pane ? find(tab.root, pane)->get() : tab.root.get();
+        auto close = [window = hwnd, tabId = tab.id, paneId = pane ? pane->id : 0] {
+            auto ws = reinterpret_cast<Workspace *>(GetWindowLongPtrW(window, GWLP_USERDATA));
+            if (!ws) return;
+            // A shell can exit or a tab can move while the confirmation is open.
+            for (size_t j = 0; j < ws->pages.size(); ++j) {
+                auto &target = ws->pages[j];
+                if (target.id != tabId) continue;
+                if (!paneId) return ws->removeTab(j);
+                Pane *match = nullptr;
+                visit(target.root.get(), [&](Node *n) { if (n->pane->id == paneId) match = n->pane.get(); });
+                if (match) ws->closePane(j, match);
+                return;
+            }
+        };
+        if (!warnClose(runningPrograms(root), close)) close();
+    }
     void removeTab(size_t i) {
         if (i >= pages.size())
             return;
@@ -1536,7 +1580,7 @@ struct Workspace {
             split(id == Horizontal || id == SplitLeft, id == SplitLeft || id == SplitUp);
             break;
         case Close:
-            closePane(index, &p);
+            requestClose(index, &p);
             break;
         case Next:
             activate((index + 1) % pages.size());
@@ -1953,11 +1997,28 @@ void closeTerminalWindows() {
         return TRUE;
     },0);
 }
+static void requestQuit(HWND owner) {
+    std::wstring programs;
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND w, LPARAM data) -> BOOL {
+        wchar_t cls[32]{};
+        GetClassNameW(w, cls, 32);
+        if (!wcscmp(cls, L"xst-terminal")) {
+            auto ws = reinterpret_cast<Workspace *>(GetWindowLongPtrW(w, GWLP_USERDATA));
+            if (ws) *reinterpret_cast<std::wstring *>(data) += ws->runningPrograms();
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&programs));
+    if (programs.empty()) return closeTerminalWindows();
+    if (!IsWindowVisible(owner)) restoreTerminals();
+    auto detail = L"退出可能会中断以下程序。\n" + programs;
+    confirmAppAction(owner, L"退出 xst？", detail.c_str(), L"仍然退出",
+        [](bool accepted) { if (accepted) closeTerminalWindows(); });
+}
 static LRESULT CALLBACK trayProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     static const UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     if (m==RestoreTrayGroup) { restoreTerminals(); return 0; }
     if (m==QuitTrayGroup) {
-        closeTerminalWindows();
+        if (auto target = trayTerminal()) requestQuit(target);
         return 0;
     }
     if (m==WM_TIMER && wp==1 && !ownsTrayIcon) {
@@ -2143,7 +2204,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 ws->tabText(i);
                 ws->layout();
             };
-            ws->toolbar->closeTab = [ws](size_t i) { ws->removeTab(i); };
+            ws->toolbar->closeTab = [ws](size_t i) { ws->requestClose(i); };
         } catch (...) {
             return -1;
         }
@@ -2213,11 +2274,10 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (!lp) {
             switch (LOWORD(wp)) {
             case MenuCloseWindow: PostMessageW(w, WM_CLOSE, 0, 0); return 0;
-            case 100+CloseTab: ws->removeTab(ws->index); return 0;
+            case 100+CloseTab: ws->requestClose(ws->index); return 0;
             case 100+MinimizeWindow: ShowWindow(w, SW_MINIMIZE); return 0;
             case 100+QuitApp:
-                confirmAppAction(w,L"退出 xst？",L"本次运行的所有窗口和终端会话都将关闭。",L"退出",
-                    [](bool accepted){ if (accepted) closeTerminalWindows(); });
+                requestQuit(w);
                 return 0;
             case 100+NextMatch:
             case 100+PreviousMatch:
@@ -2532,6 +2592,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             if (!hideTerminal(w)) showAppError(w,L"xst",L"无法创建托盘图标，终端仍保持打开。");
             return 0;
         }
+        if (!wp && ws->warnClose(ws->runningPrograms(), [w] { PostMessageW(w, WM_CLOSE, 1, 0); })) return 0;
         break;
     case WM_DESTROY:
         ws->tools.clear();
