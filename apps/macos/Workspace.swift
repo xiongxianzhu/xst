@@ -308,6 +308,16 @@ class TabButton: NSButton {
         }
     }
 }
+private func tabPath(_ path: String) -> String {
+    let home = NSHomeDirectory()
+    if path == home { return "~" }
+    let local = path.hasPrefix(home + "/")
+    let parts = path.dropFirst(local ? home.count : 0).split(separator: "/")
+    guard let last = parts.last else { return "/" }
+    let parents = parts.dropLast().map { $0.prefix($0.first == "." ? 2 : 1) + "/" }.joined()
+    return (local ? "~/" : "/") + parents + last
+}
+
 @MainActor class SessionTab: NSObject {
     var directory: String?, directoryLabel: String?
     var name: String!
@@ -784,7 +794,6 @@ class Workspace: NSView, NSMenuItemValidation {
                 b.titleView.drawsBackground = false
                 b.titleView.focusRingType = .none
                 b.titleView.usesSingleLineMode = true
-                b.titleView.lineBreakMode = NSLineBreakMode.byTruncatingTail
                 b.titleView.setAccessibilityLabel(XText("标签标题", "Tab title"))
                 b.addSubview(b.titleView)
                 b.closeButton = CircularIconButton(
@@ -813,6 +822,7 @@ class Workspace: NSView, NSMenuItemValidation {
                 _buttons.addSubview(b.fill, positioned: .above, relativeTo: _selectedGlass)
                 _buttons.addSubview(b)
             }
+            b.titleView.lineBreakMode = tab.renamed ? .byTruncatingTail : .byTruncatingMiddle
             b.title = tab.name
             let closeTitle = String(format: XText("关闭标签页“%@”", "Close tab “%@”"), tab.name)
             b.closeButton.toolTip = closeTitle
@@ -1114,10 +1124,13 @@ class Workspace: NSView, NSMenuItemValidation {
         guard let tab, _tabs.contains(tab) else { return }
         refreshLogin(tab.active)
         if tab.renamed || tab == _editingTab { return }
-        let path = tab.active.session.workingDirectory ?? tab.directory ?? NSHomeDirectory()
-        let home = (path as NSString).resolvingSymlinksInPath == (NSHomeDirectory() as NSString).resolvingSymlinksInPath
-        let fallback = home ? XText("主目录", "Home") : (path as NSString).lastPathComponent
-        var base = tab.active.session.remoteHost?["name"] as? String ?? tab.active.remoteTitle() ?? fallback
+        let session = tab.active.session
+        let remote = session.remoteHost?["name"] as? String ?? tab.active.remoteTitle()
+        let program = remote == nil ? session.foregroundProgram : nil
+        let path = program?.directory ?? session.workingDirectory ?? session.initialDirectory ?? NSHomeDirectory()
+        let shell = session.shell.isEmpty ? (_shell ?? "xst") : session.shell
+        let command = program?.name ?? (shell as NSString).lastPathComponent
+        var base = remote ?? "\(command) \(tabPath(path))"
         if base.isEmpty { base = "xst" }
         if tab.directory == path && tab.directoryLabel == base { return }
         tab.directoryLabel = base
@@ -1947,15 +1960,17 @@ class Workspace: NSView, NSMenuItemValidation {
         _titleField = nil
         field?.delegate = nil
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: field?.window)
-        if save && name?.isEmpty == false && name != tab?.name {
-            tab?.name = name
-            tab?.renamed = true
+        if save, let name, name != tab?.name {
+            tab?.renamed = !name.isEmpty
+            tab?.directoryLabel = nil
+            if !name.isEmpty { tab?.name = name }
         }
         field?.abortEditing()
         field?.isEditable = false
         field?.isSelectable = false
         tab?.button.editing = false
         tab?.button.updateCloseButton()
+        self.updateDirectory(tab)
         self.refreshTabs()
     }
     @objc func renameWindowResigned(_ note: Notification!) {

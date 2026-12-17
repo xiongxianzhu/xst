@@ -1394,11 +1394,14 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     check(waitFor(5) { firstPaintedRow(pane) != nil && ws.runningPrograms().isEmpty }, "空闲 shell 不提示")
     pane.session.send(Data(" /bin/sleep 60\r".utf8))
     check(waitFor(4) { ws.runningPrograms().contains { $0.hasPrefix("sleep") } }, "识别前台任务")
+    check(waitFor(4) { win.title == "sleep ~" }, "无输出的前台程序也更新标题，省略参数")
     ws.splitRight(nil)
     let other = win.firstResponder as! Terminal
+    check(waitFor(4) { win.title == "zsh ~" }, "切换分屏后标题跟随空闲 shell")
     check(waitFor(5) { firstPaintedRow(other) != nil && other.session.runningPrograms.isEmpty }, "新分屏空闲")
     ws.closePane(nil)
     check(other.window == nil && win.attachedSheet == nil, "只关闭空闲分屏不受其他任务影响")
+    check(waitFor(4) { win.title == "sleep ~" }, "关闭分屏后恢复前台程序标题")
     check(cfg.values["confirmRunningPrograms"] as? Bool == true, "关闭提醒默认开启")
     cfg.setValueAt(["confirmRunningPrograms"], value: false)
     check(ws.runningPrograms().isEmpty && !pane.session.runningPrograms.isEmpty, "关闭提醒不影响任务")
@@ -1409,7 +1412,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     cancel.performClick(nil)
     check(waitFor(3) { win.attachedSheet == nil && !ws.runningPrograms().isEmpty }, "取消保留进程")
     pane.session.send(Data([3]))
-    check(waitFor(4) { ws.runningPrograms().isEmpty }, "前台程序退出后恢复空闲")
+    check(waitFor(4) { ws.runningPrograms().isEmpty && win.title == "zsh ~" }, "前台程序退出后恢复 shell 标题")
     pane.session.send(Data(" /bin/sleep 60 & /bin/sleep 61\r".utf8))
     check(waitFor(4) { ws.runningPrograms().filter { $0.hasPrefix("sleep") }.count == 2 }, "汇总前后台任务")
     ws.closePane(nil)
@@ -1461,7 +1464,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     NSLog("PASS 终端网址、修饰键与拖选")
 }
 
-@MainActor func commandLoginTest(_ cfg: Config) {
+@MainActor func commandLoginTest(_ cfg: Config, _ dir: URL) {
     let window = XSTWindow(
         contentRect: NSMakeRect(0, 0, 560, 320), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
     window.dialogConfig = cfg
@@ -1478,6 +1481,27 @@ let intelUpdateHash = String(repeating: "b", count: 64)
         ws.subviews.compactMap { $0 as? NSButton }.first { $0.action == #selector(Workspace.openRemoteFiles(_:)) }
     }
     check(waitFor(4) { firstPaintedRow(pane) != nil } && files?.isHidden != false, "本地单标签隐藏文件入口")
+    let paths = ProcessInfo.processInfo.environment["PATH"]?.split(separator: ":") ?? []
+    if let node = paths.map({ String($0) + "/node" }).first(where: FileManager.default.isExecutableFile(atPath:)) {
+        let script = dir.appendingPathComponent("claude")
+        let source = """
+            process.chdir('/private/tmp')
+            process.stdin.once('data', () => {
+                process.title = 'claude'
+                process.chdir('/')
+                process.stdout.write('ready')
+            })
+            process.stdin.resume()
+            """
+        check(writeFile(source, script), "准备本地 Node 入口")
+        pane.session.send(Data(" '\(node)' '\(script.path)' --example\r".utf8))
+        check(waitFor(5) { window.title == "claude /p/tmp" }, "Node 显示入口名和自身目录，不显示参数")
+        pane.session.send(Data("run\r".utf8))
+        check(waitFor(4) { window.title == "claude /" }, "Node 改写 process.title 后保留程序名并更新路径")
+        pane.session.send(Data([3]))
+        check(waitFor(4) { window.title == "zsh ~" }, "退出 Node 后恢复 shell 的目录")
+        NSLog("PASS Node 入口与前台工作目录")
+    }
     let socketFD = socket(AF_INET, SOCK_STREAM, 0)
     defer { close(socketFD) }
     var address = sockaddr_in()
@@ -1494,6 +1518,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     pane.session.send(Data(" /usr/bin/ssh -F /dev/null -p \(port) -l tester 127.0.0.1\r".utf8))
     check(waitFor(5) { files?.isHidden == false && files?.isEnabled == true && pane.commandLogin?.port == port
         && pane.commandLogin?.destination == "tester@127.0.0.1" }, "前台 ssh 命令显示 SFTP 入口并保留用户和端口")
+    check(waitFor(2) { window.title == "127.0.0.1" }, "未收到远程提示符时显示 SSH 目标主机")
     let login = pane.commandLogin!
     check(ws.monitorSession === login && ws.monitorSessions.contains { $0 === login }
         && login.monitorName == "tester@127.0.0.1 · \(port)", "监控主机列表包含命令行登录和自定义端口")
@@ -1508,6 +1533,11 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     pane.session.send(Data([3]))
     check(waitFor(4) { files?.isHidden != false && pane.commandLogin == nil }, "退出 ssh 后隐藏 SFTP 入口")
     check(ws.monitorSession == nil && ws.monitorSessions.isEmpty, "退出命令行 SSH 后移除监控目标")
+    check(window.title == "Custom SSH", "切换分屏和退出 SSH 均保留手动标题")
+    ws.renameTab(nil)
+    ws._titleField.currentEditor()?.string = "  "
+    ws.finishRename(true)
+    check(waitFor(2) { window.title == "zsh ~" }, "清空手动标题后恢复当前 shell 与路径")
 }
 
 @MainActor func toolPanelsTest(_ cfg: Config) {
@@ -1795,11 +1825,12 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     let initialTitle: NSTextField! = ws._titleField
     check(initialTitle.window == win && initialTitle.currentEditor() != nil, "首个隐藏标签栏按需进入重命名")
     (initialTitle.currentEditor() as? NSTextView)?.doCommand(by: NSSelectorFromString("cancelOperation:"))
+    let shellName = (first.session.shell as NSString).lastPathComponent
     first.session.send("cd /tmp\r".data(using: .utf8)!)
     check(
         waitFor(5) { () -> Bool in
-            return (win.title == "tmp")
-        }, "标题跟随 shell 当前目录")
+            return win.title == "\(shellName) /p/tmp"
+        }, "标题包含 shell 与缩略工作路径")
     NSApp.activate(ignoringOtherApps: true)
     pump(0.1)
     ws.newTab(nil)
@@ -1852,7 +1883,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     rightPane.session.send("cd /\r".data(using: .utf8)!)
     check(
         waitFor(5) { () -> Bool in
-            return (rightPane.session.workingDirectory == "/")
+            return rightPane.session.workingDirectory == "/" && win.title == "\(shellName) /"
         }, "右侧分屏独立切换目录")
     let originalAppearance: NSAppearance! = win.appearance
     let originalSize = win.contentView!.bounds.size
@@ -2878,7 +2909,8 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     let second: NSWindow! = NSApp.keyWindow
     check(second != nil && second != first, "Dock 新建独立窗口")
     menuAction(dock, "新建标签页")
-    check(second == NSApp.keyWindow && (second.title == "主目录 · 2"), "Dock 新建标签路由")
+    let homeTitle = (xDefaultShell() as NSString).lastPathComponent + " ~"
+    check(second == NSApp.keyWindow && second.title == homeTitle + " · 2", "Dock 新建标签路由")
     cfg.setValueAt(["language"], value: "en")
     dock = app.applicationDockMenu(NSApp)
     check(
@@ -2943,7 +2975,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     cfg.setValueAt(["font", "size"], value: baseSize)
     let jump: NSMenu! = NSApp.mainMenu?.item(withTitle: "Window")?.submenu?.item(withTitle: "Go to Tab")?.submenu
     shortcut(jump, second, "1", NSEvent.ModifierFlags.command, 18)
-    check((second.title == "Home"), "按位置跳转第一个标签")
+    check((second.title == homeTitle), "按位置跳转第一个标签")
     shortcut(jump, second, "9", NSEvent.ModifierFlags.command, 25)
     check(second.title.hasSuffix(" · 2"), "跳转最后一个标签")
     let closing: Terminal! = second.firstResponder as? Terminal
@@ -2954,7 +2986,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     let survivor: Terminal! = second.firstResponder as? Terminal
     check(
         (survivor != nil) && survivor != closing && survivor.window == second && (closing.window == nil)
-            && survivor._hasFocus && (second.title == "Home"), "关闭第二个标签后焦点回到仅剩的终端")
+            && survivor._hasFocus && (second.title == homeTitle), "关闭第二个标签后焦点回到仅剩的终端")
     check(
         waitFor(3) { () -> Bool in
             return survivor._renderer != nil && survivor._caret != nil
@@ -3438,7 +3470,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             closeDustTest(cfg)
             closeGuardTest(cfg)
             webLinkTest(cfg)
-            commandLoginTest(cfg)
+            commandLoginTest(cfg, dir)
             toolPanelsTest(cfg)
             searchPanelTest(cfg)
             dockTest(cfg)

@@ -198,24 +198,52 @@ final class CommandLogin: @unchecked Sendable {
         for child in [group] + children where child > 0 {
             let job = getpgid(child)
             guard job > 0, job != pid, getsid(child) == pid, !groups.contains(job) else { continue }
-            var buffer = [CChar](repeating: 0, count: 256)
-            guard proc_name(child, &buffer, UInt32(buffer.count)) > 0 else { continue }
-            let name = buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+            guard let name = programName(child) else { continue }
             groups.insert(job)
             names.append(name)
         }
         return names
     }
 
+    private func programName(_ pid: pid_t) -> String? {
+        var buffer = [CChar](repeating: 0, count: 256)
+        guard pid > 0, proc_name(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        return buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+    }
+
+    private var foregroundGroup: pid_t { master >= 0 ? tcgetpgrp(master) : -1 }
+
     var foregroundSSH: pid_t {
-        let group = master >= 0 ? tcgetpgrp(master) : -1
-        var name = [CChar](repeating: 0, count: 64)
-        guard group > 0, proc_name(group, &name, UInt32(name.count)) > 0, strcmp(name, "ssh") == 0 else { return 0 }
-        return group
+        let group = foregroundGroup
+        return programName(group) == "ssh" ? group : 0
     }
 
     #if TERMINAL
+    var foregroundProgram: (name: String, directory: String?)? {
+        let group = foregroundGroup
+        guard var name = programName(group) else { return nil }
+        // Node launchers such as claude run through a shebang. Show only the
+        // absolute entry point's basename, never options, inline code or other arguments.
+        if name == "node", let command = commandLine(of: group) {
+            if command.arguments.first == UInt8(ascii: "/") {
+                let script = String(decoding: command.arguments.prefix { $0 != 0 }, as: UTF8.self)
+                let entry = (script as NSString).lastPathComponent
+                if entry != "/", !entry.isEmpty { name = entry }
+            } else if command.arguments.first == 0, command.executable.count <= 32 {
+                // Node's process.title can overwrite argv. Accept only a short command token.
+                let token = String(decoding: command.executable, as: UTF8.self)
+                if token.wholeMatch(of: /[A-Za-z][A-Za-z0-9_-]*/) != nil { name = token }
+            }
+        }
+        return (name, directory(of: group))
+    }
+
     func login(forPID pid: pid_t) -> CommandLogin? {
+        guard let arguments = commandLine(of: pid)?.arguments else { return nil }
+        return CommandLogin(arguments: arguments, directory: directory(of: pid))
+    }
+
+    private func commandLine(of pid: pid_t) -> (executable: ArraySlice<UInt8>, arguments: ArraySlice<UInt8>)? {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var count = 0
         guard sysctl(&mib, 3, nil, &count, nil, 0) == 0, count > 4, count <= 4 * 1024 * 1024 else { return nil }
@@ -232,7 +260,7 @@ final class CommandLogin: @unchecked Sendable {
             guard let end = tail[limit...].firstIndex(of: 0) else { return nil }
             limit = end + 1
         }
-        return CommandLogin(arguments: tail[start..<limit], directory: directory(of: pid))
+        return (tail[..<executableEnd], tail[start..<limit])
     }
     #endif
 
