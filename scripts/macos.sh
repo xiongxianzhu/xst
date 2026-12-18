@@ -102,7 +102,7 @@ if [[ $mode == dmg ]]; then
   mkdir "$stage/payload"
   ditto "$bundle" "$stage/payload/xst.app"
   ln -s /Applications "$stage/payload/Applications"
-  image="build/xst-$version-$arch.dmg"
+  image="build/xst-$version-macos-${arch/x86_64/amd64}.dmg"
   # Leave room for HFS+ metadata even when the application itself is very small.
   payload_kib=$(du -sk "$stage/payload" | awk '{print $1}')
   size_mib=$(( (payload_kib + 1023) / 1024 + 32 ))

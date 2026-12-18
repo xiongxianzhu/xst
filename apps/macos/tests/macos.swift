@@ -86,7 +86,18 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             check((u.releasePage.absoluteString == "https://github.com/example/xst/releases/tag/v0.2.0"), "稳定版下载页")
         }
     }
-    let key = "xst.update.example/xst"
+    let key = updateStatePrefix + "example/xst"
+    let arch = updateArchitecture == "arm64" ? "arm64" : "amd64"
+    let image = "xst-0.2.0-macos-\(arch).dmg"
+    let legacyImage = "xst-0.2.0-\(updateArchitecture).dmg"
+    let other = arch == "arm64" ? "amd64" : "arm64"
+    check(validUpdateFile(legacyImage, version: "0.2.0"), "仍接受旧版镜像名称")
+    for invalid in [
+        "xst-0.2.0-macos-\(other).dmg", "xst-0.2.0-macos-x86_64.dmg", "../" + image, image + ".zip",
+        "xst-0.2.1-macos-\(arch).dmg",
+    ] {
+        check(!validUpdateFile(invalid, version: "0.2.0"), "拒绝错误架构、路径、扩展名与版本")
+    }
     let expectedHash = updateArchitecture == "arm64" ? armUpdateHash : intelUpdateHash
     let defaults: UserDefaults! = UserDefaults.standard
     let previous = defaults.object(forKey: key)
@@ -102,6 +113,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     autoProbe.stopMonitoring()
     var state = defaults.dictionary(forKey: key) ?? [:]
     check(((state["next"] as? Date)?.timeIntervalSinceNow ?? 0) > 86390, "成功后 24 小时再查")
+    check(state["file"] as? String == image, "下载沿用清单中当前架构的镜像名")
     check(state["sha256"] as? String == expectedHash, "更新识别当前架构的安装包校验值")
     state["ignored"] = "v0.2.0"
     defaults.set(state, forKey: key)
@@ -113,6 +125,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
         waitFor(2) { () -> Bool in
             return (autoProbe.result == "发现新版本 v0.2.0")
         }, "手动检查不受间隔与忽略限制")
+    check(defaults.dictionary(forKey: key)?["file"] == nil, "清单缺失时清除旧文件名")
     check((defaults.dictionary(forKey: key)?["sha256"] == nil), "更新清单缺失对应安装包时清除旧校验值")
     autoProbe.stopMonitoring()
     if let previous {
@@ -3499,8 +3512,8 @@ final class ReleaseFixture: URLProtocol {
         }
         var manifest: Profile = ["version": tag, "notes": "release notes"]
         if releaseHasAssets {
-            manifest["macos_arm64"] = ["file": "xst-0.2.0-arm64.dmg", "sha256": armUpdateHash]
-            manifest["macos_x86_64"] = ["file": "xst-0.2.0-x86_64.dmg", "sha256": intelUpdateHash]
+            manifest["macos_arm64"] = ["file": "xst-0.2.0-macos-arm64.dmg", "sha256": armUpdateHash]
+            manifest["macos_x86_64"] = ["file": "xst-0.2.0-macos-amd64.dmg", "sha256": intelUpdateHash]
         }
         let fallback = request.httpMethod == "HEAD"
         let expected = fallback ? "/example/xst/releases/latest" : "/example/xst/releases/latest/download/latest.json"

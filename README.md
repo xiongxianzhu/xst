@@ -4,8 +4,8 @@
   <p>Super Terminal · 共享 Rust 终端内核，原生 macOS 和 Windows 客户端。</p>
   <p>
     <img src="https://img.shields.io/badge/macOS-15%2B-343A40?style=for-the-badge&amp;logo=apple&amp;logoColor=white" alt="macOS 15 及以上">
-    <img src="https://img.shields.io/badge/macOS-arm64_%2B_x86__64-526476?style=for-the-badge" alt="Apple Silicon · arm64 和 Intel · x86_64">
-    <img src="https://img.shields.io/badge/Windows_10_1809%2B-x64-426789?style=for-the-badge" alt="Windows 10 1809 及以上 x64">
+    <img src="https://img.shields.io/badge/macOS-arm64_%2B_amd64-526476?style=for-the-badge" alt="Apple Silicon · arm64 和 Intel · amd64">
+    <img src="https://img.shields.io/badge/Windows_10_1809%2B-amd64-426789?style=for-the-badge" alt="Windows 10 1809 及以上 amd64">
     <img src="https://img.shields.io/badge/Rust-2024_Edition-995737?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="Rust 2024 Edition">
   </p>
   <p>
@@ -133,13 +133,15 @@ Windows 需要系统 OpenSSH 客户端，通过「远程文件」单独认证，
 
 ## 快速开始
 
-从 [GitHub Releases](https://github.com/xiongxianzhu/xst/releases/latest) 下载对应安装包。
+从 [GitHub Releases](https://github.com/xiongxianzhu/xst/releases/latest) 下载对应安装包。文件名中的 `<版本>` 为不带 `v` 的版本号。`amd64` 适用于 Intel 和 AMD 的 64 位 x86 处理器。
 
 | 系统 | 安装方式 |
 | --- | --- |
-| macOS 15+ · Apple Silicon | 下载 `-arm64.dmg`，打开后将 xst 拖入「应用程序」。 |
-| macOS 15+ · Intel | 下载 `-x86_64.dmg`，安装方式同上。 |
-| Windows 10 1809+ · x64 | 运行 `-windows-x64-setup.exe`，按向导安装。安装包内含所需运行库。 |
+| macOS 15+ · Apple Silicon | 下载 `xst-<版本>-macos-arm64.dmg`，打开后将 xst 拖入「应用程序」。 |
+| macOS 15+ · Intel | 下载 `xst-<版本>-macos-amd64.dmg`，安装方式同上。 |
+| Windows 10 1809+ · amd64 | 运行 `xst-<版本>-windows-amd64.exe`，按向导安装。安装包内含所需运行库。 |
+
+v0.1.61 及更早版本的安装包沿用旧文件名。从旧版升级时，若应用内无法下载，请从发布页手动下载安装一次。
 
 启动 xst，出现 shell 提示符后即可输入命令。常用默认快捷键如下。
 

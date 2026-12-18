@@ -52,8 +52,8 @@ jobs:
         with:
           name: windows-x64
           path: |
-            build/*-windows-x64-setup.exe
-            build/*-windows-x64-setup.exe.sha256
+            build/*-windows-amd64.exe
+            build/*-windows-amd64.exe.sha256
           if-no-files-found: error
 
   macos:
@@ -84,7 +84,7 @@ jobs:
             echo "::error::Expected v$version, got $GITHUB_REF_NAME"
             exit 1
           fi
-          echo "DMG=xst-$version-$ARCH.dmg" >> "$GITHUB_ENV"
+          echo "DMG=xst-$version-macos-${ARCH/x86_64/amd64}.dmg" >> "$GITHUB_ENV"
       - name: Build and verify installer
         run: |
           ./scripts/macos.sh dmg "$ARCH"

@@ -13,11 +13,25 @@ int wmain(int argc,wchar_t **argv) {
     winrt::init_apartment();
     try {
         const std::wstring json=LR"({"tag_name":"v1.10.0","draft":false,"prerelease":false,"assets":[
-            {"name":"xst-1.10.0-arm64.dmg","size":1},
-            {"name":"xst-1.10.0-windows-x64-setup.exe","size":3,
+            {"name":"xst-1.10.0-macos-arm64.dmg","size":1},
+            {"name":"xst-1.10.0-windows-amd64.exe","size":3,
              "digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}]})";
         auto release=updates::parseRelease(json,L"1.9.9");
-        check(release.tag==L"v1.10.0" && release.size==3 && release.sha256.size()==64,"select x64 installer");
+        check(release.tag==L"v1.10.0" && release.size==3 && release.sha256.size()==64,"select amd64 installer");
+        check(release.file==L"xst-1.10.0-windows-amd64.exe","current installer name");
+        auto legacy=json;
+        legacy.replace(legacy.find(L"amd64"),5,L"x64-setup");
+        auto old=updates::parseRelease(legacy,L"1.9.9");
+        check(old.file==L"xst-1.10.0-windows-x64-setup.exe" && old.sha256==release.sha256,"legacy installer");
+        auto both=json;
+        both.insert(both.find(L'[')+1,LR"({"name":"xst-1.10.0-windows-x64-setup.exe","size":2},)");
+        auto chosen=updates::parseRelease(both,L"1.9.9");
+        check(chosen.file==release.file && chosen.sha256==release.sha256,"prefer current installer");
+        for (auto arch:{L"arm64",L"x64",L"amd64-setup"}) {
+            auto wrong=json;
+            wrong.replace(wrong.find(L"amd64"),5,arch);
+            check(updates::parseRelease(wrong,L"1.9.9").sha256.empty(),"reject unexpected installer name");
+        }
         check(updates::parseRelease(json,L"1.10.0").tag.empty(),"same version");
         check(updates::parseRelease(json,L"2.0.0").tag.empty(),"no downgrade");
         auto missing=json;

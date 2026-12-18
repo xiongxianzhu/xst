@@ -10,7 +10,15 @@ let updateStatePrefix = "xst.update.x86_64."
 let updateArchitecture = "arm64"
 let updateStatePrefix = "xst.update."
 #endif
-func updateFileName(_ version: String) -> String { "xst-" + version + "-" + updateArchitecture + ".dmg" }
+func updateFileName(_ version: String, legacy: Bool = false) -> String {
+    let arch = updateArchitecture == "x86_64" ? "amd64" : updateArchitecture
+    let suffix = legacy ? updateArchitecture : "macos-" + arch
+    return "xst-" + version + "-" + suffix + ".dmg"
+}
+func validUpdateFile(_ file: String, version: String) -> Bool {
+    guard !version.hasPrefix("v"), versionParts(version) != nil else { return false }
+    return file == updateFileName(version) || file == updateFileName(version, legacy: true)
+}
 private func versionParts(_ text: String?) -> [Int]? {
     guard let text else { return nil }
     let parts = text.dropFirst(text.hasPrefix("v") ? 1 : 0).split(separator: ".", omittingEmptySubsequences: false)
@@ -409,10 +417,9 @@ extension URLSessionDownloadTask: DownloadProgress {}
         writer.closeFile()
         return nil
     }
-    func downloadTag(_ tag: String, hash: String, page: URL) {
+    private func downloadTag(_ tag: String, file: String, hash: String, page: URL) {
         guard _transferTag == nil else { return }
         let version = String(tag.dropFirst())
-        let file = updateFileName(version)
         guard let url = URL(string: "https://github.com/" + _repo + "/releases/download/" + tag + "/" + file) else {
             return transferFailed(page)
         }
@@ -464,8 +471,11 @@ extension URLSessionDownloadTask: DownloadProgress {}
     func presentTag(_ tag: String, notes: String) {
         let page = releasePageForTag(tag)
         let title = String(format: XText("发现新版本 %@", "New version %@"), tag)
-        if let page, let hash = _state["sha256"] as? String, !hash.isEmpty, _state["tag"] as? String == tag,
-            _transferTag == nil
+        let version = String(tag.dropFirst())
+        // Earlier clients cached only the digest of the legacy image.
+        let file = _state["file"] as? String ?? updateFileName(version, legacy: true)
+        if let page, tag.hasPrefix("v"), validUpdateFile(file, version: version),
+            let hash = _state["sha256"] as? String, !hash.isEmpty, _state["tag"] as? String == tag, _transferTag == nil
         {
             let detail =
                 notes.isEmpty
@@ -475,7 +485,7 @@ extension URLSessionDownloadTask: DownloadProgress {}
             alert.addButton(withTitle: XText("稍后", "Later"))
             alert.addButton(withTitle: XText("忽略此版本", "Ignore This Version"))
             presentAlert(alert) { updates, choice in
-                if choice == .alertFirstButtonReturn { updates.downloadTag(tag, hash: hash, page: page) }
+                if choice == .alertFirstButtonReturn { updates.downloadTag(tag, file: file, hash: hash, page: page) }
                 if choice == .alertThirdButtonReturn { updates.ignore(tag) }
             }
         } else {
@@ -557,12 +567,14 @@ extension URLSessionDownloadTask: DownloadProgress {}
                 let version = result["version"] as? String ?? ""
                 let bare = version.hasPrefix("v") ? String(version.dropFirst()) : version
                 if let asset = result["macos_" + updateArchitecture] as? Profile,
-                    asset["file"] as? String == updateFileName(bare), let sha = asset["sha256"] as? String,
+                    let file = asset["file"] as? String, validUpdateFile(file, version: bare),
+                    let sha = asset["sha256"] as? String,
                     sha.count == 64, sha.allSatisfy({ $0.isASCII && $0.isHexDigit })
                 {
+                    _state["file"] = file
                     _state["sha256"] = sha.lowercased()
                 } else {
-                    _state.removeObject(forKey: "sha256")
+                    _state.removeObjects(forKeys: ["file", "sha256"])
                 }
                 showTag(version, notes: result["notes"] as? String ?? "")
             } catch {
@@ -583,7 +595,7 @@ extension URLSessionDownloadTask: DownloadProgress {}
         if status == 200, let page = response.url, page.scheme == "https", page.host?.lowercased() == "github.com",
             page.path.hasPrefix(prefix)
         {
-            _state.removeObject(forKey: "sha256")
+            _state.removeObjects(forKeys: ["file", "sha256"])
             showTag(String(page.path.dropFirst(prefix.count)), notes: "")
         } else if status == 404 {
             failure(XText("未找到公开的稳定发布版", "No public stable release found"), detail: _repo)

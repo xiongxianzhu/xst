@@ -37,7 +37,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $file = "build/xst-$env:VERSION-windows-x64-setup.exe"
+          $file = "build/xst-$env:VERSION-windows-amd64.exe"
           $hash = (Get-FileHash $file).Hash.ToLowerInvariant()
           if ((Get-Content "$file.sha256" -Raw).Trim() -ne "$hash  $(Split-Path $file -Leaf)") { throw 'Checksum mismatch' }
           gh release upload "v$env:VERSION" $file "$file.sha256"

@@ -65,7 +65,8 @@ class GitHub:
 
 
 def dmg_name(tag, arch):
-    return f"xst-{tag[1:]}-{arch}.dmg"
+    suffix = "amd64" if arch == "x86_64" else arch
+    return f"xst-{tag[1:]}-macos-{suffix}.dmg"
 
 
 def release_files(gh, tag):

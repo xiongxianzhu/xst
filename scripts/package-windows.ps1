@@ -24,7 +24,7 @@ try {
     }
     & $Compiler "/DAppVersion=$version" "$PSScriptRoot/windows-setup.iss"
     if ($LASTEXITCODE) { throw 'Windows 安装包生成失败' }
-    $installer = Get-Item "build/xst-$version-windows-x64-setup.exe"
+    $installer = Get-Item "build/xst-$version-windows-amd64.exe"
     $digest = (Get-FileHash $installer.FullName).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText("$($installer.FullName).sha256", "$digest  $($installer.Name)`n", [Text.Encoding]::ASCII)
 } finally { Pop-Location }

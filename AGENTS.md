@@ -276,7 +276,9 @@ xst 是采用自研 Rust 内核的终端。共享内核位于 Cargo workspace，
 | --- | --- | --- |
 | 构建客户端 | `./scripts/macos.sh build` | 编译 Rust 静态库、主程序和设置助手，生成 `build/xst.app` |
 | 开发运行 | `./scripts/macos.sh run` | 构建并打开应用 |
-| 交付安装包 | `./scripts/macos.sh dmg` | 生成并校验 `build/xst-<版本>-<架构>.dmg` |
+| 交付安装包 | `./scripts/macos.sh dmg` | 生成并校验 `build/xst-<版本>-macos-<架构>.dmg` |
+
+发布安装包统一命名为 `应用名-版本号-操作系统-芯片架构`，版本号不带 `v`。macOS 使用 `macos-arm64.dmg`、`macos-amd64.dmg`，Windows 使用 `windows-amd64.exe`。校验文件在安装包全名后追加 `.sha256`。
 
 图标从 `assets/` 中的 SVG 生成。发布新版本时，对齐 crate 版本、`Cargo.lock` 与 `apps/macos/Info.plist` 中的应用版本及构建号。脚本使用本机临时签名。默认更新源为 `xiongxianzhu/xst` 的 GitHub Releases，可在构建时用 `XST_RELEASE_REPOSITORY=owner/repo` 覆盖。
 

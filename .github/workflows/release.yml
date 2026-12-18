@@ -34,9 +34,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          arm64="xst-${TAG#v}-arm64.dmg"
-          intel="xst-${TAG#v}-x86_64.dmg"
-          windows="xst-${TAG#v}-windows-x64-setup.exe"
+          arm64="xst-${TAG#v}-macos-arm64.dmg"
+          intel="xst-${TAG#v}-macos-amd64.dmg"
+          windows="xst-${TAG#v}-windows-amd64.exe"
           shasum -a 256 -c "$windows.sha256" "$arm64.sha256" "$intel.sha256"
           if draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft'); then
             if [[ "$draft" != true ]]; then

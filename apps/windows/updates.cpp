@@ -36,6 +36,11 @@ static Version version(std::wstring_view value) {
     return result;
 }
 
+static std::array<std::wstring,2> installerNames(const std::wstring &number) {
+    auto prefix=L"xst-"+number+L"-windows-";
+    return {prefix+L"amd64.exe",prefix+L"x64-setup.exe"};
+}
+
 Release parseRelease(const std::wstring &json, const std::wstring &current) {
     auto data=winrt::Windows::Data::Json::JsonObject::Parse(json);
     auto tag=data.GetNamedString(L"tag_name");
@@ -45,10 +50,17 @@ Release parseRelease(const std::wstring &json, const std::wstring &current) {
     if (version(number)<=version(current)) return {};
     Release update;
     update.tag=tag;
-    update.file=L"xst-"+number+L"-windows-x64-setup.exe";
+    const auto [preferred,legacy]=installerNames(number);
+    winrt::Windows::Data::Json::JsonObject asset{nullptr};
     for (auto item:data.GetNamedArray(L"assets")) {
-        auto asset=item.GetObject();
-        if (asset.GetNamedString(L"name")!=update.file.c_str()) continue;
+        auto candidate=item.GetObject();
+        auto name=candidate.GetNamedString(L"name");
+        if (name!=preferred.c_str() && name!=legacy.c_str()) continue;
+        update.file=name;
+        asset=candidate;
+        if (update.file==preferred) break;
+    }
+    if (asset) {
         double size=asset.GetNamedNumber(L"size");
         if (!(size>0 && size<=512*1024*1024) || size!=uint64_t(size))
             throw std::runtime_error("Invalid installer size");
@@ -58,7 +70,6 @@ Release parseRelease(const std::wstring &json, const std::wstring &current) {
             std::wstring hash(digest.begin()+7,digest.end());
             if (hash.find_first_not_of(L"0123456789abcdef")==hash.npos) update.sha256=hash;
         }
-        break;
     }
     return update;
 }
@@ -145,10 +156,12 @@ bool matchesInstaller(HANDLE file,const Release &release,const std::atomic_bool 
 }
 
 std::shared_ptr<Package> download(const Release &release,const std::atomic_bool &cancel,const Progress &progress) {
-    if (cancel || release.sha256.size()!=64 || release.size==0 || !release.tag.starts_with(L"v") ||
-        release.file!=L"xst-"+release.tag.substr(1)+L"-windows-x64-setup.exe")
+    if (cancel || release.sha256.size()!=64 || release.size==0 || !release.tag.starts_with(L"v"))
         throw std::runtime_error("Invalid installer metadata");
-    version(release.tag.substr(1));
+    const auto number=release.tag.substr(1);
+    version(number);
+    const auto [preferred,legacy]=installerNames(number);
+    if (release.file!=preferred && release.file!=legacy) throw std::runtime_error("Invalid installer name");
     auto package=std::make_shared<Package>();
     GUID token{};
     winrt::check_hresult(CoCreateGuid(&token));
