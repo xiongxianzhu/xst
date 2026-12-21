@@ -1102,6 +1102,124 @@ let intelUpdateHash = String(repeating: "b", count: 64)
 @MainActor func remoteMenu(_ pane: Terminal!) -> NSMenu? {
     return paneMenu(pane)?.item(withTitle: "连接 SSH 主机")?.submenu
 }
+@MainActor func tabTransferTest(_ cfg: Config) {
+    let app = App(config: cfg, helper: URL(fileURLWithPath: "build/xst.app/Contents/Helpers/xst-settings.app"))
+    let previousDelegate = NSApp.delegate
+    let previousMenu = NSApp.mainMenu
+    let fixture = NSApp as! FixtureApplication
+    let requestedExit = fixture.requestedExit
+    NSApp.delegate = app
+    defer {
+        for window in app.windows { window.close() }
+        fixture.requestedExit = requestedExit
+        NSApp.delegate = previousDelegate
+        NSApp.mainMenu = previousMenu
+    }
+    let screen = NSScreen.main!.visibleFrame
+    let left = NSMakeRect(screen.minX + 10, screen.midY - 120, 360, 260)
+    let right = NSMakeRect(screen.maxX - 340, screen.midY - 120, 330, 260)
+    let outside = NSMakePoint(screen.midX, screen.midY + 210)
+    func drag(_ window: TerminalWindow, _ tab: SessionTab, to point: NSPoint,
+              preview: Workspace? = nil, cancel: Bool = false) {
+        window.makeKeyAndOrderFront(nil)
+        pump(0.1)
+        let ws = window.workspace!
+        let start: NSPoint
+        if ws._tabs.count == 1 {
+            check(ws._strip?.isHidden != false && window.tabGrip?.window === window, "单标签隐藏标题并提供标题栏拖动入口")
+            let grip = window.tabGrip!
+            start = grip.convert(NSMakePoint(grip.bounds.midX, grip.bounds.midY), to: nil)
+        } else {
+            check(ws._strip?.isHidden == false && tab.button?.window === window, "多标签窗口显示可拖动标签")
+            start = tabCenter(tab.button)
+        }
+        let end = window.convertPoint(fromScreen: point)
+        tabMouse(window, .leftMouseDown, start, 1)
+        tabMouse(window, .leftMouseDragged, end, 1)
+        let badgeWindow = ws._tabBadge?.window
+        check(badgeWindow !== window && badgeWindow?.isVisible == true && badgeWindow?.ignoresMouseEvents == true
+              && badgeWindow?.frame.intersects(window.frame) == false, "胶囊跟随指针移出原窗口且不拦截鼠标")
+        if let preview {
+            check(preview.mergePreview?.window != nil && preview._tabs.count == 1 && window.isKeyWindow,
+                  "悬停时目标显示合并预览，松手前未转移标签或焦点")
+        }
+        if cancel {
+            tabMouse(window, .leftMouseDragged, window.convertPoint(fromScreen: outside), 1)
+            check(preview?.mergePreview == nil, "离开目标后预览消失")
+            tabMouse(window, .leftMouseDragged, end, 1)
+            check(preview?.mergePreview != nil, "重新进入目标恢复预览")
+            window.sendEvent(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, characters: "\u{1b}",
+                charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!)
+            check(preview?.mergePreview == nil && ws._tabBadge == nil, "Esc 立即清理合并预览和拖动胶囊")
+            tabMouse(window, .leftMouseDragged, end, 1)
+        }
+        tabMouse(window, .leftMouseUp, end, 1)
+        pump(0.1)
+        check(preview?.mergePreview == nil && ws._tabBadge == nil && badgeWindow?.isVisible != true, "松手后无浮层残留")
+    }
+    app.newWindow(nil)
+    let target = app.windows.last!
+    let workspace = target.workspace!
+    let original = workspace._tabs[0]
+    target.setFrame(left, display: true)
+    // Exercise the compact file action without opening a network connection.
+    original.active.session.remoteHost = ["name": "test", "host": "test.invalid"]
+    workspace.refreshTabs()
+    let files = target.titlebarAccessoryViewControllers.compactMap { $0.view as? NSButton }
+        .first { $0.action == #selector(Workspace.openRemoteFiles(_:)) }
+    check(workspace._strip?.isHidden != false && files?.isHidden == false, "SSH 单标签隐藏自动标题，文件入口移至标题栏")
+    original.active.session.remoteHost = nil
+    workspace.refreshTabs()
+    check(files?.isHidden == true && files?.superview === workspace, "退出 SSH 后收起标题栏文件入口")
+    workspace.renameTab(nil)
+    workspace._titleField.currentEditor()?.string = "Build"
+    workspace.finishRename(true)
+    check(workspace._strip?.isHidden == false && original.button?.title == "Build", "自定义标题后单标签显示名称")
+    workspace.renameTab(nil)
+    workspace._titleField.currentEditor()?.string = ""
+    workspace.finishRename(true)
+    target.makeFirstResponder(original.active)
+    check(workspace._strip?.isHidden != false, "清空自定义标题后收起单标签栏")
+    app.newWindow(nil)
+    let source = app.windows.last!
+    source.setFrame(right, display: true)
+    let moving = source.workspace!._tabs[0]
+    source.workspace!.splitRight(nil)
+    let root = moving.root!
+    let active = moving.active!
+    let session = active.session
+    check(terminalLeaves(root).count == 2 && workspace._strip?.isHidden != false && target.tabGrip?.window === target,
+          "打开第二个窗口后首窗仍隐藏自动标题并显示拖动入口")
+    drag(source, moving, to: outside)
+    check(app.windows.count == 2 && source.workspace!._tabs == [moving], "单标签拖到空地保留原窗口")
+    let body = NSMakePoint(left.midX, left.midY)
+    drag(source, moving, to: body, preview: workspace, cancel: true)
+    check(app.windows.count == 2 && workspace._tabs == [original] && source.firstResponder === active,
+          "Esc 后继续移动再松手不合并，源窗口保留输入焦点")
+    drag(source, moving, to: body, preview: workspace)
+    check(app.windows == [target] && workspace._tabs == [original, moving] && target.firstResponder === active,
+          "两个单标签窗口合并，源窗口关闭，目标末尾选中原分屏")
+    verifyShellInput(target)
+    drag(target, moving, to: outside)
+    check(app.windows.count == 2 && workspace._tabs == [original] && target.firstResponder === original.active,
+          "拆出独立窗口后原窗口保留相邻会话")
+    let detached = app.windows.last!
+    detached.setFrame(right, display: true)
+    check(detached.workspace!._tabs == [moving] && moving.root === root && moving.active.session === session
+          && detached.firstResponder === active, "拆出后原分屏树、会话与焦点保持不变")
+    verifyShellInput(detached)
+    let firstSlot = workspace.convert(NSMakePoint(workspace.bounds.midX / 2, workspace.bounds.maxY - tabBarHeight / 2), to: nil)
+    drag(detached, moving, to: target.convertPoint(toScreen: firstSlot), preview: workspace)
+    check(app.windows == [target] && workspace._tabs == [moving, original], "拖回标签栏按落点插入首位")
+    session.send(Data("exit\r".utf8))
+    check(waitFor(4) { terminalLeaves(moving.root).count == 1 && target.firstResponder === moving.active
+        && moving.active !== active }, "跨窗转移后退出 shell 只关闭对应分屏并恢复焦点")
+    verifyShellInput(target)
+    NSLog("PASS 单标签窗口合并、分屏拆出与回拖、输入和退出回调")
+}
+
 @MainActor func paneContextMenuTest() {
     let dir: URL! = URL(fileURLWithPath: (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString))
     let cfg = Config(directory: dir)
@@ -3480,6 +3598,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             tabHoverTest(cfg)
             paneContextMenuTest()
             workspaceTest(cfg)
+            tabTransferTest(cfg)
             closeDustTest(cfg)
             closeGuardTest(cfg)
             webLinkTest(cfg)

@@ -319,6 +319,8 @@ private func tabPath(_ path: String) -> String {
 }
 
 @MainActor class SessionTab: NSObject {
+    // Live PTY callbacks follow the tab when it moves between windows.
+    weak var workspace: Workspace?
     var directory: String?, directoryLabel: String?
     var name: String!
     var needsDirectoryCheck: Bool = false
@@ -486,6 +488,9 @@ class Workspace: NSView, NSMenuItemValidation {
     private var _searchScheduled: Bool = false
     private(set) var _tabs: [SessionTab] = []
     private var _current: SessionTab!
+    private var canDragTab: Bool {
+        _tabs.count > 1 || ((window?.delegate as? App)?.windows.count ?? 0) > 1
+    }
     private var _body: NSView!
     private(set) var monitor: ResourceMonitor?
     var monitorSession: MonitorHost? { _current?.active?.monitorHost }
@@ -569,12 +574,17 @@ class Workspace: NSView, NSMenuItemValidation {
     private(set) var _strip: NSScrollView!
     private(set) var _selectedGlass: XSTSelectionGlass!
     private var _dragTab: SessionTab!
+    private var dragPanel: NSPanel?
+    private weak var mergeTarget: Workspace?
+    private(set) var mergePreview: NSView?
+    private var previewIndex: Int?
     private(set) var _panePreview: DropPreview!
     private(set) var _tabPreview: DropPreview!
     private(set) var _paneBadge: DragBadge!
     private(set) var _tabBadge: DragBadge!
     private(set) var _add: CircularIconButton!
     private var _remoteFiles: CircularIconButton!
+    private var filesAccessory: NSTitlebarAccessoryViewController?
     private var _fileWindows: NSMapTable<Terminal, SFTPBrowser>!
     private var _paneReturns: NSMapTable<Terminal, PaneReturn>!
     private var _empty: (() -> Void)!
@@ -665,7 +675,7 @@ class Workspace: NSView, NSMenuItemValidation {
         }
         if bounds.width < 620 || right - left < 140 { left = 0; right = bounds.width }
         _body.frame = NSMakeRect(left, 0, right - left, max(0, bounds.height - bar))
-        _remoteFiles?.isHidden = bar == 0 || _current?.active?.hasFileTarget != true
+        _remoteFiles?.isHidden = _current?.active?.hasFileTarget != true
         _remoteFiles?.isEnabled = _current?.active?.canOpenFiles == true
         guard let _strip, let _add, let _remoteFiles else {
             _current?.root?.frame = _body.bounds
@@ -675,9 +685,12 @@ class Workspace: NSView, NSMenuItemValidation {
         let fileWidth: CGFloat = _remoteFiles.isHidden ? 0 : tabHeight + tabMargin
         _strip.frame = NSMakeRect(
             0, NSMaxY(_body.frame), max(0, NSWidth(self.bounds) - tabHeight - tabGap - tabMargin - fileWidth), bar)
-        _remoteFiles.frame = NSMakeRect(
-            NSMaxX(_strip.frame) + tabGap, NSMaxY(_body.frame) + tabGap, tabHeight, tabHeight)
-        _add.frame = NSOffsetRect(_remoteFiles.frame, fileWidth, 0)
+        if filesAccessory == nil {
+            _remoteFiles.frame = NSMakeRect(
+                bar == 0 ? bounds.width - tabHeight - tabMargin : NSMaxX(_strip.frame) + tabGap,
+                bar == 0 ? bounds.height - tabHeight : NSMaxY(_body.frame) + tabGap, tabHeight, tabHeight)
+            _add.frame = NSOffsetRect(_remoteFiles.frame, fileWidth, 0)
+        }
         self.layoutTabFrames()
         _current?.root?.frame = _body.bounds
         self.layoutSearchBar()
@@ -750,9 +763,34 @@ class Workspace: NSView, NSMenuItemValidation {
     }
     func refreshTabs() {
         guard _current != nil else { return }
-        if _tabs.count < 2 && !_current.renamed && !_current.active.hasFileTarget && (_editingTab == nil) {
+        let compact = _tabs.count == 1 && !_current.renamed && _editingTab == nil
+        (window as? TerminalWindow)?.updateTabGrip(visible: compact && canDragTab)
+        if _strip == nil && (!compact || _current.active.hasFileTarget) { createTabStrip() }
+        _remoteFiles?.contentTintColor = xColor(_config.colors()["foreground"] as? String)
+        _remoteFiles?.toolTip = XText("打开此连接的 SFTP 文件", "Open SFTP files for this connection")
+        _remoteFiles?.setAccessibilityLabel(_remoteFiles?.toolTip)
+        if let window = window as? TerminalWindow, let files = _remoteFiles {
+            if compact && _current.active.hasFileTarget {
+                if filesAccessory == nil {
+                    files.removeFromSuperview()
+                    files.frame = NSMakeRect(0, 0, 32, 28)
+                    let accessory = NSTitlebarAccessoryViewController()
+                    accessory.layoutAttribute = .right
+                    accessory.view = files
+                    filesAccessory = accessory
+                    window.addTitlebarAccessoryViewController(accessory)
+                }
+            } else if let accessory = filesAccessory {
+                if let index = window.titlebarAccessoryViewControllers.firstIndex(of: accessory) {
+                    window.removeTitlebarAccessoryViewController(at: index)
+                }
+                filesAccessory = nil
+                addSubview(files)
+            }
+        }
+        if compact {
             self.updateCompletionIndicator(_current)
-            if _strip != nil && !_strip.isHidden {
+            if _strip != nil {
                 _strip.isHidden = true
                 _add.isHidden = true
                 self.syncTabHover()
@@ -761,15 +799,9 @@ class Workspace: NSView, NSMenuItemValidation {
             self.layoutSubtreeIfNeeded()
             return
         }
-        if _strip == nil {
-            self.createTabStrip()
-        }
         _strip.isHidden = false
         _add.isHidden = false
         _add.contentTintColor = xColor(_config.colors()["foreground"] as? String)
-        _remoteFiles.contentTintColor = _add.contentTintColor
-        _remoteFiles.toolTip = XText("打开此连接的 SFTP 文件", "Open SFTP files for this connection")
-        _remoteFiles.setAccessibilityLabel(_remoteFiles.toolTip)
         _add.toolTip = XText("新标签页", "New Tab")
         _add.setAccessibilityLabel(_add.toolTip)
         let colors = _config.colors()
@@ -887,7 +919,7 @@ class Workspace: NSView, NSMenuItemValidation {
             }
         }
         _add.hover = overAdd
-        _remoteFiles.hover = overFiles
+        if filesAccessory == nil { _remoteFiles.hover = overFiles }
         let opacity: CGFloat = ((hovered != nil) && hovered == _current.button) ? 1 : 0.9
         // Never fade the current glass out when changing tabs.
         if _selectedGlass.alphaValue != opacity {
@@ -902,7 +934,7 @@ class Workspace: NSView, NSMenuItemValidation {
             }
         }
         for tab in _tabs {
-            let button: TabButton! = tab.button
+            guard let button = tab.button else { continue }
             button.hover = (button == hovered)
             let close = button.closeButton
             close?.hover = button.hover && close?.isHidden == false && pointerInVisibleRect(close, mouse)
@@ -980,10 +1012,15 @@ class Workspace: NSView, NSMenuItemValidation {
         }
     }
     @discardableResult func cancelTabDrag() -> Bool {
+        (window as? TerminalWindow)?.cancelTabGrip()
         if _dragTab == nil {
             return false
         }
-        _dragTab.button.cancelTracking()
+        _dragTab.button?.cancelTracking()
+        dragPanel?.orderOut(nil)
+        dragPanel = nil
+        mergeTarget?.clearMergePreview()
+        mergeTarget = nil
         _dragTab = nil
         _tabBadge?.removeFromSuperview()
         _tabBadge = nil
@@ -994,7 +1031,8 @@ class Workspace: NSView, NSMenuItemValidation {
     }
     func reorderTab(_ tab: SessionTab!, atEvent event: NSEvent!) {
         guard let from = _tabs.firstIndex(of: tab) else { return }
-        if from == NSNotFound || tab != _current || _tabs.count < 2 {
+        guard tab === _current, canDragTab, let window else {
+            cancelTabDrag()
             return
         }
         let drop = event.type == NSEvent.EventType.leftMouseUp
@@ -1004,13 +1042,49 @@ class Workspace: NSView, NSMenuItemValidation {
         if _dragTab == nil {
             _dragTab = tab
             _tabBadge = DragBadge(name: tab.name, config: _config, limit: NSWidth(self.bounds))
-            self.addSubview(_tabBadge, positioned: .above, relativeTo: nil)
+            // Keep the source window key and let mouse events pass through the badge.
+            let panel = NSPanel(contentRect: _tabBadge.bounds, styleMask: [.borderless, .nonactivatingPanel],
+                                backing: .buffered, defer: false)
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.ignoresMouseEvents = true
+            panel.level = .floating
+            panel.appearance = window.effectiveAppearance
+            panel.contentView?.addSubview(_tabBadge)
+            dragPanel = panel
             xRevealContent(_tabBadge, Double(PaneLiftMs) / 1000.0)
             self.syncTabHover()
         }
         let point: NSPoint = event.locationInWindow
+        let screen = window.convertPoint(toScreen: point)
+        let outside = !window.frame.contains(screen)
+        if !drop, let panel = dragPanel {
+            let area = NSScreen.screens.first { $0.frame.contains(screen) }?.visibleFrame ?? window.screen?.visibleFrame ?? window.frame
+            let size = panel.frame.size
+            let x = screen.x + size.width + 12 > area.maxX ? screen.x - size.width - 12 : screen.x + 12
+            let y = screen.y - size.height - 10 < area.minY ? screen.y + 10 : screen.y - size.height - 10
+            panel.setFrameOrigin(NSMakePoint(x, y))
+            if !panel.isVisible { panel.orderFront(nil) }
+        }
+        if outside {
+            _tabPreview?.removeFromSuperview()
+            _tabPreview = nil
+            let app = window.delegate as? App
+            if drop {
+                cancelTabDrag()
+                app?.finishTabDrag(tab, from: self, screenPoint: screen)
+            } else {
+                let target = app?.tabTarget(at: screen, from: window)
+                if mergeTarget !== target { mergeTarget?.clearMergePreview() }
+                mergeTarget = target
+                target?.previewMerge(tab, at: screen)
+            }
+            return
+        }
+        mergeTarget?.clearMergePreview()
+        mergeTarget = nil
         var to = from
-        if pointerInVisibleRect(_strip.contentView, point) {
+        if let strip = _strip, !strip.isHidden, pointerInVisibleRect(strip.contentView, point) {
             let x: CGFloat = _buttons.convert(point, from: nil).x
             var i: UInt = 0
             while i < _tabs.count {
@@ -1024,7 +1098,6 @@ class Workspace: NSView, NSMenuItemValidation {
             }
         }
         if !drop {
-            _tabBadge.follow(self.convert(point, from: nil))
             if to == from {
                 _tabPreview?.removeFromSuperview()
                 _tabPreview = nil
@@ -1042,10 +1115,8 @@ class Workspace: NSView, NSMenuItemValidation {
             _tabPreview.showSlot(slot, target: _buttons)
             return
         }
-        self.cancelTabDrag()
-        if from == to {
-            return
-        }
+        cancelTabDrag()
+        guard from != to else { return }
         let moving = Array(_tabs[min(from, to)...max(from, to)])
         let slots = moving.map { $0.button.frame }
         let glass: NSRect = _selectedGlass.frame
@@ -1066,6 +1137,113 @@ class Workspace: NSView, NSMenuItemValidation {
         }
         animatePlacement(_selectedGlass, glass, _buttons)
     }
+    // Move a tab without stopping its PTY or rebuilding its split hierarchy.
+    @discardableResult
+    func takeTab(_ tab: SessionTab) -> Bool {
+        guard canDragTab, let index = _tabs.firstIndex(of: tab) else { return false }
+        cancelTabDrag()
+        if tab == _editingTab { finishRename(true) }
+        if tab == _current {
+            finishPaneTitle(true)
+            if _tabs.count == 1 && _searchBar != nil { closeSearch(nil) }
+        }
+        _tabs.remove(at: index)
+        tab.button?.fill?.removeFromSuperview()
+        tab.button?.removeFromSuperview()
+        tab.button = nil
+        if _tabs.isEmpty {
+            _current = nil
+            tab.root.removeFromSuperview()
+        } else if tab == _current {
+            showTab(_tabs[min(index, _tabs.count - 1)])
+        } else {
+            refreshTabs()
+        }
+        return true
+    }
+
+    func closeWhenEmpty() {
+        if _tabs.isEmpty { _empty?() }
+    }
+
+    func adoptTab(_ tab: SessionTab, at index: Int? = nil) {
+        guard !_tabs.contains(tab) else { return }
+        if let source = tab.workspace, source !== self {
+            // Include hidden shells underneath nested SSH panes.
+            for leaf in terminalLeaves(tab.root) {
+                var current: Terminal? = leaf
+                while let pane = current {
+                    if let browser = source._fileWindows?.object(forKey: pane) {
+                        if _fileWindows == nil { _fileWindows = NSMapTable.weakToStrongObjects() }
+                        _fileWindows.setObject(browser, forKey: pane)
+                        source._fileWindows.removeObject(forKey: pane)
+                    }
+                    guard let link = source._paneReturns?.object(forKey: pane) else { break }
+                    if _paneReturns == nil { _paneReturns = NSMapTable.weakToStrongObjects() }
+                    _paneReturns.setObject(link, forKey: pane)
+                    source._paneReturns.removeObject(forKey: pane)
+                    current = link.previous
+                }
+            }
+        }
+        tab.workspace = self
+        _tabs.insert(tab, at: max(0, min(index ?? _tabs.count, _tabs.count)))
+        tab.directoryLabel = nil
+        showTab(tab)
+        updateDirectory(tab)
+    }
+
+    func tabInsertionIndex(screenPoint: NSPoint) -> Int {
+        guard let window else { return _tabs.count }
+        let point = window.convertPoint(fromScreen: screenPoint)
+        if let strip = _strip, !strip.isHidden {
+            guard pointerInVisibleRect(strip, point) else { return _tabs.count }
+            let x = _buttons.convert(point, from: nil).x
+            return _tabs.firstIndex { x < $0.button.frame.midX } ?? _tabs.count
+        }
+        let local = convert(point, from: nil)
+        return local.y >= bounds.maxY - tabBarHeight && local.x < bounds.midX ? 0 : _tabs.count
+    }
+
+    private func clearMergePreview() {
+        mergePreview?.removeFromSuperview()
+        mergePreview = nil
+        previewIndex = nil
+    }
+
+    // Preview the resulting tab order without laying out or resizing the live PTYs.
+    private func previewMerge(_ tab: SessionTab, at point: NSPoint) {
+        let index = tabInsertionIndex(screenPoint: point)
+        guard previewIndex != index else { return }
+        clearMergePreview()
+        let row = DragOverlay(frame: NSMakeRect(0, bounds.maxY - tabBarHeight, bounds.width, tabBarHeight))
+        row.wantsLayer = true
+        row.setAccessibilityElement(false)
+        let theme = WindowTheme(_config.colors())
+        row.layer?.backgroundColor = theme.background.cgColor
+        let width = bounds.width - 2 * tabMargin + tabGap
+        let count = min(_tabs.count + 1, max(2, Int(width / 108)))
+        let start = min(max(0, index - count / 2), _tabs.count + 1 - count)
+        let step = width / CGFloat(count)
+        for i in start..<(start + count) {
+            let incoming = i == index
+            let entry = incoming ? tab : _tabs[i < index ? i : i - 1]
+            let pill = TabFill(frame: NSMakeRect(tabMargin + CGFloat(i - start) * step, 5, step - tabGap, tabPillHeight))
+            pill.tint = incoming ? theme.accent.withAlphaComponent(0.32) : theme.panel
+            let title = NSTextField(labelWithString: entry.name)
+            title.font = xInterfaceFont(13, incoming ? .semibold : .regular)
+            title.textColor = theme.foreground
+            title.alignment = .center
+            title.lineBreakMode = .byTruncatingMiddle
+            title.frame = pill.bounds.insetBy(dx: 8, dy: floor((tabPillHeight - title.intrinsicContentSize.height) / 2))
+            pill.addSubview(title)
+            row.addSubview(pill)
+        }
+        addSubview(row, positioned: .above, relativeTo: nil)
+        mergePreview = row
+        previewIndex = index
+    }
+
     func showTab(_ tab: SessionTab!) {
         self.cancelTabDrag()
         self.finishPaneTitle(true)
@@ -1108,11 +1286,11 @@ class Workspace: NSView, NSMenuItemValidation {
         }
     }
     // Refresh even when a custom title suppresses automatic directory labels.
-    private func refreshLogin(_ pane: Terminal) {
-        let changed = pane.refreshLogin { [weak self, weak pane] in
-            guard let self, let pane else { return }
-            self.refreshLogin(pane)
-            if self._current?.active === pane { self.updateDirectory(self._current) }
+    private func refreshLogin(_ pane: Terminal, in tab: SessionTab) {
+        let changed = pane.refreshLogin { [weak tab, weak pane] in
+            guard let tab, let workspace = tab.workspace, let pane else { return }
+            workspace.refreshLogin(pane, in: tab)
+            if tab.active === pane { workspace.updateDirectory(tab) }
         }
         guard changed else { return }
         _fileWindows?.object(forKey: pane)?.close()
@@ -1122,7 +1300,7 @@ class Workspace: NSView, NSMenuItemValidation {
     }
     func updateDirectory(_ tab: SessionTab!) {
         guard let tab, _tabs.contains(tab) else { return }
-        refreshLogin(tab.active)
+        refreshLogin(tab.active, in: tab)
         if tab.renamed || tab == _editingTab { return }
         let session = tab.active.session
         let remote = session.remoteHost?["name"] as? String ?? tab.active.remoteTitle()
@@ -1159,34 +1337,34 @@ class Workspace: NSView, NSMenuItemValidation {
         }
         tab.needsDirectoryCheck = true
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(400)) {
-            [weak weakOwner = self, weak owner = tab] in
+            [weak owner = tab] in
             let entry = owner
             entry?.needsDirectoryCheck = false
-            weakOwner?.updateDirectory(entry)
+            entry?.workspace?.updateDirectory(entry)
         }
     }
     func newPaneForTab(_ tab: SessionTab!) -> Terminal {
         let session = Session()
         let pane = Terminal(config: _config, session: session)
         pane.autoresizingMask = [NSView.AutoresizingMask.width, NSView.AutoresizingMask.height]
-        pane.paneDrag = { [weak workspace = self, weak view = pane] event in
-            workspace?.dragPane(view, event: event)
+        pane.paneDrag = { [weak view = pane, weak owner = tab] event in
+            owner?.workspace?.dragPane(view, event: event)
         }
-        pane.renamePane = { [weak workspace = self, weak view = pane] in
-            workspace?.editPaneTitle(view)
+        pane.renamePane = { [weak view = pane, weak owner = tab] in
+            owner?.workspace?.editPaneTitle(view)
         }
-        pane.addContextItems = { [weak workspace = self, weak view = pane] menu in
-            workspace?.addContextItems(menu, pane: view)
+        pane.addContextItems = { [weak view = pane, weak owner = tab] menu in
+            owner?.workspace?.addContextItems(menu, pane: view)
         }
-        pane.commandFinished = { [weak workspace = self, weak owner = tab] duration in
-            workspace?.commandFinishedInTab(owner, duration: duration)
+        pane.commandFinished = { [weak owner = tab] duration in
+            owner?.workspace?.commandFinishedInTab(owner, duration: duration)
         }
-        pane.focused = { [weak workspace = self, weak view = pane, weak owner = tab] in
-            let t = owner
-            if (t != nil) && view?.window != nil {
+        pane.focused = { [weak view = pane, weak owner = tab] in
+            let workspace = owner?.workspace
+            if (owner != nil) && view?.window != nil {
                 // Split creation and removal can set tab.active before AppKit switches focus.
                 let showingFiles = workspace?._remoteFiles?.isHidden == false
-                t?.active = view
+                owner?.active = view
                 workspace?.monitor?.refresh()
                 if showingFiles != (view?.hasFileTarget == true) {
                     workspace?.refreshTabs()
@@ -1194,16 +1372,16 @@ class Workspace: NSView, NSMenuItemValidation {
                 workspace?.bindSearchPane()
                 view?.window?.initialFirstResponder = view
             }
-            workspace?.scheduleDirectoryCheck(t)
+            workspace?.scheduleDirectoryCheck(owner)
         }
-        session.output = { [weak workspace = self, weak view = pane, weak owner = tab] bytes in
+        session.output = { [weak view = pane, weak owner = tab] bytes in
             view?.consume(bytes as Data)
             if owner?.active == view {
-                workspace?.scheduleDirectoryCheck(owner)
+                owner?.workspace?.scheduleDirectoryCheck(owner)
             }
         }
-        session.ended = { [weak workspace = self, weak view = pane, weak owner = tab] in
-            workspace?.sessionEnded(view, tab: owner)
+        session.ended = { [weak view = pane, weak owner = tab] in
+            owner?.workspace?.sessionEnded(view, tab: owner)
         }
         return pane
     }
@@ -1223,6 +1401,7 @@ class Workspace: NSView, NSMenuItemValidation {
         return error
     }
     func insertTabAfterCurrent(_ tab: SessionTab!) {
+        tab.workspace = self
         let index = _current.flatMap { _tabs.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
         _tabs.insert(tab, at: index)
     }
@@ -1245,7 +1424,7 @@ class Workspace: NSView, NSMenuItemValidation {
     }
     @objc func openRemoteFiles(_ sender: AnyObject!) {
         guard let pane = _current?.active, let window else { return }
-        refreshLogin(pane)
+        refreshLogin(pane, in: _current)
         guard pane.canOpenFiles else { return }
         let profile = pane.session.remoteHost
         let path = pane.session.controlPath
@@ -2188,6 +2367,7 @@ class Workspace: NSView, NSMenuItemValidation {
         }
     }
     func stop() {
+        clearMergePreview()
         for panel in tools { panel.stop() }
         monitor = nil
         otpPanel = nil

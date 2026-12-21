@@ -31,7 +31,7 @@ if [[ -n "${XST_RELEASE_REPOSITORY:-}" ]]; then
   [[ "$XST_RELEASE_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || { echo '更新仓库应为 owner/repo' >&2; exit 2; }
   /usr/libexec/PlistBuddy -c "Set :XSTReleaseRepository $XST_RELEASE_REPOSITORY" "$contents/Info.plist"
 fi
-mac_icon="assets/icons/cursor-cat/xst-white.svg"
+mac_icon="assets/icons/cursor-cat/xst-rounded.svg"
 for size in 16 32 128 256 512; do
   for factor in 1 2; do
     suffix=''
@@ -79,7 +79,7 @@ cp "$contents/Info.plist" "$helper/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier com.quwei.xst.settings' -c 'Set :CFBundleExecutable xst-settings' -c 'Set :CFBundleName xst Settings' -c 'Delete :CFBundleIconFile' -c 'Add :LSUIElement bool true' "$helper/Contents/Info.plist"
 cp "$contents"/Resources/{DockPrompt,DockCursorCat,MenuPromptTemplate*,MenuCursorCatTemplate*}.png "$helper/Contents/Resources/"
 sips -z 80 80 assets/xst.png --out "$helper/Contents/Resources/ClassicPreview.png" >/dev/null
-sips -z 80 80 assets/icons/cursor-cat/xst.png --out "$helper/Contents/Resources/CursorCatPreview.png" >/dev/null
+sips -s format png -z 80 80 assets/icons/cursor-cat/xst-transparent.svg --out "$helper/Contents/Resources/CursorCatPreview.png" >/dev/null
 cp apps/common/colors.json "$helper/Contents/Resources/"
 bash scripts/compile-macos.sh helper "$arch" "$helper/Contents/MacOS/xst-settings"
 xcrun swiftc -swift-version 6 -parse-as-library -O -target "$arch-apple-macosx$MACOSX_DEPLOYMENT_TARGET" \
@@ -99,18 +99,17 @@ if [[ $mode == dmg ]]; then
   version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$contents/Info.plist")
   stage=$(mktemp -d "$PWD/build/.dmg.XXXXXX")
   trap 'rm -rf "$stage"' EXIT
-  mkdir "$stage/payload"
-  ditto "$bundle" "$stage/payload/xst.app"
-  ln -s /Applications "$stage/payload/Applications"
   image="build/xst-$version-macos-${arch/x86_64/amd64}.dmg"
-  # Leave room for HFS+ metadata even when the application itself is very small.
-  payload_kib=$(du -sk "$stage/payload" | awk '{print $1}')
-  size_mib=$(( (payload_kib + 1023) / 1024 + 32 ))
+  # Write Finder metadata directly so the same layout ships from headless CI.
+  tools=build/dmg-tools
+  if [[ ! -x "$tools/bin/python" ]]; then python3 -m venv "$tools"; fi
+  "$tools/bin/python" -m pip install --disable-pip-version-check --quiet 'dmgbuild==1.6.7'
+  sips -s format png assets/install-macos.svg --out "$stage/install.png" >/dev/null
+  sips -s format png -z 648 944 assets/install-macos.svg --out "$stage/install@2x.png" >/dev/null
   for attempt in 1 2 3; do
     candidate="$stage/installer-$attempt.dmg"
-    echo "Creating $image (HFS+, ${size_mib} MiB, attempt $attempt/3)"
-    if hdiutil create -fs HFS+ -size "${size_mib}m" -format UDZO -volname "xst $version" \
-        -srcfolder "$stage/payload" "$candidate"; then
+    if "$tools/bin/dmgbuild" -s scripts/dmg-settings.py -D "background=$stage/install.png" \
+        "xst $version" "$candidate"; then
       break
     else
       status=$?
@@ -120,5 +119,6 @@ if [[ $mode == dmg ]]; then
   done
   hdiutil verify "$candidate"
   mv "$candidate" "$image"
+  (cd build && shasum -a 256 "${image##*/}" > "${image##*/}.sha256")
   echo "$PWD/$image"
 fi

@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="472" height="324" viewBox="0 0 472 324">
+  <defs>
+    <linearGradient id="paper" x2=".85" y2="1">
+      <stop stop-color="#fff0e5"/><stop offset=".42" stop-color="#fff5fb"/><stop offset=".72" stop-color="#f3efff"/><stop offset="1" stop-color="#dcefff"/>
+    </linearGradient>
+    <linearGradient id="thread">
+      <stop stop-color="#a584ff"/><stop offset=".5" stop-color="#fa589d"/><stop offset="1" stop-color="#ec5179"/>
+    </linearGradient>
+    <radialGradient id="wool" cx=".33" cy=".18" r=".9">
+      <stop stop-color="#ffbf71"/><stop offset=".48" stop-color="#ff628c"/><stop offset="1" stop-color="#b32985"/>
+    </radialGradient>
+    <g id="paw" fill="#9472dc">
+      <ellipse cx="-7" cy="-3" rx="2.1" ry="3.1" transform="rotate(-22 -7 -3)"/>
+      <ellipse cx="-2.6" cy="-7" rx="2.2" ry="3.2"/>
+      <ellipse cx="2.6" cy="-7" rx="2.2" ry="3.2"/>
+      <ellipse cx="7" cy="-3" rx="2.1" ry="3.1" transform="rotate(22 7 -3)"/>
+      <path d="M-6 3 Q0 -6 6 3 C10 10 3 7 0 7 C-3 7 -10 10 -6 3"/>
+    </g>
+  </defs>
+  <rect width="472" height="324" fill="url(#paper)"/>
+  <g text-anchor="middle" font-family="PingFang SC, sans-serif">
+    <text x="236" y="56" font-size="23" font-weight="600" fill="#3e285c">领我回家，我帮你抓 Bug！</text>
+    <text x="236" y="287" font-size="15" font-weight="500" fill="#5a5077">把 xst 拖进「应用程序」即可安装</text>
+  </g>
+  <g transform="translate(-4 31) scale(.8)">
+  <use href="#paw" transform="translate(197 132) rotate(53) scale(.84)" opacity=".42"/>
+  <use href="#paw" transform="translate(226 119) rotate(75)" opacity=".64"/>
+  <use href="#paw" transform="translate(249 134) rotate(117) scale(.9)" opacity=".78"/>
+  <path d="M184 165 C220 202 239 136 281 171 C314 198 342 148 319 135 Q305 127 297 144 C284 116 246 144 279 170 S334 196 359 161" fill="none" stroke="url(#thread)" stroke-width="4.5" stroke-linecap="round"/>
+  <g transform="translate(367 154)">
+    <ellipse cy="24" rx="20" ry="4" fill="#993ab0" opacity=".13"/>
+    <circle r="22" fill="url(#wool)"/>
+    <g fill="none" stroke="#ffdbbb" stroke-opacity=".7" stroke-width="2.1" stroke-linecap="round">
+      <path d="M-18 -9 Q-5 -6 3 -20 M-20 -4 Q0 -1 9 -18 M-20 2 Q0 5 14 -14 M-18 8 Q6 10 18 -9"/>
+      <path d="M-14 10 Q-11 14 -11 17 M-9 10 Q-5 14 -5 19 M-3 9 Q2 14 2 20 M3 7 Q10 12 9 18 M8 4 Q16 9 15 13 M13 0 L19 6"/>
+    </g>
+  </g>
+  <path d="M398 143 L410 154 398 165" fill="none" stroke="#d44c92" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>
