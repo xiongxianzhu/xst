@@ -132,6 +132,8 @@ final class SettingsWindow: XSTWindow {
 
 #if TERMINAL
 final class WindowTint: NSView {
+    // Keep the transparent content clipped by Core Animation's antialiased curve.
+    private static let windowCornerRadius: CGFloat = 12
     let config: Config
     let wallpaper: Wallpaper
     let ground = CALayer()
@@ -144,6 +146,9 @@ final class WindowTint: NSView {
         super.init(frame: window.contentView?.bounds ?? .zero)
         autoresizingMask = [.width, .height]
         wantsLayer = true
+        layer?.cornerRadius = Self.windowCornerRadius
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
         window.contentView = self
         (window as? XSTWindow)?.dialogWallpaper = photo
 

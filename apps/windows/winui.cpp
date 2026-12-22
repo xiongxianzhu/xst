@@ -489,8 +489,20 @@ static int frameInset(HWND w) {
     DwmGetWindowAttribute(w,DWMWA_VISIBLE_FRAME_BORDER_THICKNESS,&border,sizeof border);
     return int(border);
 }
+static bool useSystemFrameCorners(HWND w) {
+    // A window region is a 1-bit mask and produces stair-stepped corners.
+    // Windows 11's DWM compositor can draw the same frame with antialiasing.
+    if (!SetWindowRgn(w,nullptr,TRUE))
+        return false;
+    DWM_WINDOW_CORNER_PREFERENCE preference=DWMWCP_ROUND;
+    if (FAILED(DwmSetWindowAttribute(w,DWMWA_WINDOW_CORNER_PREFERENCE,
+                                     &preference,sizeof preference)))
+        return false;
+    return true;
+}
 static void clipFrame(HWND w) {
     if (IsIconic(w)) return;
+    if (useSystemFrameCorners(w)) return;
     if (IsZoomed(w)) {
         SetWindowRgn(w,nullptr,TRUE);
         return;
@@ -835,6 +847,10 @@ class GlassBar final : public WindowBar {
         island.Close();
     }
     void resize(int w, int h) override {
+        // DWM may rebuild the non-client frame after activation, theme or DPI
+        // changes. Reassert the extended title bar before moving the island.
+        if (titleBar)
+            titleBar.ExtendsContentIntoTitleBar(true);
         island.SiteBridge().MoveAndResize({0,0,std::max(1,w),std::max(1,h)});
         if (titleBar && w > 0) {
             double scale = GetDpiForWindow(host) / 96.;

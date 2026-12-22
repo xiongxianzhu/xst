@@ -1097,9 +1097,13 @@ struct Workspace {
         if (findBar) findBar->theme(config);
         BOOL darkTitle = dark;
         DwmSetWindowAttribute(hwnd, 20, &darkTitle, sizeof darkTitle);
-        COLORREF border = 0xfffffffe; // DWMWA_COLOR_NONE
-        DwmSetWindowAttribute(hwnd, 34, &border, sizeof border);
         auto frameColors = chrome(dark);
+        // DWMWA_COLOR_NONE is ignored by older DWM builds and leaves a pale
+        // frame around a transparent client area. Match the border to the
+        // window surface so the fallback frame never becomes a bright halo.
+        COLORREF border = frameColors.surface;
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof border);
+        DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &border, sizeof border);
         DwmSetWindowAttribute(hwnd, 36, &frameColors.text, sizeof frameColors.text);
         memcpy(ansi, dark ? xst_dark_ansi : xst_light_ansi, sizeof ansi);
         std::wistringstream colors(config[dark ? L"dark-ansi" : L"light-ansi"]);
@@ -1843,7 +1847,8 @@ static void showEditor(HWND owner, bool rename, int initialSection) {
     RECT r;
     GetWindowRect(owner, &r);
     HWND w = CreateWindowExW(WS_EX_CONTROLPARENT, L"xst-editor",
-                             rename ? L"标签名称" : L"xst 设置", WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | (rename ? 0 : WS_MAXIMIZEBOX),
+                             rename ? L"标签名称" : L"xst 设置",
+                             WS_OVERLAPPED | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | (rename ? 0 : WS_MAXIMIZEBOX),
                              r.left + dip(owner, 24), r.top + dip(owner, 24), dip(owner, rename ? 380 : 776),
                              dip(owner, rename ? 220 : 560), owner, nullptr, instance, e);
     if (w) {
@@ -2628,7 +2633,9 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(w, m, wp, lp);
 }
 static HWND newWindow() {
-    HWND w = CreateWindowExW(0, L"xst-terminal", L"xst", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+    HWND w = CreateWindowExW(0, L"xst-terminal", L"xst",
+                             WS_OVERLAPPED | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+                             CW_USEDEFAULT,
                              CW_USEDEFAULT, 960, 600, nullptr, nullptr, instance, nullptr);
     if (w) {
         ShowWindow(w, SW_SHOW);
