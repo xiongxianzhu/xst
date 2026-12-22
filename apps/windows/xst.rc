@@ -1,6 +1,6 @@
 #include "icon_resources.h"
 XST_ICON_CURSOR_CAT ICON "assets/icons/cursor-cat/xst.ico"
-XST_MARK_CURSOR_CAT RCDATA "assets/icons/cursor-cat/xst.svg"
+XST_MARK_CURSOR_CAT RCDATA "assets/icons/cursor-cat/xst-transparent.svg"
 XST_ICON_CLASSIC ICON "xst.ico"
 XST_ICON_CLASSIC_WHITE ICON "xst-classic-white.ico"
 XST_MARK_CLASSIC RCDATA "assets/xst.svg"

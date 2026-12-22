@@ -131,6 +131,8 @@ final class SettingsWindow: XSTWindow {
 #endif
 
 #if TERMINAL
+import XstPlatform
+
 final class WindowTint: NSView {
     // Keep the transparent content clipped by Core Animation's antialiased curve.
     private static let windowCornerRadius: CGFloat = 12
@@ -225,10 +227,77 @@ final class WindowTint: NSView {
     }
 }
 
+private final class TabGrip: CircularIconButton {
+    private var press: NSPoint?
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .openHand)
+    }
+    override func mouseDown(with event: NSEvent) {
+        press = event.locationInWindow
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard let press, let workspace = (window as? TerminalWindow)?.workspace,
+            workspace._tabs.count == 1, let tab = workspace._tabs.first else { return }
+        let point = event.locationInWindow
+        guard isHighlighted || paneDragThresholdReached(point.x - press.x, point.y - press.y, 1) != 0 else { return }
+        isHighlighted = true
+        workspace.reorderTab(tab, atEvent: event)
+    }
+    override func mouseUp(with event: NSEvent) {
+        defer { cancelDrag() }
+        guard isHighlighted, let workspace = (window as? TerminalWindow)?.workspace,
+            workspace._tabs.count == 1, let tab = workspace._tabs.first else { return }
+        workspace.reorderTab(tab, atEvent: event)
+    }
+    func cancelDrag() {
+        press = nil
+        isHighlighted = false
+    }
+}
+
 final class TerminalWindow: XSTWindow {
     var workspace: Workspace?
     var tint: WindowTint?
     var releaseAccessory: NSTitlebarAccessoryViewController?
+    private var gripAccessory: NSTitlebarAccessoryViewController?
+    var tabGrip: NSView? { gripAccessory?.view }
+
+    func cancelTabGrip() {
+        (tabGrip as? TabGrip)?.cancelDrag()
+    }
+
+    func updateTabGrip(visible: Bool) {
+        guard visible else {
+            guard let gripAccessory else { return }
+            cancelTabGrip()
+            if let index = titlebarAccessoryViewControllers.firstIndex(of: gripAccessory) {
+                removeTitlebarAccessoryViewController(at: index)
+            }
+            self.gripAccessory = nil
+            return
+        }
+        if gripAccessory == nil {
+            let grip = TabGrip(frame: NSMakeRect(0, 0, 32, 28))
+            grip.isBordered = false
+            grip.imagePosition = .imageOnly
+            grip.image = NSImage(systemSymbolName: "square.on.square", accessibilityDescription: nil)
+            grip.addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect,
+                .mouseEnteredAndExited], owner: grip, userInfo: nil))
+            let accessory = NSTitlebarAccessoryViewController()
+            accessory.layoutAttribute = .right
+            accessory.view = grip
+            gripAccessory = accessory
+            addTitlebarAccessoryViewController(accessory)
+        }
+        let hint = XText("拖到另一个窗口合并标签页", "Drag to another window to merge tabs")
+        tabGrip?.toolTip = hint
+        tabGrip?.setAccessibilityLabel(hint)
+        if let config = dialogConfig {
+            (tabGrip as? TabGrip)?.contentTintColor = xColor(config.colors()["foreground"] as? String)
+        }
+    }
 
     @objc func selectFromWindowMenu(_ sender: Any?) {
         deminiaturize(nil)
@@ -236,7 +305,12 @@ final class TerminalWindow: XSTWindow {
     }
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown, event.keyCode == 53, workspace?.cancelTabDrag() == true { return }
+        if event.type == .leftMouseDown, event.clickCount == 2, let tabGrip,
+            pointerInVisibleRect(tabGrip, event.locationInWindow) { return }
+        if event.type == .keyDown, event.keyCode == 53 {
+            cancelTabGrip()
+            if workspace?.cancelTabDrag() == true { return }
+        }
         super.sendEvent(event)
         guard isKeyWindow else { return }
         // Resolve the topmost control after AppKit dispatches tracking events.

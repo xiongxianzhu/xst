@@ -58,6 +58,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
     }
 
     @objc func newWindow(_ sender: Any?) {
+        createWindow()
+    }
+
+    private func createWindow(moving: (tab: SessionTab, source: Workspace, point: NSPoint)? = nil) {
         let window = TerminalWindow(
             contentRect: NSRect(x: 0, y: 0, width: 840, height: 510),
             styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
@@ -100,18 +104,53 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         workspace.empty = { [weak window] in window?.performClose(nil) }
         window.workspace = workspace
         window.center()
-        if let last = windows.last?.frame {
+        if let moving {
+            let point = moving.point
+            window.setFrameTopLeftPoint(NSPoint(x: point.x - window.frame.width / 2, y: point.y + 48))
+            if let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) {
+                window.setFrame(window.constrainFrameRect(window.frame, to: screen), display: false)
+            }
+        } else if let last = windows.last?.frame {
             window.cascadeTopLeft(from: NSPoint(x: last.minX + 20, y: last.maxY - 20))
         }
         windows.append(window)
         // Give the PTY its actual grid before activating the new window.
         tint.layoutSubtreeIfNeeded()
-        workspace.newTab(nil)
+        if let moving {
+            guard moving.source.takeTab(moving.tab) else { return window.close() }
+            workspace.adoptTab(moving.tab)
+        } else {
+            workspace.newTab(nil)
+            if windows.count == 2 { windows.first?.workspace?.refreshTabs() }
+        }
         tint.updateBackground()
         refreshReleaseButtons()
         menus()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func tabTarget(at point: NSPoint, from origin: NSWindow) -> Workspace? {
+        let number = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
+        return windows.first {
+            $0 !== origin && $0.windowNumber == number && $0.isVisible && !$0.isMiniaturized && $0.attachedSheet == nil
+        }?.workspace
+    }
+
+    // Completes a drag after the pointer leaves the source window.
+    func finishTabDrag(_ tab: SessionTab, from source: Workspace, screenPoint: NSPoint) {
+        guard let origin = source.window, origin.attachedSheet == nil,
+            windows.contains(where: { $0 === origin }), source._tabs.contains(tab) else { return }
+        guard let workspace = tabTarget(at: screenPoint, from: origin), let target = workspace.window else {
+            guard source._tabs.count > 1 else { return }
+            createWindow(moving: (tab, source, screenPoint))
+            return
+        }
+        let index = workspace.tabInsertionIndex(screenPoint: screenPoint)
+        guard source.takeTab(tab) else { return }
+        workspace.adoptTab(tab, at: index)
+        target.makeKeyAndOrderFront(nil)
+        source.closeWhenEmpty()
     }
 
     @objc func dockTab(_ sender: Any?) {
@@ -167,6 +206,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         guard let window = notification.object as? TerminalWindow else { return }
         window.workspace?.stop()
         windows.removeAll { $0 === window }
+        if windows.count == 1 { windows.first?.workspace?.refreshTabs() }
         if windows.isEmpty { NSApp.terminate(self) } else { menus() }
     }
 
