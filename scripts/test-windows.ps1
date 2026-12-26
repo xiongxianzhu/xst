@@ -234,9 +234,10 @@ $previousConfig = $env:XST_CONFIG_DIR
 $previousTerminfo = $env:TERMINFO
 $env:XST_CONFIG_DIR = $runDir
 $env:TERMINFO = $runDir
+$launchDir = (New-Item -Type Directory -Path (Join-Path $runDir "资源管理器 & xst's 文件夹")).FullName
 [IO.File]::WriteAllText((Join-Path $runDir 'settings.ini'), "appearance=system`r`nlight-ansi=legacy-palette`r`nshell=powershell.exe -NoLogo -NoProfile`r`nkey.tab=Ctrl+Shift+Y`r`n")
 try {
-    $app = Start-Process -FilePath "$OutputDirectory/xst.exe" -WorkingDirectory $runDir -PassThru
+    $app = Start-Process -FilePath "$OutputDirectory/xst.exe" -WorkingDirectory $launchDir -PassThru
 } finally {
     $env:XST_CONFIG_DIR = $previousConfig
     $env:TERMINFO = $previousTerminfo
@@ -250,11 +251,18 @@ function Invoke-Action([int]$id) {
     [XstTestWindow]::SendMessage($handle,0x111,[IntPtr](100+$id),[IntPtr]::Zero) | Out-Null
     Start-Sleep -Milliseconds 250
 }
-function Record-Shell([string]$name) {
+function Record-Shell([string]$name, [string]$expectedDirectory) {
+    if ($expectedDirectory) {
+        $cwdReport = Join-Path $runDir "$name-cwd"
+        Send-Command ("[IO.File]::WriteAllText('" + $cwdReport.Replace("'","''") + "',(Get-Location).Path)")
+    }
     Send-Command ('[IO.File]::WriteAllText(''{0}'', "$PID $([Console]::WindowWidth) $([Console]::WindowHeight) $env:TERM")' -f (Join-Path $runDir $name).Replace("'","''"))
     $path = Join-Path $runDir $name
     for ($i=0; $i -lt 150; $i++) {
         if ((Test-Path -LiteralPath $path) -and (Get-Item -LiteralPath $path).Length) {
+            if ($expectedDirectory -and [IO.File]::ReadAllText($cwdReport) -ne $expectedDirectory) {
+                throw "$name 工作目录与预期不符，应为 $expectedDirectory，实际为 $([IO.File]::ReadAllText($cwdReport))"
+            }
             return ((Get-Content -Raw -LiteralPath $path) -split ' ')
         }
         Start-Sleep -Milliseconds 100
@@ -338,11 +346,7 @@ try {
         $condition=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$title)
         if (!$terminalUi.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)) { throw "未找到菜单 $title" }
     }
-    # The test launches xst from a temporary directory, distinct from the user's home.
-    $cwdReport=Join-Path $runDir 'initial-cwd'
-    Send-Command ("[IO.File]::WriteAllText('" + $cwdReport.Replace("'","''") + "',(Get-Location).Path)")
-    $first=Record-Shell 'first'
-    if ([IO.File]::ReadAllText($cwdReport) -ne [Environment]::GetFolderPath('UserProfile')) { throw '首个终端未从用户主目录启动' }
+    $first=Record-Shell 'first' $launchDir
     if ($first[3] -ne 'xterm-256color') { throw 'Shell 未收到 xterm-256color' }
     Send-Command 'Start-Sleep -Seconds 30'
     Start-Sleep -Milliseconds 200
@@ -752,7 +756,7 @@ try {
     foreach ($kind in 0,1) {
         if ($windowIcons[$kind] -eq $otherCatIcons[$kind]) { throw '新窗口使用了默认猫图标' }
     }
-    $windowShell=Record-Shell 'window'
+    $windowShell=Record-Shell 'window' ([Environment]::GetFolderPath('UserProfile'))
     Send-Command 'exit'
     Start-Sleep -Milliseconds 600
     $handle=$firstWindow
@@ -771,7 +775,7 @@ try {
     (Get-Content -Raw (Join-Path $runDir 'settings.ini')).Replace('close-behavior=close','close-behavior=tray') | Set-Content (Join-Path $runDir 'settings.ini') -Encoding utf8
     $env:XST_CONFIG_DIR = $runDir
     try {
-        $app=Start-Process -FilePath "$OutputDirectory/xst.exe" -WorkingDirectory $runDir -PassThru
+        $app=Start-Process -FilePath "$OutputDirectory/xst.exe" -ArgumentList '.' -WorkingDirectory $launchDir -PassThru
     } finally {
         $env:XST_CONFIG_DIR = $previousConfig
     }
@@ -787,7 +791,7 @@ try {
     $classic=Find-Setting $settings '经典' $radio
     if (!$classic.GetCurrentPattern($selection).Current.IsSelected) { throw '重启后未保留经典图标选择' }
     [XstTestWindow]::SendMessage($editor,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
-    $beforeTray=Record-Shell 'tray-before'
+    $beforeTray=Record-Shell 'tray-before' $launchDir
     Invoke-Action 0
     $extra=[XstTestWindow]::Find($app.Id,'xst-terminal',$handle.ToInt64())
     if (!$extra.ToInt64()) {throw '未创建同进程的第二个窗口'}

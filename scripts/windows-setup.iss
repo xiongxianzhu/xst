@@ -12,6 +12,7 @@ CloseApplications=yes
 CloseApplicationsFilter=xst.exe
 RestartApplications=no
 PrivilegesRequired=lowest
+ChangesEnvironment=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
@@ -43,15 +44,22 @@ Source: "..\build\windows\xst.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\windows\xterm-xst.terminfo"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\windows-prereqs\vc_redist.x64.exe"; Flags: dontcopy
 Source: "..\build\windows-prereqs\windowsappruntimeinstall-x64.exe"; Flags: dontcopy
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\xst.exe"; ValueType: string; ValueData: "{app}\xst.exe"; Flags: uninsdeletevalue uninsdeletekeyifempty
 [Icons]
-Name: "{userprograms}\xst"; Filename: "{app}\xst.exe"
+Name: "{userprograms}\xst"; Filename: "{app}\xst.exe"; WorkingDir: "{%USERPROFILE}"
 [Run]
-Filename: "{app}\xst.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchXst}"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\xst.exe"; WorkingDir: "{%USERPROFILE}"; Description: "{cm:LaunchXst}"; Flags: postinstall nowait skipifsilent
 [UninstallDelete]
 Type: files; Name: "{userdesktop}\xst.lnk"; Check: ShortcutPointsToApp
 [Code]
+const
+  EnvironmentKey = 'Environment';
+  InstallerKey = 'Software\xst';
 var
   DesktopChoice: TNewCheckBox;
+
+#include "windows-path.iss"
 
 function DefaultInstallDir(Param: String): String;
 begin
@@ -100,14 +108,20 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if CurStep = ssPostInstall then InstallPath;
   if (CurStep = ssDone) and not WizardSilent and DesktopChoice.Checked and DesktopChoice.Enabled then
     if not FileExists(ExpandConstant('{userdesktop}\xst.lnk')) then
       try
         CreateShellLink(ExpandConstant('{userdesktop}\xst.lnk'), 'xst', ExpandConstant('{app}\xst.exe'),
-          '', ExpandConstant('{app}'), ExpandConstant('{app}\xst.exe'), 0, SW_SHOWNORMAL);
+          '', ExpandConstant('{%USERPROFILE}'), ExpandConstant('{app}\xst.exe'), 0, SW_SHOWNORMAL);
       except
         MsgBox(GetExceptionMessage, mbError, MB_OK);
       end;
+end;
+
+procedure CurUninstallStepChanged(CurStep: TUninstallStep);
+begin
+  if CurStep = usUninstall then UninstallPath;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

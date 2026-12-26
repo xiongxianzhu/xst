@@ -142,6 +142,8 @@ Windows 需要系统 OpenSSH 客户端，通过「远程文件」单独认证，
 | macOS 15+ · Intel | 下载 `xst-<版本>-macos-amd64.dmg`，安装方式同上。 |
 | Windows 10 1809+ · amd64 | 运行 `xst-<版本>-windows-amd64.exe`，按向导安装。安装包内含所需运行库。 |
 
+Windows 安装程序会把安装目录加入当前用户的 `PATH`。在文件资源管理器中打开文件夹，在地址栏输入 `xst` 或 `xst .` 并回车，终端就会从该文件夹启动。从开始菜单或桌面快捷方式启动时，默认进入用户主目录。
+
 v0.1.61 及更早版本的安装包沿用旧文件名。从旧版升级时，若应用内无法下载，请从发布页手动下载安装一次。
 
 启动 xst，出现 shell 提示符后即可输入命令。常用默认快捷键如下。
@@ -203,6 +205,8 @@ Windows 使用 Inno Setup 6 打包：
 ```powershell
 ./scripts/package-windows.ps1
 ```
+
+运行 `pwsh -File ./scripts/test-windows-path.ps1` 可在临时注册表子键中验证首次安装、重复安装、更换目录和卸载，不会修改当前用户的 `PATH`。
 
 本地会话优先使用已安装的 `xterm-xst`，缺少时回退到 `xterm-256color`。如远端需要此定义，可复制 [terminfo 文件](assets/xterm-xst.terminfo)，在远端运行：
 

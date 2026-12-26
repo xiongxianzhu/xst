@@ -42,7 +42,7 @@ static TfClientId textClient;
 static Values config;
 static HINSTANCE instance;
 constexpr UINT Refresh = WM_APP + 1;
-static HWND newWindow();
+static HWND newWindow(std::wstring directory = {});
 static void showEditor(HWND owner, bool rename, int initialSection = 0);
 static void notifyTraySettingsChanged();
 
@@ -528,13 +528,14 @@ struct Workspace {
         }
         return true;
     }
-    std::unique_ptr<Node> makePane(const RemoteHost *host = nullptr, bool sftp = false) {
+    std::unique_ptr<Node> makePane(const RemoteHost *host = nullptr, bool sftp = false,
+                                   const wchar_t *initialDirectory = L"") {
         auto node = std::make_unique<Node>();
         node->pane = std::make_unique<Pane>();
         node->pane->shell = host ? (sftp ? L"sftp" : L"ssh") : config[L"shell"];
         if (host) node->pane->remote = *host;
         node->pane->interactiveSftp = sftp;
-        if (!pages.empty()) node->pane->directory = page().active->directory;
+        node->pane->directory = pages.empty() ? initialDirectory : page().active->directory;
         if (!startPane(*node->pane)) return {};
         return node;
     }
@@ -863,8 +864,8 @@ struct Workspace {
         pages.insert(pages.begin() + position, std::move(tab));
         activate(position);
     }
-    bool addTab(const RemoteHost *host = nullptr, bool sftp = false) {
-        auto n = makePane(host, sftp);
+    bool addTab(const RemoteHost *host = nullptr, bool sftp = false, const wchar_t *initialDirectory = L"") {
+        auto n = makePane(host, sftp, initialDirectory);
         if (!n) return false;
         Page p;
         p.active = n->pane.get();
@@ -2277,7 +2278,8 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             return -1;
         }
         ws->apply();
-        ws->addTab();
+        auto create = reinterpret_cast<const CREATESTRUCTW *>(lp);
+        ws->addTab(nullptr, false, static_cast<const wchar_t *>(create->lpCreateParams));
         SetTimer(w, 1, 24, nullptr);
         SetTimer(w, 2, 5000, nullptr);
         return 0;
@@ -2683,11 +2685,9 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcW(w, m, wp, lp);
 }
-static HWND newWindow() {
-    HWND w = CreateWindowExW(0, L"xst-terminal", L"xst",
-                             WS_OVERLAPPED | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
-                             CW_USEDEFAULT,
-                             CW_USEDEFAULT, 960, 600, nullptr, nullptr, instance, nullptr);
+static HWND newWindow(std::wstring directory) {
+    HWND w = CreateWindowExW(0, L"xst-terminal", L"xst", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+                             CW_USEDEFAULT, 960, 600, nullptr, nullptr, instance, directory.data());
     if (w) {
         ShowWindow(w, SW_SHOW);
         syncTray(w);
@@ -2709,8 +2709,28 @@ static const wchar_t *terminalType(const wchar_t *database) {
     }
     return L"xterm-256color";
 }
+static std::wstring launchDirectory() {
+    STARTUPINFOW startup{sizeof startup};
+    GetStartupInfoW(&startup);
+    int argc = 0;
+    auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::filesystem::path directory;
+    std::error_code ec;
+    // Explorer supplies the current folder. Older xst shortcuts used the install folder.
+    if (argc == 1 && !(startup.dwFlags & STARTF_TITLEISLINKNAME))
+        directory = std::filesystem::current_path(ec);
+    else if (argc == 2 && *argv[1])
+        directory = std::filesystem::absolute(argv[1], ec);
+    LocalFree(argv);
+    return ec ? std::wstring{} : directory.wstring();
+}
 int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     if (auto auth = sftpAskpassMode()) return *auth;
+    auto directory = launchDirectory();
+    // Only the shell inherits the folder. Don't lock it or search it for executables.
+    wchar_t system[MAX_PATH];
+    auto length = GetSystemDirectoryW(system, MAX_PATH);
+    if (!length || length >= MAX_PATH || !SetCurrentDirectoryW(system)) return 1;
     instance = h;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SetEnvironmentVariableW(L"TERM", terminalType(_wgetenv(L"TERMINFO")));
@@ -2755,7 +2775,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
         return 1;
     }
     config = loadSettings();
-    if (!newWindow())
+    if (!newWindow(std::move(directory)))
         return 1;
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

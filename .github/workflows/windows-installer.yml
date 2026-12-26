@@ -19,7 +19,7 @@ jobs:
         shell: pwsh
         run: |
           $version = ((cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'xst-core').version
-          git diff --exit-code "v$version" HEAD -- apps/windows crates Cargo.toml Cargo.lock assets scripts/windows.ps1 scripts/windows-winui.ps1 scripts/package-windows.ps1 scripts/windows-setup.iss scripts/ChineseSimplified.isl apps/macos/CodexColors.inc
+          git diff --exit-code "v$version" HEAD -- apps/windows crates Cargo.toml Cargo.lock assets scripts/windows.ps1 scripts/windows-winui.ps1 scripts/package-windows.ps1 scripts/windows-setup.iss scripts/windows-path.iss scripts/ChineseSimplified.isl apps/macos/CodexColors.inc
           if ($LASTEXITCODE) { throw 'Installer sources differ from release tag' }
           "VERSION=$version" >> $env:GITHUB_ENV
       - name: Install Windows App Runtime
