@@ -57,9 +57,49 @@ public static class XstTestWindow {
         PostMessage(info.focus,0x101,(IntPtr)(long)key,(IntPtr)(flags|0xC0000000L));
     }
     [DllImport("user32")] public static extern bool GetClientRect(IntPtr w,out Rect bounds);
+    [DllImport("user32")] private static extern bool GetWindowRect(IntPtr w,out Rect bounds);
     [StructLayout(LayoutKind.Sequential)] private struct Point {public int X,Y;}
     [DllImport("user32")] private static extern bool ClientToScreen(IntPtr w,ref Point point);
     [DllImport("user32")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    public static void CheckPanel(IntPtr w,int closeX,int closeY,bool hasShadow) {
+        var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            Rect window,client;
+            if(!GetWindowRect(w,out window) || !GetClientRect(w,out client) ||
+               window.Right-window.Left!=client.Right || window.Bottom-window.Top!=client.Bottom)
+                throw new InvalidOperationException("弹窗圆角外仍留有系统窗框。");
+            // The visible panel is inset from the HWND by its transparent shadow.
+            int title=(window.Left+window.Right)/2;
+            if(SendMessage(w,0x84,IntPtr.Zero,(IntPtr)((title&0xffff)|(closeY<<16))).ToInt32()!=2 ||
+               SendMessage(w,0x84,IntPtr.Zero,(IntPtr)((closeX&0xffff)|(closeY<<16))).ToInt32()!=1)
+                throw new InvalidOperationException("弹窗标题拖动区和关闭按钮未正确分开。");
+            if(hasShadow && SendMessage(w,0x84,IntPtr.Zero,(IntPtr)((title&0xffff)|((window.Top+2)<<16))).ToInt32()!=-1)
+                throw new InvalidOperationException("弹窗阴影不应拦截鼠标。");
+        } finally { SetThreadDpiAwarenessContext(previous); }
+    }
+    public static void CheckFrame(IntPtr w) {
+        var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            Rect window,client;
+            if(!GetWindowRect(w,out window) || !GetClientRect(w,out client) ||
+               client.Right!=window.Right-window.Left || client.Bottom!=window.Bottom-window.Top)
+                throw new InvalidOperationException("普通窗口的客户区未铺满窗口，可能露出系统边框。");
+            int[] xs={window.Left+1,(window.Left+window.Right)/2,window.Right-2};
+            int[] ys={window.Top+1,(window.Top+window.Bottom)/2,window.Bottom-2};
+            int[] hits={13,12,14,10,0,11,16,15,17}; // HTTOPLEFT through HTBOTTOMRIGHT, in screen order
+            for(int i=0;i<hits.Length;i++) {
+                if(hits[i]==0) continue;
+                var point=(IntPtr)((xs[i%3]&0xffff)|(ys[i/3]<<16));
+                if(SendMessage(w,0x84,IntPtr.Zero,point).ToInt32()!=hits[i])
+                    throw new InvalidOperationException("窗口缩放命中区失效，预期 HT 值 "+hits[i]);
+            }
+            // Just inside the 4 DIP resize strip, the close button must already be live.
+            double scale=GetDpiForWindow(w)/96.0;
+            int x=window.Right-(int)Math.Ceiling(6*scale), y=window.Top+(int)Math.Round(16*scale);
+            if(SendMessage(w,0x84,IntPtr.Zero,(IntPtr)((x&0xffff)|(y<<16))).ToInt32()!=20)
+                throw new InvalidOperationException("关闭按钮和右侧缩放区之间存在空隙。");
+        } finally { SetThreadDpiAwarenessContext(previous); }
+    }
     [DllImport("user32")] public static extern bool ShowWindow(IntPtr w,int command);
     [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr w);
     public static void OpenContext(IntPtr w,double fx,double fy) {
@@ -238,6 +278,7 @@ try {
     if (!$ready) { throw '终端窗口未显示' }
     if ([XstTestWindow]::GetWindowLongW($handle,-20) -band 0x80000) { throw '背景透明度不应淡化整个终端窗口' }
     [XstTestWindow]::CheckMinimum($handle)
+    [XstTestWindow]::CheckFrame($handle)
     Add-Type -AssemblyName @('UIAutomationClient','UIAutomationTypes')
     function Test-AppPanel([int]$command,[string]$title,[string]$button,[int]$key) {
         [XstTestWindow]::PostMessage($handle,0x111,[IntPtr]$command,[IntPtr]::Zero) | Out-Null
@@ -253,6 +294,12 @@ try {
             Start-Sleep -Milliseconds 50
         }
         if ($i -eq 100 -or [XstTestWindow]::IsWindowEnabled($handle)) { throw "应用弹窗未正确打开 $title" }
+        [XstTestWindow]::CheckFrame($handle)
+        $close=$ui.FindFirst([Windows.Automation.TreeScope]::Descendants,
+            [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'关闭窗口'))
+        if (!$close -or $close.Current.BoundingRectangle.IsEmpty) { throw "未找到弹窗关闭按钮 $title" }
+        $bounds=$close.Current.BoundingRectangle
+        [XstTestWindow]::CheckPanel($panel,($bounds.Left+$bounds.Width/2),($bounds.Top+$bounds.Height/2),($command -in 305,308))
         [XstTestWindow]::KeyInEditor($panel,$key)
         for ($i=0;$i -lt 60;$i++) {
             if ([XstTestWindow]::OwnedPanel($handle,$title) -eq [IntPtr]::Zero -and [XstTestWindow]::IsWindowEnabled($handle)) { break }
@@ -316,6 +363,7 @@ try {
     Invoke-Action 8
     $editor=[XstTestWindow]::Find($app.Id,'xst-editor')
     if ($editor -eq [IntPtr]::Zero) { throw '设置窗口未打开' }
+    [XstTestWindow]::CheckFrame($editor)
     if ([XstTestWindow]::Title($handle) -ne 'xst' -or [XstTestWindow]::Title($editor) -ne 'xst 设置') {
         throw '终端或设置窗口缺少系统可读取的标题'
     }
@@ -428,17 +476,32 @@ try {
     if (!$trayToggle.Current.IsEnabled) { throw '切回直接关闭后未解锁托盘开关' }
     $range=$opacity.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
     if ($range.Current.Value -ne 50) { throw '默认背景不透明度应为 50%' }
+    $percentBox=Find-Setting $settings '背景不透明度百分比' ([Windows.Automation.ControlType]::Edit)
+    $percentValue=$percentBox.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+    $percentBox.SetFocus()
+    $percentValue.SetValue('73')
+    [XstTestWindow]::KeyInEditor($editor,13)
+    for ($i=0;$i -lt 40 -and $range.Current.Value -ne 73;$i++) { Start-Sleep -Milliseconds 50 }
+    if ($range.Current.Value -ne 73 -or (Get-Content -Raw (Join-Path $runDir 'settings.ini')) -notmatch '(?m)^opacity=73\r?$') {
+        throw '回车未将百分比同步至滑块并保存'
+    }
+    $percentBox.SetFocus()
+    $percentValue.SetValue('4')
+    [XstTestWindow]::KeyInEditor($editor,27)
+    for ($i=0;$i -lt 40 -and $percentValue.Current.Value -ne '73';$i++) { Start-Sleep -Milliseconds 50 }
+    if ($range.Current.Value -ne 73 -or $percentValue.Current.Value -ne '73') { throw 'Esc 未取消百分比编辑' }
     [int]$initialBackdrop=0
     $supported=[XstTestWindow]::DwmGetWindowAttribute($handle,38,[ref]$initialBackdrop,4) -eq 0
-    foreach ($percent in 100,0,25,65,100) {
+    foreach ($percent in 100,0,25,65,90,100,50) {
         $range.SetValue($percent)
-        if ($range.Current.Value -ne $percent -or ([XstTestWindow]::GetWindowLongW($handle,-20) -band 0x80000)) {
+        if ($range.Current.Value -ne $percent -or $percentValue.Current.Value -ne "$percent" -or
+            ([XstTestWindow]::GetWindowLongW($handle,-20) -band 0x80000)) {
             throw "背景不透明度预览异常 $percent%"
         }
         if ($supported) {
             [int]$actual=0
             if ([XstTestWindow]::DwmGetWindowAttribute($handle,38,[ref]$actual,4) -ne 0 -or $actual -notin 0,1) {
-                throw "背景不透明度 $percent% 时不应启用系统磨砂，实际值 $actual"
+                throw "背景不透明度 $percent% 时不应在玻璃后叠加第二层系统材质，实际值 $actual"
             }
         }
     }
@@ -446,6 +509,7 @@ try {
     $transform=$settings.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern)
     if ($transform.Current.WindowVisualState -ne [Windows.Automation.WindowVisualState]::Maximized) { throw '设置无法最大化' }
     $transform.SetWindowVisualState([Windows.Automation.WindowVisualState]::Normal)
+    [XstTestWindow]::CheckFrame($editor)
     $shortcutNav=Find-Setting $settings '快捷键' ([Windows.Automation.ControlType]::Text)
     while ($shortcutNav.Current.ControlType -ne [Windows.Automation.ControlType]::ListItem) {
         $shortcutNav=[Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($shortcutNav)
@@ -670,6 +734,7 @@ try {
     Invoke-Action 5
     Invoke-Action 1
     $tab=Record-Shell 'tab'
+    [XstTestWindow]::CheckFrame($handle)
     Invoke-Action 26 # Ctrl+9 selects the last tab
     if ((Record-Shell 'right-neighbor')[0] -ne $third[0]) { throw '新建标签未插入当前标签右侧' }
     Invoke-Action 5

@@ -31,8 +31,9 @@
 #include "../common/colors.h"
 #include "../common/pane_drop.h"
 #include "glass_mask.hpp"
+#include "glass.hpp"
 using Microsoft::WRL::ComPtr;
-static ComPtr<ID2D1Factory> d2d;
+static ComPtr<ID2D1Factory1> d2d;
 static ComPtr<IDWriteFactory> dw;
 static ComPtr<IWICImagingFactory> wic;
 static ComPtr<ITfThreadMgr> textManager;
@@ -45,10 +46,6 @@ static HWND newWindow();
 static void showEditor(HWND owner, bool rename, int initialSection = 0);
 static void notifyTraySettingsChanged();
 
-static double shellLuminance(COLORREF rgb) {
-    auto linear=[](BYTE v) { double s=v/255.; return s<=.04045?s/12.92:std::pow((s+.055)/1.055,2.4); };
-    return .2126*linear(GetRValue(rgb))+.7152*linear(GetGValue(rgb))+.0722*linear(GetBValue(rgb));
-}
 static bool lightClassicIcon(HWND window) {
     HIGHCONTRASTW contrast{sizeof contrast};
     COLORREF background=CLR_INVALID;
@@ -73,12 +70,12 @@ static bool lightClassicIcon(HWND window) {
                 HWND hit=WindowFromPoint(pt);
                 if(!dc || !hit || GetAncestor(hit,GA_ROOT)!=bar) continue;
                 auto color=GetPixel(dc,pt.x,pt.y);
-                if(color!=CLR_INVALID) samples.push_back(shellLuminance(color));
+                if(color!=CLR_INVALID) samples.push_back(relativeLuminance(color));
             }
             if(dc) ReleaseDC(nullptr,dc);
             if(samples.size()>=3) {
                 std::sort(samples.begin(),samples.end());
-                return samples[samples.size()/2]+.05 < std::sqrt(1.05*(shellLuminance(RGB(37,40,45))+.05));
+                return samples[samples.size()/2]+.05 < std::sqrt(1.05*(relativeLuminance(RGB(37,40,45))+.05));
             }
         }
         DWORD light=0,size=sizeof light;
@@ -86,7 +83,7 @@ static bool lightClassicIcon(HWND window) {
                      L"SystemUsesLightTheme",RRF_RT_REG_DWORD,nullptr,&light,&size);
         background=light?RGB(245,245,245):RGB(32,32,32);
     }
-    return shellLuminance(background)+.05 < std::sqrt(1.05*(shellLuminance(RGB(37,40,45))+.05));
+    return relativeLuminance(background)+.05 < std::sqrt(1.05*(relativeLuminance(RGB(37,40,45))+.05));
 }
 
 static void applyWindowIcons(HWND window) {
@@ -346,15 +343,30 @@ struct Workspace {
     std::unique_ptr<WindowBar> toolbar;
     std::vector<Page> pages;
     size_t index = 0;
-    ComPtr<ID2D1HwndRenderTarget> canvas;
+    TerminalGlass glass;
+    ComPtr<ID2D1RenderTarget> canvas;
     ComPtr<ID2D1SolidColorBrush> brush;
     ComPtr<ID2D1Bitmap> wallpaper;
+    ComPtr<ID2D1Layer> wallpaperLayer;
     int opacity = 100;
+    void releaseCanvas() {
+        wallpaper.Reset();
+        wallpaperLayer.Reset();
+        brush.Reset();
+        findLayer.Reset();
+        canvas.Reset();
+    }
+    void releaseSurface() {
+        releaseCanvas();
+        glass.reset();
+    }
     void setOpacity(int percent) {
         percent=std::clamp(percent,0,100);
-        if (percent && !glassEnabled()) percent=100;
+        if (!glassEnabled()) percent=100;
         if ((opacity==100)!=(percent==100) && !clearWindowSurface(hwnd,percent<100))
             percent=100;
+        auto translucent=[](int value) { return value>0 && value<100; };
+        if (translucent(opacity)!=translucent(percent)) releaseSurface();
         opacity=percent;
         InvalidateRect(hwnd,nullptr,FALSE);
     }
@@ -786,8 +798,18 @@ struct Workspace {
         bar = dip(hwnd, pages.size() == 1 && page().name.empty() ? 36 : 78);
         if (toolbar)
             toolbar->resize(r.right, bar);
-        if (canvas && r.right>0 && r.bottom>0)
-            canvas->Resize(D2D1::SizeU(r.right,r.bottom));
+        if (canvas && r.right>0 && r.bottom>0) {
+            auto size=canvas->GetPixelSize();
+            if (size.width!=r.right || size.height!=r.bottom) {
+                if (glass.chain) {
+                    if (!glass.resize(r.right,r.bottom)) releaseSurface();
+                } else {
+                    ComPtr<ID2D1HwndRenderTarget> direct;
+                    if (FAILED(canvas.As(&direct)) || FAILED(direct->Resize(D2D1::SizeU(r.right,r.bottom))))
+                        releaseCanvas();
+                }
+            }
+        }
         r.top = std::min<LONG>(bar, r.bottom);
         leftInset=rightInset=0;
         const bool separate=separateTools();
@@ -1098,12 +1120,8 @@ struct Workspace {
         BOOL darkTitle = dark;
         DwmSetWindowAttribute(hwnd, 20, &darkTitle, sizeof darkTitle);
         auto frameColors = chrome(dark);
-        // DWMWA_COLOR_NONE is ignored by older DWM builds and leaves a pale
-        // frame around a transparent client area. Match the border to the
-        // window surface so the fallback frame never becomes a bright halo.
-        COLORREF border = frameColors.surface;
+        COLORREF border = DWMWA_COLOR_NONE;
         DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof border);
-        DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &border, sizeof border);
         DwmSetWindowAttribute(hwnd, 36, &frameColors.text, sizeof frameColors.text);
         memcpy(ansi, dark ? xst_dark_ansi : xst_light_ansi, sizeof ansi);
         std::wistringstream colors(config[dark ? L"dark-ansi" : L"light-ansi"]);
@@ -1182,10 +1200,7 @@ struct Workspace {
                 captionFont->SetTrimming(&trim,ellipsis.Get());
             }
         }
-        wallpaper.Reset();
-        brush.Reset();
-        findLayer.Reset();
-        canvas.Reset();
+        releaseCanvas();
         layout();
     }
     void resources() {
@@ -1197,9 +1212,21 @@ struct Workspace {
         props.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED);
         props.dpiX = props.dpiY = 96;
         if (r.right<=0 || r.bottom<=0) return;
-        if (FAILED(d2d->CreateHwndRenderTarget(props,
-            D2D1::HwndRenderTargetProperties(hwnd,D2D1::SizeU(r.right,r.bottom)),&canvas))) return;
-        canvas->CreateSolidColorBrush(D2D1::ColorF(0u), &brush);
+        if (opacity>0 && opacity<100) {
+            if (glass.create(hwnd,d2d.Get(),r.right,r.bottom)) canvas=glass.context.get();
+            else glass.reset();
+        }
+        if (!canvas) {
+            ComPtr<ID2D1HwndRenderTarget> direct;
+            if (FAILED(d2d->CreateHwndRenderTarget(props,
+                D2D1::HwndRenderTargetProperties(hwnd,D2D1::SizeU(r.right,r.bottom)),&direct))) return;
+            canvas=std::move(direct);
+        }
+        if (FAILED(canvas->CreateSolidColorBrush(D2D1::ColorF(0u), &brush))) {
+            releaseSurface();
+            InvalidateRect(hwnd,nullptr,FALSE);
+            return;
+        }
         if (wic && !config[L"image"].empty()) {
             ComPtr<IWICBitmapDecoder> decoder;
             ComPtr<IWICBitmapFrameDecode> frame;
@@ -1312,15 +1339,25 @@ struct Workspace {
         auto size = canvas->GetSize();
         // The transparent XAML island shares this single full-client backdrop.
         float coverage=opacity/100.f;
-        canvas->Clear(D2D1::ColorF(background,coverage));
-        if (wallpaper) {
+        if (wallpaper && coverage>0 && imageStrength>0) {
+            // Tint and wallpaper share the slider's alpha, applied once.
+            if (coverage<1 && !wallpaperLayer) canvas->CreateLayer(&wallpaperLayer);
+            bool layered=coverage<1 && wallpaperLayer;
+            if (layered) {
+                canvas->Clear(D2D1::ColorF(0u,0.f));
+                auto layer=D2D1::LayerParameters();
+                layer.opacity=coverage;
+                canvas->PushLayer(layer,wallpaperLayer.Get());
+                fill(0,0,size.width,size.height,background);
+            } else canvas->Clear(D2D1::ColorF(background,coverage));
             auto image = wallpaper->GetSize();
             float scale = std::max(size.width / image.width, size.height / image.height);
             float width = image.width * scale, height = image.height * scale;
             float left = (size.width - width) / 2, top = (size.height - height) / 2;
             canvas->DrawBitmap(wallpaper.Get(), D2D1::RectF(left, top, left + width, top + height),
-                               imageStrength * coverage);
-        }
+                               layered ? imageStrength : imageStrength * coverage);
+            if (layered) canvas->PopLayer();
+        } else canvas->Clear(D2D1::ColorF(background,coverage));
         if (findMask && !findLayer) canvas->CreateLayer(&findLayer);
         bool masked=findMask && findLayer;
         if (masked) canvas->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(),findMask.Get()),findLayer.Get());
@@ -1398,12 +1435,14 @@ struct Workspace {
             if (lift.active) lift.draw(canvas.Get(),brush.Get(),page().root->bounds,pad,background);
         }
         if (masked) canvas->PopLayer();
-        if (FAILED(canvas->EndDraw())) {
+        if (helpPanelOpen(hwnd)) {
+            brush->SetColor(D2D1::ColorF(GetRValue(modalShade)/255.f,GetGValue(modalShade)/255.f,
+                                         GetBValue(modalShade)/255.f,modalShadeAlpha/255.f));
+            canvas->FillRectangle(D2D1::RectF(0,0,size.width,size.height),brush.Get());
+        }
+        if (FAILED(canvas->EndDraw()) || (glass.chain && FAILED(glass.chain->Present(1,0)))) {
             cancelPaneMove();
-            wallpaper.Reset();
-            brush.Reset();
-            findLayer.Reset();
-            canvas.Reset();
+            releaseSurface();
             InvalidateRect(hwnd, nullptr, FALSE);
         }
     }
@@ -1729,7 +1768,6 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (!e)
         return DefWindowProcW(w, m, wp, lp);
     if (m == WM_CREATE) {
-        prepareInitialFrame(w);
         applyWindowIcons(w);
         auto ws = reinterpret_cast<Workspace *>(GetWindowLongPtr(e->owner, GWLP_USERDATA));
         auto colors = chrome(ws->dark);
@@ -1765,7 +1803,17 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                     bool trayChanged = config.at(L"tray-icon")!=v.at(L"tray-icon") ||
                                        config.at(L"close-behavior")!=v.at(L"close-behavior");
                     config = std::move(v);
-                    EnumThreadWindows(GetCurrentThreadId(), refreshWindow, iconChanged || themeChanged);
+                    // Sliders already preview on every terminal. Persisting a
+                    // drag must not rebuild its render target or reflow the PTY.
+                    if (std::any_of(values.begin(),values.end(),[](const auto &entry) {
+                        return entry.first!=L"opacity" && entry.first!=L"image-strength";
+                    })) {
+                        EnumThreadWindows(GetCurrentThreadId(), refreshWindow, iconChanged || themeChanged);
+                    } else {
+                        // Reset-to-default can also change only these settings.
+                        if (values.contains(L"opacity")) previewTerminalOpacity(_wtoi(config.at(L"opacity").c_str()));
+                        if (values.contains(L"image-strength")) previewImageStrength(_wtoi(config.at(L"image-strength").c_str()));
+                    }
                     if (trayChanged) notifyTraySettingsChanged();
                     return {};
                 });
@@ -1848,10 +1896,13 @@ static void showEditor(HWND owner, bool rename, int initialSection) {
     GetWindowRect(owner, &r);
     HWND w = CreateWindowExW(WS_EX_CONTROLPARENT, L"xst-editor",
                              rename ? L"标签名称" : L"xst 设置",
-                             WS_OVERLAPPED | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | (rename ? 0 : WS_MAXIMIZEBOX),
+                             WS_OVERLAPPEDWINDOW & ~(rename ? WS_MAXIMIZEBOX : 0),
                              r.left + dip(owner, 24), r.top + dip(owner, 24), dip(owner, rename ? 380 : 776),
                              dip(owner, rename ? 220 : 560), owner, nullptr, instance, e);
     if (w) {
+        // Install the fade subclass after WinUI's title bar so the shared
+        // frame handler gets first access to WM_NCCALCSIZE.
+        prepareInitialFrame(w);
         EnableWindow(owner, FALSE);
         ShowWindow(w, SW_SHOW);
         e->view->reveal();

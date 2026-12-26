@@ -1,9 +1,18 @@
 #pragma once
 #include <windows.h>
+#include <cmath>
+
+inline double relativeLuminance(COLORREF rgb) {
+    auto linear=[](BYTE v) { double s=v/255.; return s<=.04045?s/12.92:std::pow((s+.055)/1.055,2.4); };
+    return .2126*linear(GetRValue(rgb))+.7152*linear(GetGValue(rgb))+.0722*linear(GetBValue(rgb));
+}
 
 struct Chrome {
     COLORREF bar, surface, active, text, muted, accent, onAccent;
 };
+// Shared by WinUI content dialogs and the terminal behind a modal help window.
+inline constexpr BYTE modalShadeAlpha=40;
+inline constexpr COLORREF modalShade=RGB(8,9,20);
 inline Chrome chrome(bool dark) {
     HIGHCONTRASTW hc{sizeof hc};
     if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON))

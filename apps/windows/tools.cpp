@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "winui.hpp"
+#include "glass.hpp"
 #include "settings.hpp"
 #include "chrome.hpp"
 #include "../common/pane_drop.h"
@@ -174,6 +175,7 @@ bool storeOTP(String id, const Object &account) {
 
 class SideTool final : public ToolPanel {
     HWND host, window{};
+    WindowGlass glass;
     int action;
     X::Hosting::DesktopWindowXamlSource island{nullptr};
     C::Grid root, header;
@@ -451,8 +453,7 @@ class SideTool final : public ToolPanel {
             children.Append(label(name));
             C::ComboBox combo;
             combo.HorizontalAlignment(X::HorizontalAlignment::Stretch);
-            combo.BorderThickness({});
-            combo.CornerRadius({16, 16, 16, 16});
+            capsuleInput(combo);
             X::Automation::AutomationProperties::SetName(combo, name);
             for (auto item : values) {
                 combo.Items().Append(box_value(hstring(item)));
@@ -795,6 +796,7 @@ class SideTool final : public ToolPanel {
     }
     void setFloating(bool free) {
         if (free == floating || !island) return;
+        if (!free) glass.reset();
         // Reparenting an HWND disconnects its XAML site. Move the live tree
         // across the change without using a bridge owned by the old parent.
         auto old=std::exchange(island,nullptr);
@@ -988,6 +990,8 @@ class SideTool final : public ToolPanel {
         root.RequestedTheme(night ? X::ElementTheme::Dark : X::ElementTheme::Light);
         bool contrast = Windows::UI::ViewManagement::AccessibilitySettings().HighContrast();
         bool effects = glassEnabled();
+        if (floating && effects) glass.attach(window);
+        else glass.reset();
         auto tint=brush(night ? RGB(65,65,82) : RGB(236,238,248)).Color();
         highlight.Color(brush(contrast?GetSysColor(COLOR_WINDOWTEXT):night?RGB(203,166,247):RGB(111,61,180)).Color());
         mint.Color(brush(contrast?GetSysColor(COLOR_WINDOWTEXT):night?RGB(94,211,196):RGB(0,119,110)).Color());

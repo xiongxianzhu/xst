@@ -92,6 +92,7 @@ std::unique_ptr<SettingsView> makeSettingsView(
     std::map<std::wstring, std::wstring> values, std::function<bool(const RemoteHost &)> connect,
     std::function<std::wstring(const std::map<std::wstring, std::wstring> &, const std::wstring &)> save);
 void closeAppPanel(HWND owner);
+bool helpPanelOpen(HWND owner);
 void refreshAppPanel(HWND owner,const std::map<std::wstring,std::wstring> &config);
 void showAppError(HWND owner,const wchar_t *title,const wchar_t *message);
 void confirmAppAction(HWND owner,const wchar_t *title,const wchar_t *message,const wchar_t *action,

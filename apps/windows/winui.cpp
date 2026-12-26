@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "winui.hpp"
+#include "chrome.hpp"
 #include <MddBootstrap.h>
 #include "../common/colors.h"
 #include <dwrite_1.h>
@@ -18,8 +19,7 @@
 #include <winrt/Windows.ApplicationModel.DataTransfer.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.Composition.h>
-#include <DispatcherQueue.h>
-#pragma comment(lib,"CoreMessaging.lib")
+#include "glass.hpp"
 #undef GetCurrentTime
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Graphics.h>
@@ -42,6 +42,8 @@
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
 #include <winrt/Microsoft.UI.Interop.h>
 #include "settings.hpp"
 #include "error_dialog.hpp"
@@ -98,6 +100,8 @@ static void arrangeInput(C::Control const &field, const wchar_t *part) {
     grid.CornerRadius({side/2,side/2,side/2,side/2});
 }
 
+static constexpr X::CornerRadius menuCorners{6,6,6,6};
+
 // Use the arranged height, including text scaling, rather than a fixed radius.
 void capsuleInput(C::Control const &control) {
     control.BorderThickness({0,0,0,0});
@@ -107,6 +111,20 @@ void capsuleInput(C::Control const &control) {
     if (control.try_as<C::TextBox>() || control.try_as<C::PasswordBox>()) {
         control.VerticalContentAlignment(X::VerticalAlignment::Center);
         padding.Top = padding.Bottom = 0;
+    }
+    if (auto box=control.try_as<C::ComboBox>()) {
+        // Keep the closed field pill-shaped. Only the popup and its rows share menu corners.
+        box.Resources().Insert(box_value(L"OverlayCornerRadius"),box_value(menuCorners));
+        if (!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast())
+            box.Resources().Insert(box_value(L"ComboBoxDropdownBorderThickness"),box_value(X::Thickness{}));
+        auto resources=X::Application::Current().Resources();
+        auto key=box_value(L"DefaultComboBoxItemStyle");
+        if (resources.HasKey(key)) {
+            X::Style rows(xaml_typename<C::ComboBoxItem>());
+            rows.BasedOn(resources.Lookup(key).as<X::Style>());
+            rows.Setters().Append(X::Setter(C::Control::CornerRadiusProperty(),box_value(menuCorners)));
+            box.ItemContainerStyle(rows);
+        }
     }
     control.Padding(padding);
     control.SizeChanged([](auto const &sender,auto const &args) {
@@ -186,8 +204,6 @@ struct HostApplication : X::ApplicationT<HostApplication, X::Markup::IXamlMetada
 };
 static com_ptr<HostApplication> application;
 static DispatcherQueueController dispatcher{nullptr};
-static Windows::System::DispatcherQueueController systemQueue{nullptr};
-static Windows::UI::Composition::Compositor systemCompositor{nullptr};
 static X::Hosting::WindowsXamlManager manager{nullptr};
 void startWinUI() try {
     check_hresult(MddBootstrapInitialize(0x00020007, nullptr, PACKAGE_VERSION{}));
@@ -205,8 +221,7 @@ void startWinUI() try {
 namespace { void stopUpdates(); }
 void stopWinUI() {
     stopUpdates();
-    systemCompositor=nullptr;
-    systemQueue=nullptr;
+    stopGlass();
     application = nullptr;
     if (manager) {
         manager.Close();
@@ -376,7 +391,6 @@ static void updateAction(HWND owner) {
     }
 }
 static void bindUpdates(HWND owner,C::Button button,C::TextBlock status,C::HyperlinkButton link,C::ProgressBar bar) {
-    link.Content(box_value(L"发布说明"));
     bar.Minimum(0); bar.Maximum(100); bar.Height(4);
     X::Automation::AutomationProperties::SetName(bar,L"下载进度");
     // Keep the XAML peers alive with their button. WinUI can release a
@@ -443,25 +457,18 @@ static UiColor mix(UiColor a,UiColor b,double fraction) {
     auto channel=[fraction](uint8_t x,uint8_t y){return uint8_t(std::round(x+(y-x)*fraction));};
     return {255,channel(a.R,b.R),channel(a.G,b.G),channel(a.B,b.B)};
 }
-// Flyout presenters live in a separate popup tree. Style the live presenter
-// so menu bar, nested menus and context menus get the same surface.
 void glassMenuItem(C::Control const &item) {
+    item.CornerRadius(menuCorners);
+    // The presenter is created in a separate popup tree when the menu opens.
     item.Loaded([](auto const &sender,auto &&) {
-        if (Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) return;
         auto node=M::VisualTreeHelper::GetParent(sender.template as<C::Control>());
         while (node) {
             if (auto menu=node.try_as<C::MenuFlyoutPresenter>()) {
                 if (menu.ReadLocalValue(C::Control::BackgroundProperty())!=X::DependencyProperty::UnsetValue()) return;
+                menu.CornerRadius(menuCorners);
+                if (Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) return;
                 bool dark=menu.ActualTheme()==X::ElementTheme::Dark;
-                // WinUI supplies its own material behind the presenter. Remove
-                // it so that the popup has only one uniform, translucent fill.
-                for (auto popup:M::VisualTreeHelper::GetOpenPopupsForXamlRoot(menu.XamlRoot())) {
-                    if (!popup.SystemBackdrop()) continue;
-                    X::DependencyObject ancestor=menu;
-                    while (ancestor && ancestor!=popup.Child()) ancestor=M::VisualTreeHelper::GetParent(ancestor);
-                    if (ancestor) popup.SystemBackdrop(nullptr);
-                }
-                menu.CornerRadius({16,16,16,16});
+                // Keep WinUI's popup backdrop behind the translucent presenter.
                 menu.BorderThickness({0,0,0,0});
                 auto tint=dark?UiColor{177,38,39,56}:UiColor{188,242,244,251};
                 if (!glassEnabled()) tint.A=255;
@@ -470,6 +477,17 @@ void glassMenuItem(C::Control const &item) {
             }
             node=M::VisualTreeHelper::GetParent(node);
         }
+    });
+    if (Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) return;
+    item.UseSystemFocusVisuals(false);
+    item.GotFocus([](auto const &sender,auto &&) {
+        auto entry=sender.template as<C::Control>();
+        if (entry.FocusState()!=X::FocusState::Keyboard) return;
+        bool dark=entry.ActualTheme()==X::ElementTheme::Dark;
+        entry.Background(M::SolidColorBrush(dark?UiColor{36,255,255,255}:UiColor{30,0,0,0}));
+    });
+    item.LostFocus([](auto const &sender,auto &&) {
+        sender.template as<C::Control>().ClearValue(C::Control::BackgroundProperty());
     });
 }
 static void captionColors(Microsoft::UI::Windowing::AppWindowTitleBar bar,bool dark) {
@@ -489,55 +507,72 @@ static void captionColors(Microsoft::UI::Windowing::AppWindowTitleBar bar,bool d
     bar.ButtonPressedBackgroundColor(dark?Color{255,76,76,76}:Color{255,210,210,210});
 }
 static void material(C::Grid root, bool dark);
-// The transparent non-client frame can still show a strip of the shadow
-// inside DWMWA_EXTENDED_FRAME_BOUNDS even with DWMWA_COLOR_NONE.
-static int frameInset(HWND w) {
-    UINT border=0;
-    DwmGetWindowAttribute(w,DWMWA_VISIBLE_FRAME_BORDER_THICKNESS,&border,sizeof border);
-    return int(border);
-}
-static bool useSystemFrameCorners(HWND w) {
-    // A window region is a 1-bit mask and produces stair-stepped corners.
-    // Windows 11's DWM compositor can draw the same frame with antialiasing.
-    if (!SetWindowRgn(w,nullptr,TRUE))
-        return false;
-    DWM_WINDOW_CORNER_PREFERENCE preference=DWMWCP_ROUND;
-    if (FAILED(DwmSetWindowAttribute(w,DWMWA_WINDOW_CORNER_PREFERENCE,
-                                     &preference,sizeof preference)))
-        return false;
-    return true;
-}
-static void clipFrame(HWND w) {
-    if (IsIconic(w)) return;
-    if (useSystemFrameCorners(w)) return;
+// Windows 10 has no DWM corner preference. The restored client now fills
+// the window, so the fallback mask needs no frame or shadow offsets.
+static void roundLegacyFrame(HWND w) {
     if (IsZoomed(w)) {
         SetWindowRgn(w,nullptr,TRUE);
         return;
     }
-    RECT bounds{},client{};
-    GetWindowRect(w,&bounds);
-    GetClientRect(w,&client);
-    if (!client.right || !client.bottom) return;
-    MapWindowPoints(w,nullptr,reinterpret_cast<POINT*>(&client),2);
-    OffsetRect(&client,-bounds.left,-bounds.top);
-    client.top+=frameInset(w);
+    RECT r{};
+    if (!GetClientRect(w,&r) || !r.right || !r.bottom) return;
     int diameter=MulDiv(16,GetDpiForWindow(w),96);
-    auto region=CreateRoundRectRgn(client.left,client.top,client.right+1,client.bottom+1,diameter,diameter);
+    auto region=CreateRoundRectRgn(0,0,r.right+1,r.bottom+1,diameter,diameter);
     if (region && !SetWindowRgn(w,region,TRUE)) DeleteObject(region);
 }
-static LRESULT CALLBACK frameProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR data) {
-    auto host=reinterpret_cast<HWND>(data);
+// WinUI reserves a resize margin inside the caption, even when the client
+// fills the frame (microsoft-ui-xaml#9934). Anchor the native visual and
+// its separate input regions to the same edge using the SDK's button sizes.
+using CaptionInput=Microsoft::UI::Input::InputNonClientPointerSource;
+static void alignCaption(HWND host,CaptionInput const &input) {
+    using namespace Microsoft::UI::Input;
+    using Kind=NonClientRegionKind;
+    if (IsZoomed(host) || IsIconic(host)) return;
+    auto buttons=FindWindowExW(host,nullptr,L"ReunionWindowingCaptionControls",nullptr);
+    RECT client{},bounds{};
+    if (!buttons || !GetClientRect(host,&client) || !GetWindowRect(buttons,&bounds)) return;
+    MapWindowPoints(nullptr,host,reinterpret_cast<POINT*>(&bounds),2);
+    int left=client.right;
+    for (auto kind:{Kind::RightBorder,Kind::Close,Kind::Maximize,Kind::Minimize}) {
+        auto rects=input.GetRegionRects(kind);
+        if (rects.size()!=1) continue;
+        auto &rect=rects[0];
+        int x=left-rect.Width;
+        if (kind!=Kind::RightBorder) left=x;
+        if (rect.X!=x) {
+            rect.X=x;
+            input.SetRegionRects(kind,rects);
+        }
+    }
+    if (left<client.right && bounds.left!=left)
+        SetWindowPos(buttons,nullptr,left,bounds.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+}
+static LRESULT CALLBACK frameProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR legacyCorners) {
+    auto host=reinterpret_cast<HWND>(id);
     if (msg==WM_NCDESTROY) RemoveWindowSubclass(w,frameProc,id);
-    // A shaped HWND otherwise repaints a legacy caption over WinUI on activation.
-    if (w==host && msg==WM_NCPAINT) return 0;
-    if (w==host && msg==WM_NCACTIVATE) lp=-1;
+    if (w==host) {
+        // Only a maximized window needs the system insets outside the work area.
+        if (msg==WM_NCCALCSIZE && !IsZoomed(w)) return 0;
+        // WinUI owns the caption even when a modal dialog disables its owner.
+        if (msg==WM_NCPAINT) return 0;
+        if (msg==WM_NCACTIVATE) return TRUE;
+        if (legacyCorners && msg==WM_SIZE && wp!=SIZE_MINIMIZED) roundLegacyFrame(w);
+        // DefWindowProc can paint a classic caption synchronously, without
+        // WM_NCPAINT. Preserve the title and icon updates, including their result.
+        if ((msg==WM_SETICON || msg==WM_SETTEXT) && IsWindowVisible(w)) {
+            DefWindowProcW(w,WM_SETREDRAW,FALSE,0);
+            auto result=DefSubclassProc(w,msg,wp,lp);
+            DefWindowProcW(w,WM_SETREDRAW,TRUE,0);
+            return result;
+        }
+    }
     if (msg==WM_NCHITTEST && !IsZoomed(host)) {
         POINT pt{short(LOWORD(lp)),short(HIWORD(lp))};
         ScreenToClient(host,&pt);
         RECT r{};
         GetClientRect(host,&r);
         int edge=MulDiv(4,GetDpiForWindow(host),96);
-        bool top=pt.y<frameInset(host)+edge,bottom=pt.y>=r.bottom-edge;
+        bool top=pt.y<edge,bottom=pt.y>=r.bottom-edge;
         bool left=pt.x<edge,right=pt.x>=r.right-edge;
         if (top || bottom || left || right) {
             if (w!=host) return HTTRANSPARENT;
@@ -546,14 +581,51 @@ static LRESULT CALLBACK frameProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR i
             return left?HTLEFT:HTRIGHT;
         }
     }
-    auto result=DefSubclassProc(w,msg,wp,lp);
-    if (w==host && msg==WM_SIZE && wp!=SIZE_MINIMIZED) clipFrame(w);
-    return result;
+    return DefSubclassProc(w,msg,wp,lp);
 }
-static void borderlessFrame(HWND host,X::Hosting::DesktopWindowXamlSource const &island) {
+// InputNonClientPointerSource does not implement IWeakReferenceSource.
+// Keep its subscription only for the lifetime of this window.
+struct CaptionRegions {
+    CaptionInput input{nullptr};
+    event_token token{};
+    ~CaptionRegions() { if (input) input.RegionsChanged(token); }
+};
+static void borderlessFrame(HWND host,X::Hosting::DesktopWindowXamlSource const &island,CaptionRegions &regions) {
     auto child=Microsoft::UI::GetWindowFromWindowId(island.SiteBridge().WindowId());
-    for (auto w:{host,child}) SetWindowSubclass(w,frameProc,2,reinterpret_cast<DWORD_PTR>(host));
-    clipFrame(host);
+    DWM_WINDOW_CORNER_PREFERENCE preference=DWMWCP_ROUND;
+    bool legacyCorners=FAILED(DwmSetWindowAttribute(host,DWMWA_WINDOW_CORNER_PREFERENCE,&preference,sizeof preference));
+    for (auto w:{host,child}) SetWindowSubclass(w,frameProc,reinterpret_cast<UINT_PTR>(host),legacyCorners);
+    SetWindowPos(host,nullptr,0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+    // The SDK also rebuilds regions after tab layout and window fade transitions.
+    regions.input=CaptionInput::GetForWindowId(Microsoft::UI::GetWindowIdFromWindow(host));
+    alignCaption(host,regions.input);
+    regions.token=regions.input.RegionsChanged([host](auto const &source,auto const &) {
+        alignCaption(host,source);
+    });
+}
+
+// WinUI already switches headings on hover once a menu is open. Only
+// initiate the first expansion, after a short pause over the title.
+static void openOnHover(C::MenuBarItem const &item,HWND host) {
+    auto hover=item.DispatcherQueue().CreateTimer();
+    hover.IsRepeating(false);
+    hover.Interval(std::chrono::milliseconds(120));
+    hover.Tick([host,weak=make_weak(item)](auto &&,auto &&) {
+        auto entry=weak.get();
+        if (!entry || !entry.IsLoaded() || !entry.IsEnabled() ||
+            GetForegroundWindow()!=host || !IsWindowEnabled(host) || GetCapture()) return;
+        if (M::VisualTreeHelper::GetOpenPopupsForXamlRoot(entry.XamlRoot()).Size()) return;
+        X::Automation::Peers::MenuBarItemAutomationPeer(entry).Expand();
+    });
+    item.PointerEntered([hover](auto const &sender,X::Input::PointerRoutedEventArgs const &args) {
+        auto pointer=args.Pointer();
+        if (pointer.PointerDeviceType()!=Microsoft::UI::Input::PointerDeviceType::Mouse || pointer.IsInContact()) return;
+        // During a native switch, Esc must not leave a pending reopen.
+        auto entry=sender.template as<C::MenuBarItem>();
+        if (!M::VisualTreeHelper::GetOpenPopupsForXamlRoot(entry.XamlRoot()).Size()) hover.Start();
+    });
+    item.PointerExited([hover](auto &&,auto &&){hover.Stop();});
+    item.PointerPressed([hover](auto &&,auto &&){hover.Stop();});
 }
 
 class GlassBar final : public WindowBar {
@@ -654,6 +726,7 @@ class GlassBar final : public WindowBar {
     std::wstring displayedIcon;
     HWND host;
     Microsoft::UI::Windowing::AppWindowTitleBar titleBar{nullptr};
+    CaptionRegions captionRegions;
     std::map<int,C::MenuFlyoutItem> actionsInMenu;
 
     bool syncing = false;
@@ -681,10 +754,12 @@ class GlassBar final : public WindowBar {
         root.RowDefinitions().Append(tabRow);
         auto group = [this](const wchar_t *title, const wchar_t *accessKey) {
             C::MenuBarItem item;
+            item.CornerRadius(menuCorners);
             item.FontFamily(M::FontFamily(interfaceFontFamily()));
             item.Title(title);
             X::Automation::AutomationProperties::SetName(item,title);
             item.AccessKey(accessKey);
+            openOnHover(item,host);
             menus.Items().Append(item);
             return item;
         };
@@ -720,6 +795,7 @@ class GlassBar final : public WindowBar {
         add(windows,PreviousTab); add(windows,Next);
         C::MenuFlyoutSubItem jump;
         jump.Text(L"跳转到标签页");
+        glassMenuItem(jump);
         for (int id = FirstTab; id <= LastTab; ++id) add(jump,id);
         windows.Items().Append(jump);
         add(windows,MinimizeWindow);
@@ -847,17 +923,13 @@ class GlassBar final : public WindowBar {
         root.Children().Append(tabStrip);
         island.Content(root);
         island.SiteBridge().Show();
-        if (titleBar) borderlessFrame(host,island);
+        if (titleBar) borderlessFrame(host,island,captionRegions);
     }
     ~GlassBar() {
         syncing = true;
         island.Close();
     }
     void resize(int w, int h) override {
-        // DWM may rebuild the non-client frame after activation, theme or DPI
-        // changes. Reassert the extended title bar before moving the island.
-        if (titleBar)
-            titleBar.ExtendsContentIntoTitleBar(true);
         island.SiteBridge().MoveAndResize({0,0,std::max(1,w),std::max(1,h)});
         if (titleBar && w > 0) {
             double scale = GetDpiForWindow(host) / 96.;
@@ -895,11 +967,19 @@ class GlassBar final : public WindowBar {
         add(paneMenu,SplitUp);add(paneMenu,Vertical,L"向下分屏");
         add(paneMenu,RenamePane);
         C::MenuFlyoutSubItem connect;connect.Text(L"连接远程主机");
-        if(!error.empty()) {C::MenuFlyoutItem problem;problem.Text(error);problem.IsEnabled(false);connect.Items().Append(problem);}
+        glassMenuItem(connect);
+        if(!error.empty()) {
+            C::MenuFlyoutItem problem;
+            problem.Text(error);
+            problem.IsEnabled(false);
+            glassMenuItem(problem);
+            connect.Items().Append(problem);
+        }
         for (const auto &[name,indices] : groupedHosts(hosts)) {
             C::MenuFlyoutSubItem menu = name.empty() ? connect : C::MenuFlyoutSubItem();
             if (!name.empty()) {
                 menu.Text(name);
+                glassMenuItem(menu);
                 connect.Items().Append(menu);
             }
             for (auto i : indices) add(menu,ActionCount+int(i),hosts[i].name.c_str());
@@ -933,13 +1013,13 @@ class GlassBar final : public WindowBar {
         }
         bool night=values.at(L"appearance")==L"dark";
         if(!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) {
-            auto bg=schemeColor(values,night,L"background"),fg=schemeColor(values,night,L"foreground");
+            auto fg=schemeColor(values,night,L"foreground");
             auto accent=schemeColor(values,night,L"accent");
             auto selected=mix(fg,accent,.10);
             selected.A=night?51:36;
             selectedGlass.Color(selected);
-            root.Resources().Insert(box_value(L"MenuFlyoutItemForeground"),M::SolidColorBrush(fg));
             auto ink=M::SolidColorBrush(fg);
+            root.Resources().Insert(box_value(L"MenuFlyoutItemForeground"),ink);
             M::SolidColorBrush barFill(UiColor{0,0,0,0});
             root.Background(barFill);
             menus.Background(barFill);tabs.Background(barFill);
@@ -1173,48 +1253,59 @@ static void revealAfterLayout(HWND w,C::Grid root) {
     if (token) root.DispatcherQueue().TryEnqueue(Microsoft::UI::Dispatching::DispatcherQueuePriority::Low,
         [w,root,token]{commitInitialFrame(w,root,token);});
 }
-struct ClearBackdrop : M::SystemBackdropT<ClearBackdrop> {
+struct GlassBackdrop : M::SystemBackdropT<GlassBackdrop> {
     using Target=Microsoft::UI::Composition::ICompositionSupportsSystemBackdrop;
+    Windows::UI::Composition::CompositionBrush brush{nullptr};
+    explicit GlassBackdrop(HWND window) {
+        auto c=glassCompositor();
+        if (window && enableHostBackdrop(window)) brush=c.CreateHostBackdropBrush();
+        else brush=c.CreateColorBrush(UiColor{});
+    }
     void OnTargetConnected(Target const &target,X::XamlRoot const &) {
-        target.SystemBackdrop(systemCompositor.CreateColorBrush(UiColor{}));
+        target.SystemBackdrop(brush);
     }
     void OnTargetDisconnected(Target const &target) { target.SystemBackdrop(nullptr); }
 };
-static void dialogMaterial(X::Window dialog,C::Grid root,UiColor background,bool dark,bool contrast) {
+static constexpr X::CornerRadius dialogCorners{16,16,16,16};
+static void dialogMaterial(X::Window dialog,C::Grid root,UiColor background,bool dark,bool contrast,
+                           C::SystemBackdropElement rounded=nullptr) {
     root.RequestedTheme(dark?X::ElementTheme::Dark:X::ElementTheme::Light);
     auto handle=Microsoft::UI::GetWindowFromWindowId(dialog.AppWindow().Id());
     COLORREF none=DWMWA_COLOR_NONE;
     DwmSetWindowAttribute(handle,DWMWA_BORDER_COLOR,&none,sizeof none);
     auto bar=dialog.AppWindow().TitleBar();
     captionColors(bar,dark);
-    if (!systemCompositor && !contrast && glassEnabled()) {
-        try {
-            if (!Windows::System::DispatcherQueue::GetForCurrentThread()) {
-                DispatcherQueueOptions options{sizeof(options),DQTYPE_THREAD_CURRENT,DQTAT_COM_STA};
-                check_hresult(CreateDispatcherQueueController(options,
-                    reinterpret_cast<PDISPATCHERQUEUECONTROLLER*>(put_abi(systemQueue))));
-            }
-            systemCompositor=Windows::UI::Composition::Compositor();
-        } catch (hresult_error const &) { /* Use the opaque window fill below. */ }
-    }
-    if (!systemCompositor || !glassEnabled()) {
-        dialog.SystemBackdrop(nullptr);
-        if (contrast) material(root,dark);
-        else root.Background(M::SolidColorBrush(background));
-    } else {
-        if (!dialog.SystemBackdrop()) dialog.SystemBackdrop(make<ClearBackdrop>().as<M::SystemBackdrop>());
-        clearWindowSurface(handle,true);
-        background.A=dark?194:209;
-        root.Background(M::SolidColorBrush(background));
-    }
+    try {
+        // Keep the HWND transparent outside the WinUI surface, even in solid mode.
+        if (rounded && !dialog.SystemBackdrop()) dialog.SystemBackdrop(make<GlassBackdrop>(nullptr).as<M::SystemBackdrop>());
+        if (!contrast && glassEnabled() && clearWindowSurface(handle,true)) {
+            auto attach=[handle](auto const &target) {
+                if (!target.SystemBackdrop()) target.SystemBackdrop(make<GlassBackdrop>(handle).as<M::SystemBackdrop>());
+            };
+            if (rounded) attach(rounded);
+            else attach(dialog);
+            background.A=dark?194:209;
+            root.Background(M::SolidColorBrush(background));
+            return;
+        }
+    } catch (hresult_error const &) { /* Use the opaque window fill below. */ }
+    if (rounded) rounded.SystemBackdrop(nullptr);
+    else dialog.SystemBackdrop(nullptr);
+    if (contrast) material(root,dark);
+    else root.Background(M::SolidColorBrush(background));
 }
 
 enum class DialogKind { About, Updates, Confirmation, Error };
 struct AppPanel {
     X::Window window;
     std::function<void(const Values &)> theme;
+    bool dimOwner;
 };
 static std::map<HWND,AppPanel> panels;
+bool helpPanelOpen(HWND owner) {
+    auto it=panels.find(owner);
+    return it!=panels.end() && it->second.dimOwner;
+}
 void refreshAppPanel(HWND owner,const Values &config) {
     auto it=panels.find(owner);
     if (it==panels.end()) return;
@@ -1232,11 +1323,7 @@ void closeAppPanel(HWND owner) {
 }
 
 static UiColor dialogButtonInk(UiColor fill) {
-    auto linear=[](uint8_t channel) {
-        double c=channel/255.;
-        return c<=.04045?c/12.92:std::pow((c+.055)/1.055,2.4);
-    };
-    double luminance=.2126*linear(fill.R)+.7152*linear(fill.G)+.0722*linear(fill.B);
+    double luminance=relativeLuminance(RGB(fill.R,fill.G,fill.B));
     return luminance>.179?UiColor{255,0,0,0}:UiColor{255,255,255,255};
 }
 
@@ -1263,6 +1350,30 @@ static void panelButton(C::Control button,M::SolidColorBrush ink,M::SolidColorBr
     button.LostFocus([idle](auto const &sender,auto &&){sender.template as<C::Control>().Background(idle);});
 }
 
+// WinUI draws both the glass and the tint. Leave no GDI frame or opaque
+// background behind the antialiased pixels at the edge of the XAML grid.
+static constexpr int panelShadowSpace=32;
+static LRESULT CALLBACK panelProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR padding) {
+    if (msg==WM_NCDESTROY) RemoveWindowSubclass(w,panelProc,id);
+    if (msg==WM_NCCALCSIZE || msg==WM_NCPAINT) return 0;
+    if (msg==WM_NCACTIVATE) return TRUE;
+    if (msg==WM_NCHITTEST && padding) {
+        POINT pt{short(LOWORD(lp)),short(HIWORD(lp))};
+        ScreenToClient(w,&pt);
+        RECT content{};
+        GetClientRect(w,&content);
+        int inset=dip(w,int(padding));
+        InflateRect(&content,-inset,-inset);
+        if (!PtInRect(&content,pt)) return HTTRANSPARENT;
+    }
+    if (msg==WM_ERASEBKGND) {
+        RECT r{};
+        GetClientRect(w,&r);
+        PatBlt(reinterpret_cast<HDC>(wp),0,0,r.right,r.bottom,BLACKNESS);
+        return 1;
+    }
+    return DefSubclassProc(w,msg,wp,lp);
+}
 static bool showAppPanel(HWND owner,const Values &config,DialogKind kind,const wchar_t *title,
                          const wchar_t *message=nullptr,const wchar_t *action=nullptr,
                          std::function<void(bool)> completion=nullptr) {
@@ -1284,8 +1395,29 @@ static bool showAppPanel(HWND owner,const Values &config,DialogKind kind,const w
         presenter.IsMaximizable(false); presenter.IsMinimizable(false); presenter.IsResizable(false);
         presenter.SetBorderAndTitleBar(false,false);
     }
+    const int padding=branded ? panelShadowSpace : 0;
+    SetWindowSubclass(hwnd,panelProc,1,padding);
+    SetWindowPos(hwnd,nullptr,0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
 
-    C::Grid root,drag;
+    C::Grid frame,surface,root;
+    if (branded) {
+        C::Grid receiver;
+        receiver.IsHitTestVisible(false);
+        frame.Children().Append(receiver);
+        M::ThemeShadow shadow;
+        shadow.Receivers().Append(receiver);
+        surface.Shadow(shadow);
+        surface.Translation({0,0,24});
+        surface.CornerRadius(dialogCorners);
+        surface.Margin({panelShadowSpace,panelShadowSpace,panelShadowSpace,panelShadowSpace});
+    }
+    frame.Children().Append(surface);
+    C::SystemBackdropElement glass;
+    glass.CornerRadius(dialogCorners);
+    glass.IsHitTestVisible(false);
+    root.CornerRadius(dialogCorners);
+    surface.Children().Append(glass);
+    surface.Children().Append(root);
     C::StackPanel body,buttons;
     C::Border icon;
     C::TextBlock heading,detail,status;
@@ -1355,25 +1487,14 @@ static bool showAppPanel(HWND owner,const Values &config,DialogKind kind,const w
     buttons.Children().Append(dismiss);
     body.Children().Append(buttons);
     root.Children().Append(body);
-    drag.Height(30);
-    drag.VerticalAlignment(X::VerticalAlignment::Top);
-    root.Children().Append(drag);
-    root.PreviewKeyDown([hwnd,confirm](auto &&,X::Input::KeyRoutedEventArgs const &args) {
+    frame.PreviewKeyDown([hwnd,confirm](auto &&,X::Input::KeyRoutedEventArgs const &args) {
         using Key=Windows::System::VirtualKey;
         if(args.Key()==Key::Escape || (confirm && args.Key()==Key::Enter)) {
             args.Handled(true);
             PostMessageW(hwnd,WM_CLOSE,0,0);
         }
     });
-    dialog.Content(root);
-    drag.Background(M::SolidColorBrush(UiColor{}));
-    drag.Margin({0,0,40,0});
-    drag.PointerPressed([hwnd](auto &&,auto const &args) {
-        if (!args.GetCurrentPoint(nullptr).Properties().IsLeftButtonPressed()) return;
-        args.Handled(true);
-        ReleaseCapture();
-        PostMessageW(hwnd,WM_NCLBUTTONDOWN,HTCAPTION,GetMessagePos());
-    });
+    dialog.Content(frame);
     C::Button close;
     C::FontIcon cross;
     cross.Glyph(L"\uE711");cross.FontSize(13);
@@ -1389,7 +1510,7 @@ static bool showAppPanel(HWND owner,const Values &config,DialogKind kind,const w
     X::Automation::AutomationProperties::SetName(close,L"关闭窗口");
     close.Click([hwnd](auto &&,auto &&){PostMessageW(hwnd,WM_CLOSE,0,0);});
     root.Children().Append(close);
-    auto apply=[dialog,root,icon,branded,ink,secondary,accent,neutral,primary,hover,pressed,focus,
+    auto apply=[dialog,root,glass,icon,branded,ink,secondary,accent,neutral,primary,hover,pressed,focus,
                 primaryInk,primaryHover,primaryPressed,primaryFocus](const Values &values) {
         bool dark=values.at(L"appearance")==L"dark";
         Windows::UI::ViewManagement::UISettings system;
@@ -1398,13 +1519,15 @@ static bool showAppPanel(HWND owner,const Values &config,DialogKind kind,const w
         auto bg=contrast?system.GetColorValue(Role::Background):schemeColor(values,dark,L"background");
         auto fg=contrast?system.GetColorValue(Role::Foreground):schemeColor(values,dark,L"foreground");
         auto highlight=contrast?system.GetColorValue(Role::Accent):schemeColor(values,dark,L"accent");
-        dialogMaterial(dialog,root,bg,dark,contrast);
+        if (branded && !contrast)
+            bg=dark ? mix(bg,fg,.10) : mix(bg,UiColor{255,255,255,255},.70);
+        dialogMaterial(dialog,root,bg,dark,contrast,glass);
         if (branded) icon.Child(brandMark(values.at(L"appIcon"),64));
         ink.Color(fg);
         secondary.Color(contrast?fg:mix(fg,bg,.21));
         accent.Color(contrast?fg:highlight);
         auto buttonFill=contrast?bg:mix(bg,fg,dark?.20:.12);
-        if (dialog.SystemBackdrop()) buttonFill.A=148;
+        if (glass.SystemBackdrop()) buttonFill.A=148;
         neutral.Color(buttonFill);
         auto fill=contrast?bg:mix(highlight,fg,dark?.08:.32);
         auto label=contrast?fg:dialogButtonInk(fill);
@@ -1423,7 +1546,7 @@ static bool showAppPanel(HWND owner,const Values &config,DialogKind kind,const w
     const int width=checking?420:380;
     body.Measure({float(width),10000.f});
     int height=std::max(checking?300:branded?248:178,int(std::ceil(body.DesiredSize().Height)));
-    native.ResizeClient({MulDiv(width,dpi,96),MulDiv(height,dpi,96)});
+    native.Resize({MulDiv(width+2*padding,dpi,96),MulDiv(height+2*padding,dpi,96)});
     RECT parent{},bounds{};
     GetWindowRect(owner,&parent);
     GetWindowRect(hwnd,&bounds);
@@ -1436,33 +1559,42 @@ static bool showAppPanel(HWND owner,const Values &config,DialogKind kind,const w
         y=std::max<LONG>(work.top,std::min<LONG>(y,work.bottom-h));
     }
     native.Move({x,y});
-    // SetWindowRgn uses window coordinates, including the invisible resize frame.
-    RECT client{};
-    GetClientRect(hwnd,&client);
-    MapWindowPoints(hwnd,nullptr,reinterpret_cast<POINT*>(&client),2);
-    GetWindowRect(hwnd,&bounds);
-    OffsetRect(&client,-bounds.left,-bounds.top);
-    auto diameter=MulDiv(36,dpi,96);
-    if (auto region=CreateRoundRectRgn(client.left,client.top,client.right+1,client.bottom+1,diameter,diameter))
-        if (!SetWindowRgn(hwnd,region,TRUE)) DeleteObject(region);
+    // Let the OS take capture directly on press. The close button occupies
+    // the last 40 DIP and must never initiate a move.
+    auto layout=[hwnd,padding] {
+        RECT client{};
+        GetClientRect(hwnd,&client);
+        auto dpi=GetDpiForWindow(hwnd);
+        auto input=CaptionInput::GetForWindowId(Microsoft::UI::GetWindowIdFromWindow(hwnd));
+        int inset=MulDiv(padding,dpi,96);
+        Windows::Graphics::RectInt32 drag{inset,inset,int(client.right)-2*inset-MulDiv(40,dpi,96),MulDiv(30,dpi,96)};
+        if (drag.Width>0) input.SetRegionRects(Microsoft::UI::Input::NonClientRegionKind::Caption,{drag});
+    };
+    root.SizeChanged([layout](auto &&,auto &&){layout();});
+    layout();
     BOOL disableTransitions=TRUE;
     DwmSetWindowAttribute(hwnd,DWMWA_TRANSITIONS_FORCEDISABLED,&disableTransitions,sizeof disableTransitions);
     native.Closing([owner,hwnd](auto &&,auto const &args){
         if (panels.contains(owner) && fadeDialogOnClose(hwnd)) args.Cancel(true);
     });
-    dialog.Closed([owner,hwnd,accepted,completion=std::move(completion)](auto &&,auto &&) {
+    dialog.Closed([owner,hwnd,branded,accepted,completion=std::move(completion)](auto &&,auto &&) {
         closeAppPanel(hwnd);
         const bool live=panels.erase(owner) && IsWindow(owner);
-        if(live) {EnableWindow(owner,TRUE);SetActiveWindow(owner);}
+        if(live) {
+            if (branded) InvalidateRect(owner,nullptr,FALSE);
+            EnableWindow(owner,TRUE);
+            SetActiveWindow(owner);
+        }
         if(completion) completion(live && *accepted);
     });
     dialog.Activate();
-    panels.emplace(owner,AppPanel{dialog,std::move(apply)});
+    panels.emplace(owner,AppPanel{dialog,std::move(apply),branded && !Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()});
     EnableWindow(owner,FALSE);
+    if (branded) InvalidateRect(owner,nullptr,FALSE);
     if (dialog.SystemBackdrop()) clearWindowSurface(hwnd,true);
     dismiss.Focus(X::FocusState::Programmatic);
-    revealAfterLayout(hwnd,root);
-    if(checking && update.step==UpdateStep::Idle) runUpdate(false);
+    revealAfterLayout(hwnd,frame);
+    if(checking && (update.step==UpdateStep::Idle || update.step==UpdateStep::CheckFailed)) runUpdate(false);
     return true;
 }
 
@@ -1710,10 +1842,11 @@ struct SheetMask : implements<SheetMask,Windows::Graphics::IGeometrySource2D,
     D2D1_RECT_F bounds;
     D2D1_ROUNDED_RECT hole;
     SheetMask(float width,float height,float w,float h) {
-        bounds=D2D1::RectF(0,0,width,height);
+        // The cutout moves with the sheet. Keep the host covered at either limit.
+        bounds=D2D1::RectF(-width,-height,2*width,2*height);
         // Leave the antialiased perimeter over the host, not an uncovered seam.
         auto rect=D2D1::RectF((width-w)/2+.5f,(height-h)/2+.5f,(width+w)/2-.5f,(height+h)/2-.5f);
-        hole=D2D1::RoundedRect(rect,15.5f,15.5f);
+        hole=D2D1::RoundedRect(rect,float(dialogCorners.TopLeft)-.5f,float(dialogCorners.TopLeft)-.5f);
     }
     HRESULT __stdcall TryGetGeometryUsingFactory(ID2D1Factory *factory,ID2D1Geometry **out) noexcept override {
         ID2D1GeometryGroup *group=nullptr;
@@ -1729,6 +1862,90 @@ struct SheetMask : implements<SheetMask,Windows::Graphics::IGeometrySource2D,
     }
 };
 
+static X::FrameworkElement sheetSurface(C::ContentDialog const &dialog) {
+    auto node=dialog.Content().try_as<X::FrameworkElement>();
+    while (node && node.Name()!=L"BackgroundElement")
+        node=M::VisualTreeHelper::GetParent(node).try_as<X::FrameworkElement>();
+    if (!node && M::VisualTreeHelper::GetChildrenCount(dialog)) {
+        auto tree=M::VisualTreeHelper::GetChild(dialog,0).try_as<X::FrameworkElement>();
+        if (tree) node=tree.FindName(L"BackgroundElement").try_as<X::FrameworkElement>();
+    }
+    return node;
+}
+
+// Move the sheet in XAML coordinates, without relaying out the form or
+// rebuilding the glass cutout on each pointer event.
+static void draggableHostSheet(C::ContentDialog const &prompt,C::Grid const &root) {
+    // Route presses on the title text to the same surface as its empty margins.
+    C::TextBlock title;
+    title.Text(unbox_value<hstring>(prompt.Title()));
+    title.IsHitTestVisible(false);
+    prompt.Title(title);
+    // Opened can precede template attachment. The form has a sheet ancestor
+    // once it enters the visual tree, including on the first cold open.
+    prompt.Content().as<X::FrameworkElement>().Loaded([host=make_weak(root),owner=make_weak(prompt)](auto &&,auto &&) {
+        auto dialog=owner.get();
+        if (!dialog) return;
+        auto node=sheetSurface(dialog);
+        if (!node) return;
+        auto place=[host,element=make_weak(node)](float x,float y) {
+            auto root=host.get();
+            auto node=element.get();
+            if (!root || !node) return;
+            float dx=float(root.ActualWidth()-node.ActualWidth())/2;
+            float dy=float(root.ActualHeight()-node.ActualHeight())/2;
+            float margin=std::max(0.f,dx-8);
+            x=std::clamp(x,-margin,margin);
+            y=std::clamp(y,std::min(0.f,36-dy),std::max(0.f,dy-8));
+            node.Translation({x,y,node.Translation().z});
+            if (auto clip=X::Hosting::ElementCompositionPreview::GetElementVisual(root).Clip())
+                clip.Offset({x,y});
+        };
+        struct Grab { uint32_t pointer=0; float x=0,y=0; };
+        auto grab=std::make_shared<Grab>();
+        auto body=make_weak(dialog.Content().as<X::FrameworkElement>());
+        node.PointerPressed([body,grab](auto const &sender,X::Input::PointerRoutedEventArgs const &args) {
+            auto sheet=sender.template as<X::FrameworkElement>();
+            auto content=body.get();
+            auto point=args.GetCurrentPoint(sheet);
+            if (!content || grab->pointer || !point.Properties().IsLeftButtonPressed() ||
+                point.Position().Y>=content.TransformToVisual(sheet).TransformPoint({0,0}).Y ||
+                !sheet.CapturePointer(args.Pointer())) return;
+            auto p=args.GetCurrentPoint(nullptr).Position();
+            auto pos=sheet.Translation();
+            *grab={args.Pointer().PointerId(),p.X-pos.x,p.Y-pos.y};
+            args.Handled(true);
+        });
+        node.PointerMoved([grab,place](auto &&,X::Input::PointerRoutedEventArgs const &args) {
+            if (grab->pointer!=args.Pointer().PointerId()) return;
+            auto p=args.GetCurrentPoint(nullptr).Position();
+            place(p.X-grab->x,p.Y-grab->y);
+            args.Handled(true);
+        });
+        node.PointerReleased([grab,place](auto const &sender,X::Input::PointerRoutedEventArgs const &args) {
+            if (grab->pointer!=args.Pointer().PointerId()) return;
+            auto p=args.GetCurrentPoint(nullptr).Position();
+            place(p.X-grab->x,p.Y-grab->y);
+            grab->pointer=0;
+            sender.template as<X::UIElement>().ReleasePointerCapture(args.Pointer());
+            args.Handled(true);
+        });
+        node.PointerCaptureLost([grab](auto &&,auto const &args) {
+            if (grab->pointer==args.Pointer().PointerId()) grab->pointer=0;
+        });
+        auto constrain=[place,element=make_weak(node)](auto &&,auto &&) {
+            if (auto sheet=element.get()) {
+                auto pos=sheet.Translation();
+                place(pos.x,pos.y);
+            }
+        };
+        node.SizeChanged(constrain);
+        if (auto root=host.get()) {
+            auto token=root.SizeChanged(constrain);
+            dialog.Closed([host,token](auto &&,auto &&) { if (auto root=host.get()) root.SizeChanged(token); });
+        }
+    });
+}
 static void revealSheetGlass(C::ContentDialog const &prompt,C::Grid const &root,M::SolidColorBrush const &glass) {
     prompt.Opened([root,glass](C::ContentDialog const &dialog,auto &&) {
         auto visual=X::Hosting::ElementCompositionPreview::GetElementVisual(root);
@@ -1739,13 +1956,7 @@ static void revealSheetGlass(C::ContentDialog const &prompt,C::Grid const &root,
             auto root=host.get();
             auto dialog=owner.get();
             if (!root || !dialog) return;
-            auto node=dialog.Content().try_as<X::FrameworkElement>();
-            while (node && node.Name()!=L"BackgroundElement")
-                node=M::VisualTreeHelper::GetParent(node).try_as<X::FrameworkElement>();
-            if (!node && M::VisualTreeHelper::GetChildrenCount(dialog)) {
-                auto tree=M::VisualTreeHelper::GetChild(dialog,0).try_as<X::FrameworkElement>();
-                if (tree) node=tree.FindName(L"BackgroundElement").try_as<X::FrameworkElement>();
-            }
+            auto node=sheetSurface(dialog);
             if (!node) return;
             std::array<float,4> size{float(root.ActualWidth()),float(root.ActualHeight()),
                                      float(node.ActualWidth()),float(node.ActualHeight())};
@@ -1756,7 +1967,10 @@ static void revealSheetGlass(C::ContentDialog const &prompt,C::Grid const &root,
             try {
                 auto c=visual.Compositor();
                 Microsoft::UI::Composition::CompositionPath path(make<SheetMask>(size[0],size[1],size[2],size[3]));
-                visual.Clip(c.CreateGeometricClip(c.CreatePathGeometry(path)));
+                auto clip=c.CreateGeometricClip(c.CreatePathGeometry(path));
+                auto pos=node.Translation();
+                clip.Offset({pos.x,pos.y});
+                visual.Clip(clip);
                 glass.Opacity(.68);
             } catch (hresult_error const &) {
                 visual.Clip(nullptr);
@@ -1799,7 +2013,7 @@ static C::ContentDialog appPrompt(C::Grid root,UiColor bg,UiColor fg,UiColor acc
     prompt.PrimaryButtonText(action);
     prompt.CloseButtonText(L"取消");
     prompt.DefaultButton(defaultButton);
-    prompt.CornerRadius({16,16,16,16});
+    prompt.CornerRadius(dialogCorners);
     prompt.FontFamily(M::FontFamily(interfaceFontFamily()));
     prompt.BorderThickness({0,0,0,0});
     auto resources=prompt.Resources();
@@ -1827,7 +2041,7 @@ static C::ContentDialog appPrompt(C::Grid root,UiColor bg,UiColor fg,UiColor acc
             fill.Opacity(.68);
             revealSheetGlass(prompt,root,fill);
             prompt.Background(fill);
-            color(L"SmokeFillColorDefaultBrush",UiColor{40,8,9,20});
+            color(L"SmokeFillColorDefaultBrush",UiColor{modalShadeAlpha,GetRValue(modalShade),GetGValue(modalShade),GetBValue(modalShade)});
         } else prompt.Background(M::SolidColorBrush(surface));
         resources.Insert(box_value(L"ContentDialogBackground"),prompt.Background());
         prompt.Foreground(M::SolidColorBrush(fg));
@@ -1932,6 +2146,7 @@ class FileBrowserSurface final : public RemoteFileSurface {
     void action(int id,const wchar_t *name,const wchar_t *glyph,bool secondaryCommand=false) {
         C::AppBarButton b;C::FontIcon icon;icon.Glyph(glyph);icon.FontSize(16);
         b.Label(name);b.Icon(icon);b.IsCompact(true);
+        b.CornerRadius(menuCorners);
         b.BorderThickness({0,0,0,0});
         b.Click([w=hwnd,id](auto &&,auto &&){PostMessageW(w,WM_COMMAND,id,0);});
         (secondaryCommand?toolbar.SecondaryCommands():toolbar.PrimaryCommands()).Append(b);
@@ -2029,6 +2244,12 @@ public:
         });
         sheet.Child(table);C::Grid::SetRow(sheet,2);root.Children().Append(sheet);
         toolbar.Margin({12,3,12,0});toolbar.DefaultLabelPosition(C::CommandBarDefaultLabelPosition::Right);
+        toolbar.Resources().Insert(box_value(L"OverlayCornerRadius"),box_value(menuCorners));
+        if (!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) {
+            for (auto key:{L"CommandBarOverflowPresenterBorderThickness",L"CommandBarOverflowPresenterBorderUpThickness",
+                           L"CommandBarOverflowPresenterBorderDownThickness"})
+                toolbar.Resources().Insert(box_value(hstring(key)),box_value(X::Thickness{}));
+        }
         toolbar.IsDynamicOverflowEnabled(true);
         action(IDC_FILES_MKDIR,L"新建目录",L"\uE8F4");
         action(IDC_FILES_UPLOAD,L"上传文件",L"\uE898");
@@ -2407,7 +2628,7 @@ class GlassSettings final : public SettingsView {
             SetWindowLongPtrW(grip,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));
         }
         if(self) switch(msg) {
-        case WM_NCHITTEST: return HTCLIENT;
+        case WM_NCHITTEST: return self->confirmation ? HTTRANSPARENT : HTCLIENT;
         case WM_PAINT: ValidateRect(grip,nullptr);return 0;
         case WM_ERASEBKGND: return TRUE;
         case WM_SETCURSOR: SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));return TRUE;
@@ -2453,6 +2674,8 @@ class GlassSettings final : public SettingsView {
     C::StackPanel fields, groups;
     C::Border aboutIcon{nullptr};
     Microsoft::UI::Windowing::AppWindowTitleBar settingsTitleBar{nullptr};
+    CaptionRegions captionRegions;
+    WindowGlass glass;
     std::function<bool(const RemoteHost &)> connect;
     C::StackPanel brand{nullptr};
     C::RadioButton catChoice{nullptr}, classicChoice{nullptr};
@@ -2512,7 +2735,11 @@ class GlassSettings final : public SettingsView {
             }
         }
         bool clear=glassEnabled();
-        if (clearWindowSurface(window,clear) && clear) bg.A=dark?184:200;
+        if (!clear) glass.reset();
+        if (clearWindowSurface(window,clear) && clear) {
+            glass.attach(window);
+            bg.A=dark?184:200;
+        }
         if (highContrast) material(root,dark);
         else root.Background(M::SolidColorBrush(bg));
     }
@@ -2683,31 +2910,129 @@ class GlassSettings final : public SettingsView {
         track.Child(cards);
         fields.Children().Append(track);
     }
-    void slider(const wchar_t *label, std::wstring key, int min) {
+    void slider(const wchar_t *label, std::wstring key) {
         auto r = row(label);
         C::Slider s;
-        s.Minimum(min);
+        s.Minimum(0);
         s.Maximum(100);
+        s.StepFrequency(1);
+        s.SmallChange(1);
+        s.IsThumbToolTipEnabled(false);
         s.Value(_wtoi(draft[key].c_str()));
         X::Automation::AutomationProperties::SetName(s, label);
         C::Grid g;
-        C::ColumnDefinition track, num;
-        num.Width({45, X::GridUnitType::Pixel});
+        C::ColumnDefinition track,num,unit;
+        num.Width({42,X::GridUnitType::Pixel});
+        unit.Width({1,X::GridUnitType::Auto});
         g.ColumnDefinitions().Append(track);
         g.ColumnDefinitions().Append(num);
-        g.ColumnSpacing(8);
-        auto value = text((draft[key] + L"%").c_str(), 13);
+        g.ColumnDefinitions().Append(unit);
+        g.Children().Append(s);
+
+        // A single stationary capture surface handles both track clicks and
+        // thumb drags. Never accumulate deltas relative to the moving thumb.
+        C::Border surface;
+        surface.Background(M::SolidColorBrush(UiColor{}));
+        struct Drag { uint32_t id=0; double start=0,travel=0; };
+        auto drag=std::make_shared<Drag>();
+        auto move=[s,drag](auto const &sender,X::Input::PointerRoutedEventArgs const &args) {
+            if (!drag->id || args.Pointer().PointerId()!=drag->id) return;
+            double x=args.GetCurrentPoint(sender.template as<X::UIElement>()).Position().X;
+            s.Value(std::round(std::clamp((x-drag->start)/drag->travel,0.,1.)*100));
+            args.Handled(true);
+        };
+        surface.PointerPressed([s,drag,move](auto const &sender,X::Input::PointerRoutedEventArgs const &args) {
+            auto track=sender.template as<C::Border>();
+            auto point=args.GetCurrentPoint(track);
+            if (drag->id || !point.Properties().IsLeftButtonPressed()) return;
+            auto tree=M::VisualTreeHelper::GetChild(s,0).as<X::FrameworkElement>();
+            auto thumb=tree.FindName(L"HorizontalThumb").try_as<X::FrameworkElement>();
+            double radius=thumb ? thumb.ActualWidth()/2 : 0;
+            if (!track.CapturePointer(args.Pointer())) return;
+            s.Focus(X::FocusState::Pointer);
+            drag->id=args.Pointer().PointerId();
+            drag->travel=std::max(1.,track.ActualWidth()-2*radius);
+            double offset=point.Position().X-(radius+drag->travel*s.Value()/100);
+            drag->start=radius+(std::abs(offset)<=radius ? offset : 0);
+            move(sender,args);
+        });
+        surface.PointerMoved(move);
+        surface.PointerReleased([drag,move](auto const &sender,X::Input::PointerRoutedEventArgs const &args) {
+            if (args.Pointer().PointerId()!=drag->id) return;
+            move(sender,args);
+            sender.template as<X::UIElement>().ReleasePointerCapture(args.Pointer());
+        });
+        surface.PointerCaptureLost(whileOpen([this,drag](auto &&,auto const &args) {
+            if (args.Pointer().PointerId()!=drag->id) return;
+            drag->id=0;
+            commit();
+        }));
+        g.Children().Append(surface);
+
+        C::TextBox value;
+        value.Text(draft[key]);
+        value.FontSize(13);
+        value.MinWidth(0);
+        value.MinHeight(28);
+        value.Margin({4,0,0,0});
+        value.Padding({2,0,2,0});
+        value.TextAlignment(X::TextAlignment::Right);
+        value.VerticalContentAlignment(X::VerticalAlignment::Center);
         value.VerticalAlignment(X::VerticalAlignment::Center);
+        value.BorderThickness({});
+        value.CornerRadius({6,6,6,6});
+        value.IsSpellCheckEnabled(false);
+        if (!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast())
+            value.Background(M::SolidColorBrush(UiColor{}));
+        value.SizeChanged([](auto const &sender,auto &&) {
+            arrangeInput(sender.template as<C::TextBox>(),L"DeleteButton");
+        });
+        X::Automation::AutomationProperties::SetName(value,std::wstring(label)+L"百分比");
+        value.GotFocus([](auto const &sender,auto &&){sender.template as<C::TextBox>().SelectAll();});
+        value.BeforeTextChanging([](auto &&,auto const &args) {
+            auto v=args.NewText();
+            args.Cancel(v.size()>3 || !std::all_of(v.begin(),v.end(),[](wchar_t c){return c>=L'0' && c<=L'9';}));
+        });
+        value.KeyDown([slider=make_weak(s)](auto const &sender,auto const &args) {
+            using Key=Windows::System::VirtualKey;
+            if (args.Key()!=Key::Enter && args.Key()!=Key::Escape) return;
+            if (auto s=slider.get()) {
+                args.Handled(true);
+                if (args.Key()==Key::Escape) sender.template as<C::TextBox>().Text(std::to_wstring(int(s.Value())));
+                s.Focus(X::FocusState::Keyboard);
+            }
+        });
+        value.LostFocus(whileOpen([this,slider=make_weak(s)](auto const &sender,auto &&) {
+            auto field=sender.template as<C::TextBox>();
+            if (auto s=slider.get()) {
+                if (!field.Text().empty()) s.Value(std::clamp(_wtoi(field.Text().c_str()),0,100));
+                field.Text(std::to_wstring(int(s.Value())));
+                commit();
+            }
+        }));
+        if (!Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) {
+            s.UseSystemFocusVisuals(false);
+            s.GotFocus([value](auto const &sender,auto &&) {
+                if (sender.template as<C::Slider>().FocusState()==X::FocusState::Keyboard)
+                    value.Background(M::SolidColorBrush(value.ActualTheme()==X::ElementTheme::Dark ?
+                        UiColor{52,255,255,255}:UiColor{42,0,0,0}));
+            });
+            s.LostFocus([value](auto &&,auto &&){value.Background(M::SolidColorBrush(UiColor{}));});
+        }
         s.LostFocus(whileOpen([this](auto &&, auto &&) { commit(); }));
         s.ValueChanged(whileOpen([this, key, value](auto &&, auto const &args) {
-            draft[key] = std::to_wstring(int(args.NewValue()));
-            value.Text(draft[key] + L"%");
-            if (key == L"opacity") previewTerminalOpacity(int(args.NewValue()));
-            if (key == L"image-strength") previewImageStrength(int(args.NewValue()));
+            int percent=int(std::lround(args.NewValue()));
+            draft[key]=std::to_wstring(percent);
+            value.Text(draft[key]);
+            if (key==L"opacity") previewTerminalOpacity(percent);
+            else previewImageStrength(percent);
         }));
-        g.Children().Append(s);
         C::Grid::SetColumn(value, 1);
         g.Children().Append(value);
+        auto suffix=text(L"%",13);
+        suffix.VerticalAlignment(X::VerticalAlignment::Center);
+        C::Grid::SetColumn(suffix,2);
+        g.Children().Append(suffix);
         put(r, g);
     }
     void syncTraySwitch() {
@@ -3300,6 +3625,7 @@ class GlassSettings final : public SettingsView {
         auto token=root.SizeChanged([fit](auto &&,auto const &args) { fit(args.NewSize().Height); });
         prompt.Closed([hostRoot=root,token](auto &&,auto &&) { hostRoot.SizeChanged(token); });
         prompt.Content(scroll);
+        draggableHostSheet(prompt,root);
         prompt.Opened([nameBox](auto &&,auto &&) { nameBox.Focus(X::FocusState::Keyboard); });
         prompt.PrimaryButtonClick(whileOpen([original,nameBox,groupBox,address,user,port,key,method,password,message,protocol,endpoint,proxyUser,proxyPassword](auto &&,auto const &args) {
             std::wstring number(port.Text());
@@ -3437,8 +3763,10 @@ class GlassSettings final : public SettingsView {
                         auto problem=updateRemoteHost(&host,nullptr);
                         if (problem.empty()) page(4); else error.Text(problem);
                     }); }));
-                glassMenuItem(edit);
-                flyout.Items().Append(edit); flyout.Items().Append(remove);
+                for (auto const &entry:{edit,remove}) {
+                    glassMenuItem(entry);
+                    flyout.Items().Append(entry);
+                }
                 more.Flyout(flyout);
                 C::Grid::SetColumn(more,1);
                 row.Children().Append(open); row.Children().Append(more);
@@ -3459,12 +3787,12 @@ class GlassSettings final : public SettingsView {
                 choices(label, L"close-behavior", {L"直接关闭", L"最小化到托盘"}, {L"close", L"tray"});
             });
             add(L"窗口", L"显示托盘图标", [&](auto label) { toggle(label,L"tray-icon"); });
-            add(L"窗口", L"背景不透明度", [&](auto label) { slider(label, L"opacity", 0); });
+            add(L"窗口", L"背景不透明度", [&](auto label) { slider(label, L"opacity"); });
             add(L"窗口", L"主题", [&](auto label) {
                 choices(label, L"appearance", {L"浅色", L"深色"}, {L"light", L"dark"});
             });
             add(L"窗口", L"背景图片", [&](auto label) { imagePicker(label); });
-            add(L"窗口", L"图片强度", [&](auto label) { slider(label, L"image-strength", 0); });
+            add(L"窗口", L"图片强度", [&](auto label) { slider(label, L"image-strength"); });
             add(L"输入光标", L"光标", [&](auto label) {
                 choices(label, L"cursor", {L"竖线", L"下划线", L"方块"}, {L"bar", L"underline", L"block"});
             });
@@ -4001,7 +4329,7 @@ class GlassSettings final : public SettingsView {
         settingsMaterial();
     }
     void reveal() override {
-        if (settingsTitleBar) borderlessFrame(window,island);
+        if (settingsTitleBar) borderlessFrame(window,island,captionRegions);
         revealAfterLayout(window,root);
     }
     void confirm(const wchar_t *title,const std::wstring &question,const wchar_t *action,std::function<void()> accepted) override {
