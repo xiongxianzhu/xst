@@ -5,7 +5,9 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace updates {
 struct Release {
@@ -21,9 +23,15 @@ struct Package {
     Package &operator=(const Package &) = delete;
 };
 using Progress = std::function<void(int)>;
-Release parseRelease(const std::wstring &json, const std::wstring &current);
+struct InstallerInfo {
+    uint64_t size;
+    std::string checksum;
+};
+using InspectInstaller = std::function<std::optional<InstallerInfo>(const std::wstring &url)>;
+std::wstring releasePage(std::wstring_view tag = {});
+Release resolveRelease(std::wstring_view page, std::wstring_view current, const InspectInstaller &inspect);
 bool matchesInstaller(HANDLE file,const Release &release,const std::atomic_bool &cancel);
-Release check(const std::wstring &current);
+Release check(std::wstring_view current, const std::atomic_bool &cancel = false);
 std::shared_ptr<Package> download(const Release &release, const std::atomic_bool &cancel, const Progress &progress);
 bool launch(const Package &package, HWND owner);
 }

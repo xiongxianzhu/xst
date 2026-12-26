@@ -3,8 +3,7 @@
 #include <shellapi.h>
 #include <objbase.h>
 #include <winhttp.h>
-#include <winrt/Windows.Data.Json.h>
-#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Security.Cryptography.Core.h>
 #include <winrt/Windows.Security.Cryptography.h>
 #include <winrt/Windows.Storage.Streams.h>
@@ -18,6 +17,16 @@ namespace fs = std::filesystem;
 namespace crypto = winrt::Windows::Security::Cryptography;
 using Uri = winrt::Windows::Foundation::Uri;
 using Version = std::array<unsigned,3>;
+static constexpr wchar_t releases[]=L"https://github.com/xiongxianzhu/xst/releases/";
+static constexpr uint64_t maxInstallerSize=512ULL*1024*1024;
+
+std::wstring releasePage(std::wstring_view tag) {
+    return std::wstring(releases)+(tag.empty() ? L"latest" : L"tag/"+std::wstring(tag));
+}
+
+static std::wstring assetUrl(const std::wstring &tag,const std::wstring &file) {
+    return std::wstring(releases)+L"download/"+tag+L"/"+file;
+}
 
 static Version version(std::wstring_view value) {
     Version result{};
@@ -41,44 +50,54 @@ static std::array<std::wstring,2> installerNames(const std::wstring &number) {
     return {prefix+L"amd64.exe",prefix+L"x64-setup.exe"};
 }
 
-Release parseRelease(const std::wstring &json, const std::wstring &current) {
-    auto data=winrt::Windows::Data::Json::JsonObject::Parse(json);
-    auto tag=data.GetNamedString(L"tag_name");
-    if (!tag.starts_with(L"v") || data.GetNamedBoolean(L"draft") || data.GetNamedBoolean(L"prerelease"))
-        throw std::runtime_error("Not a stable release");
-    std::wstring number(tag.begin()+1,tag.end());
+// The published .sha256 contains exactly one sha256sum record for this installer.
+static std::wstring checksum(std::string_view line,const std::wstring &file) {
+    if (line.ends_with('\n')) line.remove_suffix(1);
+    if (line.ends_with('\r')) line.remove_suffix(1);
+    if (line.size()!=66+file.size() || (line.substr(64,2)!="  " && line.substr(64,2)!=" *") ||
+        line.substr(66)!=winrt::to_string(file)) return {};
+    std::wstring hash;
+    for (char c:line.substr(0,64)) {
+        if (c>='A' && c<='F') c+=('a'-'A');
+        if (!(c>='0' && c<='9') && !(c>='a' && c<='f')) return {};
+        hash+=wchar_t(c);
+    }
+    return hash;
+}
+
+Release resolveRelease(std::wstring_view page,std::wstring_view current,const InspectInstaller &inspect) {
+    // GitHub resolves /latest to the public stable release's canonical tag URL.
+    const auto prefix=std::wstring(releases)+L"tag/";
+    if (!page.starts_with(prefix+L"v")) throw std::runtime_error("Unexpected release page");
+    auto tag=page.substr(prefix.size());
+    auto number=tag.substr(1);
     if (version(number)<=version(current)) return {};
-    Release update;
-    update.tag=tag;
-    const auto [preferred,legacy]=installerNames(number);
-    winrt::Windows::Data::Json::JsonObject asset{nullptr};
-    for (auto item:data.GetNamedArray(L"assets")) {
-        auto candidate=item.GetObject();
-        auto name=candidate.GetNamedString(L"name");
-        if (name!=preferred.c_str() && name!=legacy.c_str()) continue;
-        update.file=name;
-        asset=candidate;
-        if (update.file==preferred) break;
+    Release release;
+    release.tag=tag;
+    for (const auto &file:installerNames(std::wstring(number))) {
+        auto info=inspect(assetUrl(release.tag,file));
+        if (!info) continue; // Only a missing installer permits trying the legacy name.
+        if (!info->size || info->size>maxInstallerSize) throw std::runtime_error("Invalid installer size");
+        release.file=file;
+        release.size=info->size;
+        release.sha256=checksum(info->checksum,file);
+        break;
     }
-    if (asset) {
-        double size=asset.GetNamedNumber(L"size");
-        if (!(size>0 && size<=512*1024*1024) || size!=uint64_t(size))
-            throw std::runtime_error("Invalid installer size");
-        update.size=uint64_t(size);
-        auto digest=asset.GetNamedString(L"digest",L"");
-        if (digest.size()==71 && digest.starts_with(L"sha256:")) {
-            std::wstring hash(digest.begin()+7,digest.end());
-            if (hash.find_first_not_of(L"0123456789abcdef")==hash.npos) update.sha256=hash;
-        }
-    }
-    return update;
+    return release;
 }
 
 // Never use an executable URL supplied by release notes or other asset metadata.
 // Only permit HTTPS redirects to GitHub's release storage.
 using Internet = std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
-static void fetch(Uri uri, uint64_t limit, const std::atomic_bool &cancel,
-                  const std::function<void(const char *,DWORD)> &consume) {
+struct Response {
+    Uri uri;
+    uint64_t length;
+};
+using Consumer = std::function<void(const char *,DWORD)>;
+
+// Without a consumer, ask for headers only. A 404 is distinct from a failed request.
+static std::optional<Response> fetch(Uri uri,const std::atomic_bool &cancel,uint64_t limit=0,
+                                     const Consumer &consume={}) {
     Internet session(WinHttpOpen(L"xst-updater",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                 nullptr,nullptr,0),WinHttpCloseHandle);
     if (!session || !WinHttpSetTimeouts(session.get(),10000,15000,15000,30000))
@@ -86,14 +105,16 @@ static void fetch(Uri uri, uint64_t limit, const std::atomic_bool &cancel,
     for (int redirects=0;redirects<=5 && !cancel;++redirects) {
         auto host=uri.Host();
         if (uri.SchemeName()!=L"https" || (uri.Port()!=443 && uri.Port()!=0) ||
-            (host!=L"api.github.com" && host!=L"github.com" && host!=L"release-assets.githubusercontent.com" &&
+            !uri.UserName().empty() || !uri.Password().empty() ||
+            (!uri.AbsoluteUri().starts_with(releases) && host!=L"release-assets.githubusercontent.com" &&
              host!=L"objects.githubusercontent.com")) throw std::runtime_error("Unexpected redirect");
         Internet connection(WinHttpConnect(session.get(),host.c_str(),443,0),WinHttpCloseHandle);
+        if (!connection) throw std::runtime_error("Connection failed");
         auto path=uri.Path()+uri.Query();
-        Internet request(WinHttpOpenRequest(connection.get(),L"GET",path.c_str(),nullptr,nullptr,nullptr,
+        Internet request(WinHttpOpenRequest(connection.get(),consume?L"GET":L"HEAD",path.c_str(),nullptr,nullptr,nullptr,
                                             WINHTTP_FLAG_SECURE|WINHTTP_FLAG_REFRESH),WinHttpCloseHandle);
         DWORD policy=WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        if (!connection || !request ||
+        if (!request ||
             !WinHttpSetOption(request.get(),WINHTTP_OPTION_REDIRECT_POLICY,&policy,sizeof policy) ||
             !WinHttpSendRequest(request.get(),nullptr,0,nullptr,0,0,0) ||
             !WinHttpReceiveResponse(request.get(),nullptr)) throw std::runtime_error("Request failed");
@@ -108,14 +129,22 @@ static void fetch(Uri uri, uint64_t limit, const std::atomic_bool &cancel,
             uri=uri.CombineUri(location.data());
             continue;
         }
-        if (status!=200) throw std::runtime_error("HTTP error");
+        if (status==404) return std::nullopt;
+        if (status!=200) throw std::runtime_error("HTTP "+std::to_string(status));
+        if (!consume) {
+            uint64_t bytes=0;
+            length=sizeof bytes;
+            if (!WinHttpQueryHeaders(request.get(),WINHTTP_QUERY_CONTENT_LENGTH|WINHTTP_QUERY_FLAG_NUMBER64,
+                                     nullptr,&bytes,&length,nullptr)) bytes=0;
+            return Response{uri,bytes};
+        }
         std::array<char,65536> buffer;
         uint64_t total=0;
         while (!cancel) {
             DWORD count=0;
             if (!WinHttpReadData(request.get(),buffer.data(),DWORD(buffer.size()),&count))
                 throw std::runtime_error("Interrupted download");
-            if (!count) return;
+            if (!count) return Response{uri,total};
             total+=count;
             if (total>limit) throw std::runtime_error("Response too large");
             consume(buffer.data(),count);
@@ -124,11 +153,16 @@ static void fetch(Uri uri, uint64_t limit, const std::atomic_bool &cancel,
     throw std::runtime_error("Cancelled or too many redirects");
 }
 
-Release check(const std::wstring &current) {
-    std::string body;
-    fetch(Uri(L"https://api.github.com/repos/xiongxianzhu/xst/releases/latest"),2*1024*1024,false,
-          [&](const char *bytes,DWORD n){body.append(bytes,n);});
-    return parseRelease(std::wstring(winrt::to_hstring(body)),current);
+Release check(std::wstring_view current,const std::atomic_bool &cancel) {
+    auto latest=fetch(Uri(releasePage()),cancel);
+    if (!latest) throw std::runtime_error("No public release");
+    return resolveRelease(latest->uri.AbsoluteUri(),current,[&](const std::wstring &url)->std::optional<InstallerInfo> {
+        auto installer=fetch(Uri(url),cancel);
+        if (!installer) return std::nullopt;
+        InstallerInfo info{installer->length,{}};
+        fetch(Uri(url+L".sha256"),cancel,4096,[&](const char *bytes,DWORD n){info.checksum.append(bytes,n);});
+        return info;
+    });
 }
 
 Package::~Package() {
@@ -156,7 +190,8 @@ bool matchesInstaller(HANDLE file,const Release &release,const std::atomic_bool 
 }
 
 std::shared_ptr<Package> download(const Release &release,const std::atomic_bool &cancel,const Progress &progress) {
-    if (cancel || release.sha256.size()!=64 || release.size==0 || !release.tag.starts_with(L"v"))
+    if (cancel || release.sha256.size()!=64 || release.size==0 || release.size>maxInstallerSize ||
+        !release.tag.starts_with(L"v"))
         throw std::runtime_error("Invalid installer metadata");
     const auto number=release.tag.substr(1);
     version(number);
@@ -173,8 +208,8 @@ std::shared_ptr<Package> download(const Release &release,const std::atomic_bool 
     output.exceptions(std::ios::failbit|std::ios::badbit);
     uint64_t total=0;
     int last=-1;
-    auto url=L"https://github.com/xiongxianzhu/xst/releases/download/"+release.tag+L"/"+release.file;
-    fetch(Uri(url),release.size,cancel,[&](const char *bytes,DWORD n){
+    auto url=assetUrl(release.tag,release.file);
+    fetch(Uri(url),cancel,release.size,[&](const char *bytes,DWORD n){
         output.write(bytes,n);
         total+=n;
         int percent=int(total*100/release.size);

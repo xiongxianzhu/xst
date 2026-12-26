@@ -222,7 +222,7 @@ void stopWinUI() {
 // Both entry points share an operation. Closing a view only removes its UI;
 // the installer is never launched by a network completion callback.
 namespace {
-enum class UpdateStep { Idle, Checking, Available, Downloading, Cancelling, Ready, Launching };
+enum class UpdateStep { Idle, Checking, CheckFailed, Available, Downloading, Cancelling, Ready, Launching };
 struct UpdateView {
     weak_ref<C::Button> action;
     weak_ref<C::TextBlock> status;
@@ -277,8 +277,11 @@ static void paintUpdates() {
         bar.IsIndeterminate(step==UpdateStep::Checking);
         bar.Value(update.percent);
         bar.Visibility((transferring || step==UpdateStep::Checking) ? X::Visibility::Visible : X::Visibility::Collapsed);
-        bool showLink=!update.release.tag.empty() && !transferring;
-        if (showLink) link.NavigateUri(Windows::Foundation::Uri(L"https://github.com/xiongxianzhu/xst/releases/tag/"+update.release.tag));
+        bool showLink=step==UpdateStep::CheckFailed || (!update.release.tag.empty() && !transferring);
+        if (showLink) {
+            link.Content(box_value(hstring(update.release.tag.empty()?L"打开发布页":L"发布说明")));
+            link.NavigateUri(Windows::Foundation::Uri(updates::releasePage(update.release.tag)));
+        }
         link.Visibility(showLink ? X::Visibility::Visible : X::Visibility::Collapsed);
         return false;
     });
@@ -290,6 +293,7 @@ static fire_and_forget runUpdate(bool download) {
     update.cancel=cancel;
     update.percent=0;
     update.step=download ? UpdateStep::Downloading : UpdateStep::Checking;
+    if (!download) update.release={};
     update.message=download ? L"正在准备下载…" : L"正在检查…";
     auto release=update.release;
     paintUpdates();
@@ -297,7 +301,7 @@ static fire_and_forget runUpdate(bool download) {
     std::shared_ptr<updates::Package> package;
     bool failed=false;
     try {
-        if (!download) release=updates::check(XST_VERSION);
+        if (!download) release=updates::check(XST_VERSION,*cancel);
         else package=updates::download(release,*cancel,[&](int percent) {
             ui.TryEnqueue([percent,cancel] {
                 if (update.cancel!=cancel || *cancel || update.step!=UpdateStep::Downloading) return;
@@ -322,12 +326,14 @@ static fire_and_forget runUpdate(bool download) {
                     update.step=UpdateStep::Ready;
                     update.message=release.tag+L" 已通过校验，可稍后安装";
                 }
-            } else if (failed) update.message=L"检查失败，请稍后重试";
-            else {
+            } else if (failed) {
+                update.step=UpdateStep::CheckFailed;
+                update.message=L"无法确认最新版本，请重试或打开发布页。";
+            } else {
                 update.release=release;
                 if (release.tag.empty()) update.message=L"当前已是最新版本";
                 else if (!release.size) update.message=L"新版尚未提供 Windows 安装包";
-                else if (release.sha256.empty()) update.message=L"缺少安装包校验信息，请查看发布页。";
+                else if (release.sha256.empty()) update.message=L"安装包校验信息缺失或无效，请查看发布页。";
                 else {
                     update.step=UpdateStep::Available;
                     update.message=L"发现 "+release.tag+L" · "+std::to_wstring((release.size+1048575)/1048576)+L" MiB";
@@ -340,7 +346,8 @@ static fire_and_forget runUpdate(bool download) {
 
 static void updateAction(HWND owner) {
     switch (update.step) {
-    case UpdateStep::Idle: runUpdate(false); break;
+    case UpdateStep::Idle:
+    case UpdateStep::CheckFailed: runUpdate(false); break;
     case UpdateStep::Available: runUpdate(true); break;
     case UpdateStep::Downloading:
         *update.cancel=true;
