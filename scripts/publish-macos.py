@@ -124,6 +124,7 @@ def verify(files, tag):
 
 
 def main():
+    from release_notes import release_notes
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag", help="已推送的稳定版标签，如 v0.1.30")
     parser.add_argument("--dry-run", action="store_true", help="仅检查产物和清单，不修改 GitHub")
@@ -144,14 +145,9 @@ def main():
 
     files = release_files(gh, tag)
     installers = verify(files, tag)
-    if release:
-        notes = release["body"] or ""
-    elif args.notes_file:
-        notes = args.notes_file.read()
-    else:
-        notes = gh.request(API + "/releases/generate-notes",
-                           json.dumps({"tag_name": tag}).encode())["body"]
-    files["latest.json"] = json.dumps({"version": tag[1:], "notes": notes, **installers},
+    source = release["body"] if release else args.notes_file.read() if args.notes_file else None
+    notes, plain = release_notes(tag, source)
+    files["latest.json"] = json.dumps({"version": tag[1:], "notes": plain, **installers},
                                      ensure_ascii=False, indent=2).encode()
     verify(files, tag)
     print("附件：", ", ".join(files))
