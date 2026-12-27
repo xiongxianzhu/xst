@@ -43,7 +43,6 @@
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
-#include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
 #include <winrt/Microsoft.UI.Interop.h>
 #include "settings.hpp"
 #include "session_environment.hpp"
@@ -644,30 +643,6 @@ static void borderlessFrame(HWND host,X::Hosting::DesktopWindowXamlSource const 
     });
 }
 
-// WinUI already switches headings on hover once a menu is open. Only
-// initiate the first expansion, after a short pause over the title.
-static void openOnHover(C::MenuBarItem const &item,HWND host) {
-    auto hover=item.DispatcherQueue().CreateTimer();
-    hover.IsRepeating(false);
-    hover.Interval(std::chrono::milliseconds(120));
-    hover.Tick([host,weak=make_weak(item)](auto &&,auto &&) {
-        auto entry=weak.get();
-        if (!entry || !entry.IsLoaded() || !entry.IsEnabled() ||
-            GetForegroundWindow()!=host || !IsWindowEnabled(host) || GetCapture()) return;
-        if (M::VisualTreeHelper::GetOpenPopupsForXamlRoot(entry.XamlRoot()).Size()) return;
-        X::Automation::Peers::MenuBarItemAutomationPeer(entry).Expand();
-    });
-    item.PointerEntered([hover](auto const &sender,X::Input::PointerRoutedEventArgs const &args) {
-        auto pointer=args.Pointer();
-        if (pointer.PointerDeviceType()!=Microsoft::UI::Input::PointerDeviceType::Mouse || pointer.IsInContact()) return;
-        // During a native switch, Esc must not leave a pending reopen.
-        auto entry=sender.template as<C::MenuBarItem>();
-        if (!M::VisualTreeHelper::GetOpenPopupsForXamlRoot(entry.XamlRoot()).Size()) hover.Start();
-    });
-    item.PointerExited([hover](auto &&,auto &&){hover.Stop();});
-    item.PointerPressed([hover](auto &&,auto &&){hover.Stop();});
-}
-
 class GlassBar final : public WindowBar {
     X::Hosting::DesktopWindowXamlSource island;
     C::Grid root;
@@ -799,7 +774,6 @@ class GlassBar final : public WindowBar {
             item.Title(title);
             X::Automation::AutomationProperties::SetName(item,title);
             item.AccessKey(accessKey);
-            openOnHover(item,host);
             menus.Items().Append(item);
             return item;
         };
