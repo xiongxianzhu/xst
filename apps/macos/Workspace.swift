@@ -1389,7 +1389,9 @@ class Workspace: NSView, NSMenuItemValidation {
         return self.start(pane, shell: _shell)
     }
     @discardableResult func start(_ pane: Terminal!, shell: String!) -> String? {
-        let error: String! = pane.session.start(shell, cols: pane.cols, rows: pane.rows)
+        // A local tab can open before the settings helper's file change reaches the watcher.
+        if pane.session.remoteHost == nil { _config.reload() }
+        let error: String! = pane.session.start(shell, cols: pane.cols, rows: pane.rows, terminalProxy: _config.terminalProxy)
         if pane.session.remoteHost != nil {
             self.needsLayout = true
         }
@@ -1484,7 +1486,7 @@ class Workspace: NSView, NSMenuItemValidation {
         let hosts = NSMenu(title: title)
         xStyleMenu(hosts)
         menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = hosts
-        for (group, profiles) in groupedHosts(_config.values["remoteHosts"] as? [Profile] ?? []) {
+        for (group, profiles) in groupedHosts(_config.remoteHosts) {
             let menu = group.isEmpty ? hosts : NSMenu(title: group)
             if !group.isEmpty {
                 xStyleMenu(menu)
@@ -1610,7 +1612,8 @@ class Workspace: NSView, NSMenuItemValidation {
         if !self.containsCurrentPane(original) {
             return
         }
-        for profile in _config.values["remoteHosts"] as? [Profile] ?? [] {
+        _config.reload()
+        for profile in _config.remoteHosts {
             if profile["id"] as? String != target.last as? String {
                 continue
             }
@@ -1719,6 +1722,7 @@ class Workspace: NSView, NSMenuItemValidation {
         }
         let pane = self.newPaneForTab(_current)
         pane.session.remoteHost = original.session.remoteHost
+        pane.session.detachedHost = original.session.detachedHost
         pane.session.initialDirectory = original.session.workingDirectory ?? original.session.initialDirectory
         self.insertPane(pane, beside: original, vertical: vertical, before: before)
         _current.active = pane
@@ -1967,15 +1971,29 @@ class Workspace: NSView, NSMenuItemValidation {
     @objc func findPrevious(_ sender: AnyObject!) {
         self.updateMatches(-1)
     }
-    var layoutURL: URL { _config.fileURL.deletingLastPathComponent().appendingPathComponent("layout.plist") }
+    var layoutURL: URL { _config.layoutURL }
+    private func sessionDescription(_ pane: Terminal) -> Profile {
+        let session = pane.session
+        var leaf: Profile = [
+            "shell": session.shell.isEmpty ? _shell ?? xDefaultShell() : session.shell,
+            "directory": session.workingDirectory ?? session.initialDirectory ?? NSHomeDirectory(),
+        ]
+        if let profile = session.remoteHost {
+            if session.detachedHost { leaf["profile"] = profile }
+            else { leaf["remoteHost"] = profile["id"] }
+        }
+        return leaf
+    }
     private func describePane(_ node: NSView) throws -> Profile {
         if let pane = node as? Terminal {
-            let session = pane.session
-            var leaf: Profile = [
-                "shell": session.shell.isEmpty ? _shell ?? "" : session.shell,
-                "directory": session.workingDirectory ?? NSHomeDirectory(),
-            ]
-            leaf["remoteHost"] = session.remoteHost?["id"]
+            var leaf = sessionDescription(pane)
+            var layers = [Profile]()
+            var current = pane
+            while let previous = _paneReturns?.object(forKey: current)?.previous {
+                layers.append(sessionDescription(previous))
+                current = previous
+            }
+            if !layers.isEmpty { leaf["underneath"] = Array(layers.reversed()) }
             if let title = pane.paneTitle, !title.isEmpty { leaf["title"] = title }
             return leaf
         }
@@ -1994,72 +2012,90 @@ class Workspace: NSView, NSMenuItemValidation {
         guard let tab = _current, let active = terminalLeaves(tab.root).firstIndex(of: tab.active) else { return }
         do {
             let layout: Profile = [
-                "version": 1, "root": try describePane(tab.root), "name": tab.renamed ? tab.name ?? "" : "",
+                "version": 1, "platform": "macos", "root": try describePane(tab.root), "name": tab.renamed ? tab.name ?? "" : "",
                 "active": active,
             ]
-            let data = try PropertyListSerialization.data(fromPropertyList: layout, format: .binary, options: 0)
+            _ = try SavedLayout(layout)
+            let data = try jsonData(layout)
+            guard data.count <= SavedLayout.maximumBytes else {
+                throw NSError(domain: "xst", code: 4, userInfo: [NSLocalizedDescriptionKey:
+                    XText("布局文件超过 4 MB。", "The layout exceeds 4 MB.")])
+            }
             try data.write(to: layoutURL, options: .atomic)
         } catch { GlassDialog.show(error, on: window) }
     }
-    private func paneFromLayout(
-        _ input: Any?, tab: SessionTab, frame: NSRect, depth: Int, starts: inout [(Terminal, String)]
-    ) throws -> NSView {
-        let invalid = CocoaError(.fileReadCorruptFile, userInfo: [NSURLErrorKey: layoutURL])
-        guard depth <= 64, starts.count < 256, let node = input as? Profile else { throw invalid }
-        if node["shell"] != nil {
-            guard let shell = node["shell"] as? String, let directory = node["directory"] as? String,
-                node["title"] == nil || node["title"] is String
-            else { throw invalid }
-            let pane = newPaneForTab(tab)
-            pane.paneTitle = node["title"] as? String
-            if let host = node["remoteHost"] {
-                guard let id = host as? String,
-                    let profile = (_config.values["remoteHosts"] as? [Profile])?.first(where: {
-                        $0["id"] as? String == id
-                    })
-                else { throw invalid }
-                pane.session.remoteHost = profile
+    func restoreSavedLayout() throws {
+        try _config.migrateLayout()
+        let data = try Data(contentsOf: layoutURL, options: .mappedIfSafe)
+        guard data.count <= SavedLayout.maximumBytes else { throw CocoaError(.fileReadTooLarge) }
+        let layout = try SavedLayout(JSONSerialization.jsonObject(with: data))
+        _config.reload()
+        let tab = SessionTab()
+        let shells = Set(xShells() + [xDefaultShell()])
+        var starts = [(Terminal, String, Terminal?)]()
+        func build(_ node: SavedLayout.Node, frame: NSRect) throws -> NSView {
+            switch node {
+            case let .pane(title, sessions):
+                var previous: Terminal?
+                for spec in sessions {
+                    let pane = newPaneForTab(tab)
+                    pane.paneTitle = title
+                    pane.frame = frame
+                    if let id = spec.hostID {
+                        guard let host = _config.remoteHosts.first(where: {
+                            UUID(uuidString: $0["id"] as? String ?? "") == id
+                        }) else {
+                            throw NSError(domain: "xst", code: 2, userInfo: [NSLocalizedDescriptionKey:
+                                XText("布局引用的 SSH 主机已移除或不可用。", "An SSH host referenced by this layout is missing or unavailable.")])
+                        }
+                        pane.session.remoteHost = host
+                    } else if let snapshot = spec.snapshot {
+                        pane.session.remoteHost = snapshot
+                        pane.session.detachedHost = true
+                    }
+                    if let host = pane.session.remoteHost, let issue = xRemoteHostError(host) {
+                        throw NSError(domain: "xst", code: 3, userInfo: [NSLocalizedDescriptionKey: issue])
+                    }
+                    pane.session.initialDirectory = layout.isLocal && spec.directory.hasPrefix("/") ? spec.directory : NSHomeDirectory()
+                    starts.append((pane, layout.isLocal && shells.contains(spec.shell) ? spec.shell : _shell, previous))
+                    previous = pane
+                }
+                guard let previous else { throw CocoaError(.fileReadCorruptFile) }
+                return previous
+            case let .split(vertical, ratio, first, second):
+                let split = PaneSplit(frame: frame)
+                split.autoresizingMask = [.width, .height]
+                split.isVertical = vertical
+                split.dividerStyle = .thin
+                let span = (vertical ? frame.width : frame.height) - split.dividerThickness
+                let (a, b) = split.bounds.divided(atDistance: max(0, span * ratio), from: vertical ? .minXEdge : .minYEdge)
+                split.addSubview(try build(first, frame: a))
+                split.addSubview(try build(second, frame: b))
+                split.adjustSubviews()
+                split.setPosition(span * ratio, ofDividerAt: 0)
+                return split
             }
-            pane.frame = frame
-            pane.session.initialDirectory = directory
-            starts.append((pane, shell == xDefaultShell() || xShells().contains(shell) ? shell : _shell))
-            return pane
         }
-        guard let vertical = node["vertical"] as? NSNumber, let ratio = (node["ratio"] as? NSNumber)?.doubleValue,
-            ratio.isFinite, (0...1).contains(ratio)
-        else { throw invalid }
-        let split = PaneSplit(frame: frame)
-        split.autoresizingMask = [.width, .height]
-        split.isVertical = vertical.boolValue
-        split.dividerStyle = .thin
-        let span = (split.isVertical ? frame.width : frame.height) - split.dividerThickness
-        let (a, b) = split.bounds.divided(
-            atDistance: max(0, span * ratio), from: split.isVertical ? .minXEdge : .minYEdge)
-        split.addSubview(try paneFromLayout(node["first"], tab: tab, frame: a, depth: depth + 1, starts: &starts))
-        split.addSubview(try paneFromLayout(node["second"], tab: tab, frame: b, depth: depth + 1, starts: &starts))
-        split.adjustSubviews()
-        split.setPosition(span * ratio, ofDividerAt: 0)
-        return split
+        tab.root = try build(layout.root, frame: _body.bounds)
+        tab.active = terminalLeaves(tab.root)[layout.active]
+        tab.name = layout.name
+        tab.renamed = !layout.name.isEmpty
+        insertTabAfterCurrent(tab)
+        showTab(tab)
+        layoutSubtreeIfNeeded()
+        for (pane, shell, previous) in starts {
+            if let previous {
+                if _paneReturns == nil { _paneReturns = NSMapTable.weakToStrongObjects() }
+                let link = PaneReturn()
+                link.previous = previous
+                _paneReturns.setObject(link, forKey: pane)
+            }
+            start(pane, shell: shell)
+        }
+        updateDirectory(tab)
     }
     @objc func restoreLayout(_ sender: Any?) {
-        do {
-            let data = try Data(contentsOf: layoutURL)
-            guard let layout = try PropertyListSerialization.propertyList(from: data, format: nil) as? Profile,
-                layout["version"] as? Int == 1, let active = layout["active"] as? Int,
-                let name = layout["name"] as? String
-            else { throw CocoaError(.fileReadCorruptFile) }
-            var starts = [(Terminal, String)]()
-            let tab = SessionTab()
-            tab.root = try paneFromLayout(layout["root"], tab: tab, frame: _body.bounds, depth: 0, starts: &starts)
-            tab.active = starts[min(max(0, active), starts.count - 1)].0
-            tab.name = name
-            tab.renamed = !name.isEmpty
-            insertTabAfterCurrent(tab)
-            showTab(tab)
-            layoutSubtreeIfNeeded()
-            for (pane, shell) in starts { start(pane, shell: shell) }
-            updateDirectory(tab)
-        } catch { GlassDialog.show(error, on: window) }
+        do { try restoreSavedLayout() } catch { GlassDialog.show(error, on: window) }
     }
     func adjustFontSize(_ delta: Int) {
         let size = (_config.values["font"] as? Profile)?["size"] as? Int ?? 14

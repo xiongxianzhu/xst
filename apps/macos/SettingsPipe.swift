@@ -40,5 +40,6 @@ enum SettingsPage: Int {
     case shortcuts
     case remoteHosts
     case about
+    case proxy
     case count
 }

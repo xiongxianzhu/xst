@@ -294,6 +294,7 @@ class Settings: NSWindowController {
     private(set) var _sidebarLogo: NSImageView!
     private var _aboutLogo: NSImageView!
     private(set) var _remoteHosts: RemoteHostsView!
+    private(set) var proxyForm: TerminalProxyForm?
     private var _updateStatus: NSTextField!
     private var _checkUpdates: NSButton!
     private var _viewUpdate: NSButton!
@@ -406,12 +407,14 @@ class Settings: NSWindowController {
         rail.addSubview(_selectionGlass)
         _navigation = NSStackView()
         _navigation.orientation = .vertical
+        _navigation.distribution = .fillEqually
         _navigation.spacing = 4
         _navigation.translatesAutoresizingMaskIntoConstraints = false
         rail.addSubview(_navigation)
         NSLayoutConstraint.activate([
             _navigation.topAnchor.constraint(
                 equalTo: rail.topAnchor, constant: settingsSearchTop + settingsFieldHeight + 12),
+            _navigation.bottomAnchor.constraint(lessThanOrEqualTo: rail.bottomAnchor, constant: -8),
             _navigation.leadingAnchor.constraint(equalTo: rail.leadingAnchor, constant: 12),
             _navigation.trailingAnchor.constraint(equalTo: rail.trailingAnchor, constant: -12),
         ])
@@ -431,6 +434,8 @@ class Settings: NSWindowController {
         self.addPage(XText("快捷键", "Shortcuts"), symbol: "keyboard")
         self.addPage(XText("远程主机", "Remote Hosts"), symbol: "server.rack")
         self.addPage(XText("关于", "About"), symbol: "info.circle")
+        // Keep the existing page numbers on the settings pipe, with About last in the sidebar.
+        self.addPage(XText("网络代理", "Network Proxy"), symbol: "network", before: .about)
         NotificationCenter.default.addObserver(
             self, selector: #selector(windowLostFocus(_:)), name: NSWindow.didResignKeyNotification, object: w)
         NotificationCenter.default.addObserver(
@@ -462,7 +467,7 @@ class Settings: NSWindowController {
             NSEvent.removeMonitor(_keyMonitor)
         }
     }
-    func addPage(_ name: String!, symbol: String!) {
+    func addPage(_ name: String!, symbol: String!, before: SettingsPage? = nil) {
         let button = SidebarButton(title: name, target: self, action: #selector(choosePage(_:)))
         button.focusRingType = .none
         button.symbol = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
@@ -471,8 +476,10 @@ class Settings: NSWindowController {
         button.tag = _pages.count
         button.wantsLayer = true
         button.layer?.cornerRadius = 18
-        button.heightAnchor.constraint(equalToConstant: 36).isActive = true
-        _navigation.addArrangedSubview(button)
+        let height = button.heightAnchor.constraint(equalToConstant: 36)
+        height.priority = .defaultHigh
+        height.isActive = true
+        _navigation.insertArrangedSubview(button, at: before?.rawValue ?? _navButtons.count)
         button.widthAnchor.constraint(equalTo: _navigation.widthAnchor).isActive = true
         _navButtons.append(button)
         let page = NSView()
@@ -687,6 +694,17 @@ class Settings: NSWindowController {
                 self.addShortcuts()
             case SettingsPage.remoteHosts.rawValue:
                 self.buildRemoteHosts()
+            case SettingsPage.proxy.rawValue:
+                self.group(XText("本地终端", "Local terminals"))
+                let form = TerminalProxyForm(config: _config)
+                proxyForm = form
+                _content.addArrangedSubview(form)
+                form.widthAnchor.constraint(equalTo: _content.widthAnchor).isActive = true
+                form.resized = { [weak self] in self?.resizeDocument(nil) }
+                self.indexSetting(XText("代理模式", "Proxy mode"), view: form.mode, keys: [
+                    "terminalProxy", "http_proxy", "https_proxy", "all_proxy", "no_proxy", "SOCKS5",
+                    XText("系统代理 直连 自定义 代理协议 地址和端口 账号 密码 测试连接", "System proxy Direct Custom Protocol Host Port User Password Test connection"),
+                ])
             case SettingsPage.about.rawValue:
                 self.buildAbout()
             default:
@@ -1395,7 +1413,7 @@ class Settings: NSWindowController {
         _remoteHosts.widthAnchor.constraint(equalTo: _content.widthAnchor).isActive = true
         self.indexSetting(
             _remoteHosts.addButton.title, view: _remoteHosts.addButton,
-            keys: ["remoteHosts", "SSH", "SFTP", XText("已保存的主机", "Saved hosts")])
+            keys: ["remoteHosts", "ssh-hosts.json", "SSH", "SFTP", XText("已保存的主机", "Saved hosts")])
     }
     func refreshRemoteHosts() {
         if _remoteHosts?.refresh() != true {
@@ -1535,6 +1553,7 @@ class Settings: NSWindowController {
     }
     func refresh() {
         guard _settingsSearch != nil else { return }
+        proxyForm?.refresh()
         self.refreshRemoteHosts()
         let style = _config.values["appIcon"] as? String ?? "cursor-cat"
         if _shownAppIcon != style {
@@ -1638,7 +1657,235 @@ class Settings: NSWindowController {
                     ])
             }
         }
-        if _recording == nil { _status.stringValue = _config.errorMessage ?? "" }
+        if _recording == nil { _status.stringValue = _config.diagnostic ?? "" }
     }
 }
 extension Settings: NSPopoverDelegate, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {}
+
+// A proxy is one draft. Changing a field or testing it never writes the configuration.
+final class TerminalProxyForm: NSStackView, NSTextFieldDelegate {
+    let mode = NSPopUpButton(frame: .zero, pullsDown: false)
+    let scheme = NSPopUpButton(frame: .zero, pullsDown: false)
+    let address = XSTCapsuleField.field(withText: "")
+    let user = XSTCapsuleField.field(withText: "")
+    let saveButton = NSButton(title: XText("保存代理", "Save proxy"), target: nil, action: nil)
+    let testButton = NSButton(title: XText("测试连接", "Test connection"), target: nil, action: nil)
+    let message = NSTextField(wrappingLabelWithString: "")
+    var resized: (() -> Void)?
+    private let config: Config
+    private let passwordWell: NSBox
+    let password: NSSecureTextField
+    private let hint = NSTextField(wrappingLabelWithString: "")
+    private var customRows: [NSView] = []
+    private var loaded: TerminalProxy?
+    private var probe: Process?
+
+    required init?(coder: NSCoder) { nil }
+    init(config: Config) {
+        self.config = config
+        let (well, secret) = secureField(
+            NSMakeRect(0, 0, 208, settingsFieldHeight), XText("代理密码", "Proxy password"))
+        passwordWell = well
+        password = secret
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = .leading
+        spacing = 8
+        func row(_ label: String, _ control: NSView) -> NSStackView {
+            let title = NSTextField(labelWithString: label)
+            title.font = xInterfaceFont(13, .regular)
+            title.widthAnchor.constraint(equalToConstant: 128).isActive = true
+            let line = NSStackView(views: [title, control])
+            line.spacing = 8
+            line.alignment = .centerY
+            control.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            control.heightAnchor.constraint(equalToConstant: settingsFieldHeight).isActive = true
+            control.setAccessibilityLabel(label)
+            addArrangedSubview(line)
+            line.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+            return line
+        }
+        mode.addItems(withTitles: [XText("系统代理", "System proxy"), XText("直连", "Direct"), XText("自定义", "Custom")])
+        scheme.addItems(withTitles: sshProxySchemes.map { $0.uppercased() })
+        for menu in [mode, scheme] {
+            menu.controlSize = .large
+            menu.font = xInterfaceFont(13, .regular)
+            menu.target = self
+            menu.action = #selector(changeMode(_:))
+        }
+        address.placeholderString = "127.0.0.1:7890"
+        user.placeholderString = XText("可选", "Optional")
+        address.delegate = self
+        user.delegate = self
+        password.delegate = self
+        password.autoresizingMask = [.width]
+        _ = row(XText("代理模式", "Proxy mode"), mode)
+        customRows = [
+            row(XText("代理协议", "Proxy protocol"), scheme), row(XText("地址和端口", "Host and port"), address),
+            row(XText("账号", "Username"), user), row(XText("密码", "Password"), passwordWell),
+        ]
+        for label in [hint, message] {
+            label.font = xInterfaceFont(12, .regular)
+            label.textColor = .secondaryLabelColor
+            addArrangedSubview(label)
+            label.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+        }
+        let actions = NSStackView(views: [testButton, saveButton])
+        actions.spacing = 8
+        addArrangedSubview(actions)
+        saveButton.target = self
+        saveButton.action = #selector(saveProxy)
+        testButton.target = self
+        testButton.action = #selector(testConnection)
+        refresh()
+    }
+
+    func refresh() {
+        let current = config.terminalProxy
+        guard current != loaded else { return }
+        loaded = current
+        mode.selectItem(at: current.endpoint.isEmpty ? 0 : current.endpoint == "off" ? 1 : 2)
+        let parts = current.endpoint.components(separatedBy: "://")
+        scheme.selectItem(at: sshProxySchemes.firstIndex(of: parts[0]) ?? 0)
+        address.stringValue = parts.count == 2 ? parts[1] : ""
+        user.stringValue = current.user
+        changeMode(nil)
+    }
+    private var custom: Bool { mode.indexOfSelectedItem == 2 }
+    private var endpoint: String {
+        let value = address.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let selected = scheme.titleOfSelectedItem else { return "" }
+        return selected.lowercased() + "://" + value
+    }
+    private var username: String { user.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canReuse: Bool {
+        guard let loaded else { return false }
+        return !loaded.reference.isEmpty && loaded.endpoint == endpoint && loaded.user == username
+    }
+    @objc private func changeMode(_ sender: NSPopUpButton?) {
+        for line in customRows { line.isHidden = !custom }
+        testButton.isHidden = !custom
+        let text: String
+        if mode.indexOfSelectedItem == 0 {
+            text = XText("新终端优先使用系统静态代理，未配置时沿用启动环境。不执行 PAC 或自动发现。",
+                         "New terminals use static system proxies or inherit the environment. PAC and auto-discovery are not supported.")
+        } else if custom {
+            text = XText("仅对新开的本地终端生效，命令需支持代理环境变量。测试通过代理连接 github.com:443。密码保存在钥匙串，并会传入子进程环境变量。",
+                         "Applies to new local terminals for commands that support proxy variables. Tests github.com:443 via the proxy. Passwords are stored in Keychain and included in the child environment.")
+        } else {
+            text = XText("新终端会清除代理环境变量。命令自身的代理设置仍然有效。",
+                         "New terminals clear proxy environment variables. Commands can still use their own proxy settings.")
+        }
+        hint.stringValue = text
+        password.stringValue = ""
+        edited()
+        if sender === mode && custom { window?.makeFirstResponder(address) }
+    }
+    func controlTextDidChange(_ note: Notification) {
+        if note.object as? NSTextField !== password { password.stringValue = "" }
+        edited()
+    }
+    func controlTextDidBeginEditing(_ note: Notification) {
+        if note.object as? NSTextField === password { passwordWell.fillColor = .selectedContentBackgroundColor.withAlphaComponent(0.24) }
+    }
+    func controlTextDidEndEditing(_ note: Notification) {
+        if note.object as? NSTextField === password { passwordWell.fillColor = .labelColor.withAlphaComponent(0.09) }
+    }
+    private func edited() {
+        cancelProbe()
+        password.placeholderString = canReuse ? XText("留空保留密码", "Keep if blank") : XText("可选", "Optional")
+        status("")
+    }
+    private func status(_ text: String, error: Bool = false) {
+        message.stringValue = text
+        message.textColor = error ? .systemRed : .secondaryLabelColor
+        message.isHidden = text.isEmpty
+        resized?()
+    }
+    private func draft() -> TerminalProxy? {
+        guard custom else { return TerminalProxy(endpoint: mode.indexOfSelectedItem == 1 ? "off" : "") }
+        guard TerminalProxy.validEndpoint(endpoint) else {
+            status(XText("请输入地址和端口，例如 127.0.0.1:7890 或 [::1]:7890。",
+                         "Enter a host and port, e.g. 127.0.0.1:7890 or [::1]:7890."), error: true)
+            window?.makeFirstResponder(address)
+            return nil
+        }
+        let secret = password.stringValue
+        let proxy = TerminalProxy(endpoint: endpoint, user: username, reference: canReuse ? loaded?.reference ?? "" : "")
+        guard username.utf8.count <= 255, username.rangeOfCharacter(from: .controlCharacters) == nil,
+            endpoint.hasPrefix("socks5://") || !username.contains(":") else {
+            status(XText("账号最长 255 字节，HTTP 代理账号不能包含冒号。", "Use up to 255 bytes. HTTP usernames cannot contain a colon."), error: true)
+            return nil
+        }
+        if !secret.isEmpty && !proxy.validPassword(secret) {
+            status(XText("密码不能换行。SOCKS5 最长 255 字节，HTTP 和 HTTPS 最长 1022 字节。",
+                         "Passwords must be single-line. Use up to 255 bytes for SOCKS5 or 1022 bytes for HTTP and HTTPS."), error: true)
+            return nil
+        }
+        if !canReuse && username.isEmpty != secret.isEmpty {
+            status(XText("请同时填写代理账号和密码。", "Provide both the proxy username and password."), error: true)
+            return nil
+        }
+        return proxy
+    }
+    @objc private func saveProxy() {
+        guard let proxy = draft() else { return }
+        cancelProbe()
+        if let error = config.saveTerminalProxy(proxy, newPassword: custom ? password.stringValue : "") {
+            status(error, error: true)
+            return
+        }
+        refresh()
+        status(XText("已保存，对新开的本地终端生效。", "Saved. Applies to new local terminals."))
+    }
+
+    private func cancelProbe() {
+        if let probe, probe.isRunning { probe.terminate() }
+        probe = nil
+        testButton.isEnabled = true
+    }
+    @objc private func testConnection() {
+        guard custom, probe == nil, let proxy = draft() else { return }
+        guard let secret = password.stringValue.isEmpty ? proxy.password() : password.stringValue else {
+            status(proxyPasswordError(), error: true)
+            return
+        }
+        let task = Process()
+        task.executableURL = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("xst-proxy")
+        task.arguments = ["--test"]
+        let input = Pipe()
+        task.standardInput = input
+        task.standardOutput = Pipe()
+        task.standardError = FileHandle.nullDevice
+        task.terminationHandler = { [weak self] finished in
+            let data = (finished.standardOutput as? Pipe)?.fileHandleForReading.readDataToEndOfFile() ?? Data()
+            let elapsed = Int(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+            let id = finished.processIdentifier
+            let succeeded = finished.terminationStatus == 0
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.probe?.processIdentifier == id else { return }
+                self.probe = nil
+                self.testButton.isEnabled = true
+                if succeeded, let elapsed, elapsed >= 0 {
+                    self.status(XText("连接成功，", "Connected in ") + "\(elapsed) ms")
+                } else {
+                    self.status(XText("连接失败，请检查代理设置。", "Connection failed. Check your proxy settings."), error: true)
+                }
+            }
+        }
+        do {
+            // The validated fields fit in the anonymous pipe. No secrets in argv or the process environment.
+            try input.fileHandleForWriting.write(contentsOf: Data((proxy.endpoint + "\0" + proxy.user + "\0" + secret).utf8))
+            try input.fileHandleForWriting.close()
+            probe = task
+            testButton.isEnabled = false
+            status(XText("正在测试连接…", "Testing connection…"))
+            try task.run()
+        } catch {
+            cancelProbe()
+            status(XText("无法启动代理测试。", "Could not start the proxy test."), error: true)
+        }
+    }
+    isolated deinit { cancelProbe() }
+}

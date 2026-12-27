@@ -99,6 +99,7 @@ XScrollCopy xst_begin_frame(Grid *, uint32_t visible_rows, bool reuse);
 bool xst_row_dirty(const Grid *, uint32_t);
 bool xst_row(Grid *, uint32_t, bool, void *,
              void (*)(void *, uint32_t, const uint8_t *, size_t, uint8_t, XStyle));
+enum { XST_CURSOR_VISIBLE = 1, XST_APP_KEYS = 2, XST_BRACKETED_PASTE = 4, XST_ALT_SCREEN = 8 };
 uint32_t xst_cursor(const Grid *, uint32_t *, uint32_t *);
 void xst_prompt_line(const Grid *, void *, void (*)(void *, const uint8_t *, size_t));
 bool xst_word_range(const Grid *, uint32_t row, uint32_t col, uint32_t *start, uint32_t *end);

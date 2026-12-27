@@ -162,7 +162,7 @@ class RemoteHostsView: NSStackView {
         return more
     }
     func refresh() -> Bool {
-        let profiles = _config.values["remoteHosts"] as? [Profile] ?? []
+        let profiles = _config.remoteHosts
         if (_profiles as NSArray).isEqual(to: profiles) {
             return false
         }
@@ -218,7 +218,7 @@ class RemoteHostsView: NSStackView {
     }
     private func profile(_ id: NSUserInterfaceItemIdentifier?) -> Profile? {
         guard let id else { return nil }
-        return (_config.values["remoteHosts"] as? [Profile])?.first { $0["id"] as? String == id.rawValue }
+        return _config.remoteHosts.first { $0["id"] as? String == id.rawValue }
     }
     @objc func connect(_ button: NSButton) {
         if let id = button.identifier { connect?(id.rawValue) }
@@ -235,8 +235,9 @@ class RemoteHostsView: NSStackView {
     }
     func persist(_ entry: Profile?, replacing original: Profile?, password: String?, proxyPassword: String? = nil) {
         _config.reload()
-        if let error = _config.errorMessage { return showError(error) }
-        var all = _config.values["remoteHosts"] as? [Profile] ?? []
+        if let error = _config.hostsError { return showError(error) }
+        let previous = _config.remoteHosts
+        var all = previous
         var index = all.endIndex
         if let original {
             guard let pos = all.firstIndex(where: { ($0 as NSDictionary).isEqual(to: original) }) else {
@@ -266,11 +267,10 @@ class RemoteHostsView: NSStackView {
         } else if index < all.endIndex {
             all.remove(at: index)
         }
-        _config.setValueAt(["remoteHosts"], value: all)
-        guard _config.errorMessage == nil, (_config.values["remoteHosts"] as? NSArray)?.isEqual(to: all) == true else {
+        if let error = _config.saveRemoteHosts(all, replacing: previous) {
             if password?.isEmpty == false, let profile { xDeleteSSHPassword(profile) }
             if proxyPassword?.isEmpty == false, let key = profile.flatMap(proxyCredentialKey) { updateProxyCredential(key) }
-            return showError(_config.errorMessage ?? XText("主机配置未保存。", "Host settings were not saved."))
+            return showError(error)
         }
         guard let original else { return }
         var removed = true

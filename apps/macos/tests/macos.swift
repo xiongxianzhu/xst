@@ -1,4 +1,5 @@
 import AppKit
+import CFNetwork
 import CoreImage
 import CoreText
 import Synchronization
@@ -283,6 +284,162 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     NSLog("PASS SFTP 窗口主题、三列布局、路径焦点与操作状态")
 }
 
+@MainActor func terminalProxyTest() {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cfg = Config(directory: dir)
+    check(cfg.terminalProxy == TerminalProxy(), "网络代理默认跟随系统")
+    let inherited = ["http_proxy": "parent", "HTTPS_PROXY": "parent", "no_proxy": "localhost", "OTHER": "ok"]
+    var env = inherited
+    check(cfg.terminalProxy.apply(to: &env, systemSettings: [kCFNetworkProxiesProxyAutoConfigEnable as String: 1])
+          && env == inherited, "仅有 PAC 时沿用原有环境")
+    var system: Profile = [
+        kCFNetworkProxiesHTTPEnable as String: 1, kCFNetworkProxiesHTTPProxy as String: "web.test",
+        kCFNetworkProxiesHTTPPort as String: 80, kCFNetworkProxiesExceptionsList as String: ["*.test", "localhost", "bad*"],
+    ]
+    check(cfg.terminalProxy.apply(to: &env, systemSettings: system)
+        && env["http_proxy"] == "http://web.test:80" && env["HTTPS_PROXY"] == nil
+        && env["no_proxy"] == ".test,localhost" && env["NO_PROXY"] == env["no_proxy"], "按系统协议和例外替换代理")
+    system[kCFNetworkProxiesSOCKSEnable as String] = 1
+    system[kCFNetworkProxiesSOCKSProxy as String] = "::1"
+    system[kCFNetworkProxiesSOCKSPort as String] = 1080
+    check(cfg.terminalProxy.apply(to: &env, systemSettings: system)
+        && env["HTTP_PROXY"] == "http://web.test:80" && env["https_proxy"] == "socks5://[::1]:1080"
+        && env["ALL_PROXY"] == env["https_proxy"], "SOCKS 只补齐缺少的协议")
+    check(TerminalProxy(endpoint: "off").apply(to: &env) && env == ["OTHER": "ok"], "直连移除代理和例外")
+    for bad in ["ftp://a:1", "http://a:0", "http://a:65536", "https://user:secret@host:1", "socks5://::1:80"] {
+        cfg.setValueAt(["terminalProxy"], value: bad)
+        check(cfg.terminalProxy == TerminalProxy(), "拒绝不受支持、带凭据或地址无效的代理")
+    }
+    cfg.setValueAt(["terminalProxyPassword"], value: "not-saved")
+    check(cfg.values["terminalProxyPassword"] == nil, "配置不接受明文代理密码")
+    let settings = Settings(config: cfg, page: .proxy)!
+    defer { settings.close() }
+    let form = settings.proxyForm!
+    settings.showWindow(nil)
+    settings.window?.setContentSize(settings.window!.contentMinSize)
+    form.mode.selectItem(at: 2)
+    _ = form.mode.sendAction(form.mode.action, to: form.mode.target)
+    form.address.stringValue = "localhost:0"
+    form.testButton.performClick(nil)
+    check(!form.message.stringValue.isEmpty && cfg.terminalProxy.endpoint.isEmpty, "测试校验失败不保存")
+    form.address.stringValue = "[::1]:7890"
+    form.scheme.selectItem(withTitle: "SOCKS5")
+    form.user.stringValue = "a@b"
+    form.password.stringValue = "例:/?#%"
+    settings.refresh()
+    check(cfg.terminalProxy.endpoint.isEmpty && form.address.stringValue == "[::1]:7890", "保存前保留草稿")
+    form.saveButton.performClick(nil)
+    let saved = Config(directory: dir).terminalProxy
+    check(saved.endpoint == "socks5://[::1]:7890" && !saved.reference.isEmpty
+        && form.password.stringValue.isEmpty && readFile(cfg.fileURL.path)?.contains("例:") == false,
+        "代理持久化且密码框不回填")
+    env = inherited
+    check(saved.apply(to: &env) && env["no_proxy"] == "localhost", "自定义保留父环境例外")
+    for key in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        check(env[key] == "socks5://a%40b:%E4%BE%8B%3A%2F%3F%23%25@[::1]:7890", "子进程凭据按 UTF-8 编码")
+    }
+    form.saveButton.performClick(nil)
+    check(cfg.terminalProxy == saved, "地址和账号未变化时留空沿用密码")
+    form.user.stringValue = "changed"
+    form.saveButton.performClick(nil)
+    check(cfg.terminalProxy == saved, "不同账号不可复用已保存的网络代理密码")
+    form.mode.selectItem(at: 1)
+    _ = form.mode.sendAction(form.mode.action, to: form.mode.target)
+    form.saveButton.performClick(nil)
+    check(cfg.terminalProxy == TerminalProxy(endpoint: "off") && saved.password() == nil, "直连保存后清理旧凭据")
+    check(!saved.apply(to: &env), "缺失凭据时不能静默采用未认证代理")
+}
+
+// Use the real restore path while keeping fixture sessions offline.
+private final class LayoutWorkspace: Workspace {
+    var launches: [(Terminal, String)] = []
+    override func start(_ pane: Terminal!, shell: String!) -> String? {
+        launches.append((pane, shell))
+        return nil
+    }
+}
+
+@MainActor private func sharedStorageTest() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fixtures = URL(fileURLWithPath: "tests/fixtures", isDirectory: true)
+    let hosts = try Data(contentsOf: fixtures.appendingPathComponent("ssh-hosts.json"))
+    let tree = try Data(contentsOf: fixtures.appendingPathComponent("layout.json"))
+    let id = "4533C526-132B-4F29-ABCB-6431B91BA242"
+    let cfg = Config(directory: dir)
+    let config = try Data(contentsOf: cfg.fileURL)
+    try hosts.write(to: cfg.hostsURL, options: .atomic)
+    check(waitFor(3) { cfg.remoteHosts.first?["id"] as? String == id }, "设置助手感知独立主机列表的创建")
+    check(cfg.remoteHosts.first?["group"] as? String == "团队A" && cfg.remoteHosts.first?["port"] as? Int == 2222,
+          "双端共用主机文件的分组与端口")
+    let known = cfg.remoteHosts
+    let peer = Config(directory: dir)
+    check(peer.saveRemoteHosts([], replacing: known) == nil, "独立进程删除主机")
+    check(waitFor(3) { cfg.remoteHosts.isEmpty }, "原子替换主机列表触发刷新")
+    check(cfg.saveRemoteHosts(known, replacing: known) != nil, "拒绝过期主机列表")
+    try Data("{".utf8).write(to: cfg.hostsURL)
+    check(waitFor(3) { cfg.hostsError != nil }, "主机文件损坏提供提示")
+    check(cfg.saveRemoteHosts([], replacing: []) != nil && readFile(cfg.hostsURL.path) == "{", "不覆盖损坏的主机文件")
+    check(try Data(contentsOf: cfg.fileURL) == config, "主机写入未改动 config.json")
+    try hosts.write(to: cfg.hostsURL, options: .atomic)
+    try tree.write(to: cfg.layoutURL)
+    let ws = LayoutWorkspace(config: cfg, shell: "/bin/sh")!
+    defer { ws.stop() }
+    try ws.restoreSavedLayout()
+    check(ws.launches.count == 2 && ws._tabs.last?.active === ws.launches[1].0 &&
+        ws.launches[1].0.session.remoteHost?["host"] as? String == "dev.example.test" &&
+        ws.launches[0].0.paneTitle == "本地" && ws._tabs.last?.name == "研发", "跨平台布局按主机 ID、标题与活动面板恢复")
+    let local: Profile = ["shell": "cmd.exe", "directory": "C:\\work"]
+    var leaf: Profile = ["shell": "ssh", "directory": "", "remoteHost": id.lowercased(), "underneath": [local]]
+    var layout: Profile = ["version": 1, "name": "测试", "platform": "windows", "active": 0, "root": leaf]
+    try jsonData(layout).write(to: cfg.layoutURL)
+    try ws.restoreSavedLayout()
+    check(ws.launches.count == 4 && ws.launches[2].1 == "/bin/sh" &&
+        ws.launches[2].0.session.initialDirectory == NSHomeDirectory() && ws._tabs.last?.active === ws.launches[3].0,
+        "Windows 隐藏层由本机 shell 和目录恢复，活动索引只计算可见面板")
+    ws.saveLayout(nil)
+    let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: cfg.layoutURL)) as! Profile
+    check(saved["platform"] as? String == "macos" &&
+        ((saved["root"] as? Profile)?["underneath"] as? [Profile])?.count == 1, "再次保存保留下层会话")
+    for invalid in [["sftp": true], ["remoteHost": UUID().uuidString], ["profile": known[0]]] as [Profile] {
+        var wrong = leaf
+        wrong.merge(invalid) { _, new in new }
+        layout["root"] = wrong
+        try jsonData(layout).write(to: cfg.layoutURL)
+        do {
+            try ws.restoreSavedLayout()
+            check(false, "拒绝不支持的会话、悬空主机和歧义配置")
+        } catch { check(ws.launches.count == 4 && ws._tabs.count == 2, "布局有误时不启动部分会话") }
+    }
+    leaf["remoteHost"] = nil
+    leaf["profile"] = ["name": "旧主机", "host": "legacy.example.test"]
+    layout["root"] = leaf
+    try jsonData(layout).write(to: cfg.layoutURL)
+    try ws.restoreSavedLayout()
+    check(ws.launches.last?.0.session.detachedHost == true, "恢复未绑定到主机列表的快照")
+
+    let migration = dir.appendingPathComponent("migration")
+    let original = Config(directory: migration)
+    var legacy = original.values
+    legacy["remoteHosts"] = known
+    try jsonData(legacy).write(to: original.fileURL)
+    let oldTree: Profile = ["version": 1, "name": "旧布局", "active": 0, "root": ["shell": "/bin/zsh", "directory": "/tmp"]]
+    let oldPlist = try PropertyListSerialization.data(fromPropertyList: oldTree, format: .binary, options: 0)
+    try oldPlist.write(to: migration.appendingPathComponent("layout.plist"))
+    let migrated = Config(directory: migration)
+    check((migrated.remoteHosts as NSArray).isEqual(to: known) && readFile(migrated.fileURL.path)?.contains("remoteHosts") == false
+        && readFile(migrated.hostsURL.path)?.contains(id) == true, "旧主机迁移并从 config.json 移除已核对的副本")
+    let converted = try SavedLayout(JSONSerialization.jsonObject(with: Data(contentsOf: migrated.layoutURL)))
+    check(converted.isLocal && converted.name == "旧布局", "旧二进制布局迁移到 layout.json")
+    try tree.write(to: migrated.layoutURL, options: .atomic)
+    try jsonData(legacy).write(to: migrated.fileURL, options: .atomic)
+    try jsonData(["version": 1, "hosts": [Profile]()]).write(to: migrated.hostsURL, options: .atomic)
+    let unchanged = Config(directory: migration)
+    check(unchanged.remoteHosts.isEmpty, "已有 JSON 主机列表优先")
+    check(try Data(contentsOf: unchanged.layoutURL) == tree, "已有布局 JSON 不被旧布局覆盖")
+}
+
 @MainActor func savedRemoteHostsTest() {
     let dir: URL! = URL(fileURLWithPath: (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString))
     let config = Config(directory: dir)
@@ -291,7 +448,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
         "id": identifier as String, "name": "开发机", "host": "dev.example.test", "user": "developer", "port": 2222,
         "identityFile": "~/test-key",
     ]
-    config.setValueAt(["remoteHosts"], value: [profile])
+    check(config.saveRemoteHosts([profile], replacing: []) == nil, "写入独立主机列表")
     var environment = [String: String]()
     let keyArgs = sshArguments(profile, "/tmp/xst-test/socket", &environment)
     check(keyArgs.contains("-i") && (environment["SSH_ASKPASS"] == nil), "旧主机仍使用 OpenSSH 私钥")
@@ -338,16 +495,16 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     check(xRemoteHostError(passwordHost) != nil, "不允许配置明文密码")
     var bad = profile
     bad["host"] = "invalid host"
-    config.setValueAt(["remoteHosts"], value: [bad])
+    config.saveRemoteHosts([bad], replacing: [profile])
     check(
-        xRemoteHostError(bad) != nil && (config.values["remoteHosts"] as? NSArray)?.isEqual(to: [profile]) == true,
+        xRemoteHostError(bad) != nil && (config.remoteHosts as NSArray).isEqual(to: [profile]),
         "远程主机拒绝无效地址并保留已保存条目")
-    config.setValueAt(["remoteHosts"], value: [profile, profile])
-    check((config.values["remoteHosts"] as? NSArray)?.isEqual(to: [profile]) == true, "拒绝重复远程主机 ID")
+    config.saveRemoteHosts([profile, profile], replacing: [profile])
+    check((config.remoteHosts as NSArray).isEqual(to: [profile]), "拒绝重复远程主机 ID")
     let reopened = Config(directory: dir)
     check(
-        (reopened.values["remoteHosts"] as? NSArray)?.isEqual(to: [profile]) == true
-            && sshDestination((reopened.values["remoteHosts"] as? [Profile])?.first ?? [:])
+        (reopened.remoteHosts as NSArray).isEqual(to: [profile])
+            && sshDestination(reopened.remoteHosts.first ?? [:])
                 == "developer@dev.example.test",
         "重开配置后保留 SSH 身份、端口和目标")
     let hosts: RemoteHostsView! = RemoteHostsView(config: reopened)
@@ -370,7 +527,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     check(
         (button.title == "开发机") && button.sendAction(button.action, to: button.target) && (chosen == identifier),
         "点击保存的主机通过持久 ID 请求正确目标")
-    reopened.setValueAt(["remoteHosts"], value: [grouped, profile])
+    reopened.saveRemoteHosts([grouped, profile], replacing: [profile])
     let settings = Settings(config: reopened, page: .remoteHosts)!
     let window = settings.window!
     window.makeKeyAndOrderFront(nil)
@@ -1223,10 +1380,10 @@ let intelUpdateHash = String(repeating: "b", count: 64)
 @MainActor func paneContextMenuTest() {
     let dir: URL! = URL(fileURLWithPath: (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString))
     let cfg = Config(directory: dir)
-    cfg.setValueAt(["remoteHosts"], value: [
+    cfg.saveRemoteHosts([
         ["id": UUID().uuidString, "name": "测试主机", "host": "test.invalid"],
         ["id": UUID().uuidString, "name": "分组主机", "host": "app.invalid", "group": "开发"],
-    ])
+    ], replacing: [])
     let win: NSWindow! = NSWindow(
         contentRect: NSMakeRect(0, 0, 800, 480), styleMask: NSWindow.StyleMask.titled, backing: .buffered, defer: false)
     win.isReleasedWhenClosed = false
@@ -2314,6 +2471,8 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             && (window.firstResponder as? NSView)?.identifier?.rawValue == "classic", "点击结果定位经典图标且不更改配置")
     query("font.family")
     check(results.numberOfRows == 1, "查找字体配置键")
+    query("terminalProxy")
+    check(results.numberOfRows == 1, "定位网络代理配置")
     query("__unmatched__")
     check(results.numberOfRows == 0 && !panel._noResults.isHidden, "无结果提示")
     (field.currentEditor() as? NSTextView)?.doCommand(by: NSSelectorFromString("cancelOperation:"))
@@ -2421,13 +2580,16 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     check(writeFile("xst_startup=env\n", dir.appendingPathComponent(".zshenv"), true), "写入临时测试文件")
     check(
         writeFile("xst_startup+=,rc\nunset HISTFILE\nPROMPT=\'xst-ready> \'\n", dir.appendingPathComponent(".zshrc"), true), "写入临时测试文件")
-    check(writeFile("xst_startup+=,login\n", dir.appendingPathComponent(".zlogin"), true), "写入临时测试文件")
+    check(writeFile("xst_startup+=,login\nxst_login_proxy=${http_proxy-unset}\n", dir.appendingPathComponent(".zlogin"), true), "写入临时测试文件")
     let previous: String! = ProcessInfo.processInfo.environment["ZDOTDIR"]
     setenv("ZDOTDIR", dir.path, 1)
+    cfg.setValueAt(["terminalProxy"], value: "http://127.0.0.1:7890")
     ws.newTab(nil)
     let first: Terminal! = win.firstResponder as? Terminal
+    cfg.setValueAt(["terminalProxy"], value: "off")
     ws.newTab(nil)
     let second: Terminal! = win.firstResponder as? Terminal
+    cfg.setValueAt(["terminalProxy"], value: "")
     if let previous {
         setenv("ZDOTDIR", previous, 1)
     } else {
@@ -2441,6 +2603,12 @@ let intelUpdateHash = String(repeating: "b", count: 64)
         waitFor(4) { () -> Bool in
             return first.findText("xst-ready", backward: true)
         }, "自定义 ZDOTDIR 的提示符生效")
+    first.session.send(Data(" print -r -- \"$xst_login_proxy\" > \"$ZDOTDIR/proxy-on\"\r".utf8))
+    second.session.send(Data(" print -r -- \"$xst_login_proxy\" > \"$ZDOTDIR/proxy-off\"\r".utf8))
+    check(waitFor(4) {
+        readFile(dir.appendingPathComponent("proxy-on").path) == "http://127.0.0.1:7890\n"
+            && readFile(dir.appendingPathComponent("proxy-off").path) == "unset\n"
+    }, "登录 shell 读取启动时的网络代理，既有标签页保持原值")
     for mode in ["light", "dark"] {
         cfg.setValueAt(["appearance"], value: mode)
         win.appearance = NSAppearance(named: (mode == "dark") ? NSAppearance.Name.darkAqua : NSAppearance.Name.aqua)
@@ -3071,12 +3239,14 @@ let intelUpdateHash = String(repeating: "b", count: 64)
     guide.showWindow(nil)
     check(guide.selectedPage == 3, "快捷键页")
     verifyRecording(guide, cfg)
-    let navigation: [NSButton]! = guide._navButtons
+    let navigation = guide._navigation.arrangedSubviews.compactMap { $0 as? NSButton }
     check(
         navigation.count == SettingsPage.count.rawValue && navigation[4].title == "Remote Hosts"
-            && (navigation.last?.title == "About"), "设置导航以远程主机、关于收尾")
+            && navigation[5].title == "Network Proxy" && navigation.last?.title == "About", "代理排在远程主机和关于之间")
     navigation[4].performClick(nil)
-    check(guide.selectedPage == SettingsPage.remoteHosts.rawValue && guide._remoteHosts != nil, "倒数第二项打开远程主机")
+    check(guide.selectedPage == SettingsPage.remoteHosts.rawValue && guide._remoteHosts != nil, "第五项打开远程主机")
+    navigation[5].performClick(nil)
+    check(guide.selectedPage == SettingsPage.proxy.rawValue && guide.proxyForm != nil, "第六项打开网络代理")
     navigation.last?.performClick(nil)
     check(guide.selectedPage == SettingsPage.about.rawValue, "最后一项打开关于")
     let github = buttonNamed(guide.window?.contentView, "GitHub")
@@ -3367,6 +3537,8 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             settingsUpdateChecks()
             settingsUpdatePipeTest(cfg)
             capsuleAlignmentTest()
+            terminalProxyTest()
+            try! sharedStorageTest()
             savedRemoteHostsTest()
             sftpWindowTest(dir)
             var valid = false
@@ -3384,6 +3556,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
             var legacy = defaults
             legacy.removeValue(forKey: "commandCompletionAlert")
             legacy.removeValue(forKey: "appIcon")
+            legacy.removeValue(forKey: "terminalProxy")
             legacy["language"] = "en"
             try! JSONSerialization.data(withJSONObject: legacy).write(to: file, options: .atomic)
             check(
@@ -3391,6 +3564,7 @@ let intelUpdateHash = String(repeating: "b", count: 64)
                     return cfg.errorMessage == nil && (cfg.values["language"] as? String == "en")
                 } && (cfg.values["commandCompletionAlert"] as? String == "visual"), "旧配置自动采用视觉提醒并保留所选语言")
             check((cfg.values["appIcon"] as? String == "cursor-cat"), "旧配置缺少图标项时使用幻彩光标猫")
+            check(cfg.terminalProxy == TerminalProxy(), "旧配置缺少代理项时跟随系统代理")
             cfg.setValueAt(["appIcon"], value: "unknown")
             check((cfg.values["appIcon"] as? String == "cursor-cat"), "拒绝未提供的图标")
             try! JSONSerialization.data(withJSONObject: defaults).write(to: file, options: .atomic)

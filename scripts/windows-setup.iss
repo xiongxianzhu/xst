@@ -40,6 +40,7 @@ chinesesimplified.AppRuntimeError=Windows App Runtime 安装失败（%1）。
 [Files]
 Source: "..\build\windows\Microsoft.WindowsAppRuntime.Bootstrap.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\windows\xst-proxy.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build\windows\xst-console.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\windows\xst.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\windows\xterm-xst.terminfo"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\windows-prereqs\vc_redist.x64.exe"; Flags: dontcopy

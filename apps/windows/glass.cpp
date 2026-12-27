@@ -38,7 +38,22 @@ bool enableHostBackdrop(HWND window) {
     return SUCCEEDED(DwmSetWindowAttribute(window,DWMWA_USE_HOSTBACKDROPBRUSH,&enable,sizeof enable));
 }
 
+void setResizeRegion(HWND window, bool resizing, bool &active) {
+    if (active == resizing) return;
+    if (!resizing) {
+        active = false;
+        SetWindowRgn(window, nullptr, TRUE);
+    } else if (!IsZoomed(window)) {
+        // Keep the previous frame's client region from clipping the prepainted margin.
+        auto region = CreateRectRgn(0, 0, GetSystemMetrics(SM_CXMAXTRACK), GetSystemMetrics(SM_CYMAXTRACK));
+        if (!region) return;
+        active = SetWindowRgn(window, region, TRUE) != 0;
+        if (!active) DeleteObject(region);
+    }
+}
+
 void WindowGlass::reset() noexcept {
+    tint=nullptr;
     if (target) {
         try { target.Close(); }
         catch (hresult_error const &error) { OutputDebugStringW(error.message().c_str()); }
@@ -46,14 +61,16 @@ void WindowGlass::reset() noexcept {
     }
 }
 
-bool WindowGlass::attach(HWND window, IDXGISwapChain1 *foreground) {
+bool WindowGlass::attach(HWND window, IDXGISwapChain1 *foreground, bool useBackdrop) {
     if (target) return true;
     if (!foreground && !enableHostBackdrop(window)) return false;
     try {
         auto c=glassCompositor();
         auto root=c.CreateSpriteVisual();
         root.RelativeSizeAdjustment({1,1});
-        root.Brush(c.CreateHostBackdropBrush());
+        // Keep both the live backdrop and its tint ahead of changes to the HWND.
+        root.Size({float(reserve),float(reserve)});
+        if (useBackdrop) root.Brush(c.CreateHostBackdropBrush());
         // DirectComposition sits above HWND drawing. Put the terminal's
         // premultiplied pixels above the live backdrop, below the XAML islands.
         if (foreground) {
@@ -62,12 +79,34 @@ bool WindowGlass::attach(HWND window, IDXGISwapChain1 *foreground) {
                 foreground,reinterpret_cast<Interop::ICompositionSurface**>(put_abi(surface))));
             auto content=c.CreateSpriteVisual();
             content.RelativeSizeAdjustment({1,1});
-            content.Brush(c.CreateSurfaceBrush(surface));
+            auto image=c.CreateSurfaceBrush(surface);
+            image.Stretch(Comp::CompositionStretch::None);
+            image.HorizontalAlignmentRatio(0);
+            image.VerticalAlignmentRatio(0);
+            content.Brush(image);
             root.Children().InsertAtTop(content);
         }
         check_hresult(c.as<Interop::Desktop::ICompositorDesktopInterop>()->CreateDesktopWindowTarget(
             window,FALSE,reinterpret_cast<Interop::Desktop::IDesktopWindowTarget**>(put_abi(target))));
         target.Root(root);
+        return true;
+    } catch (hresult_error const &) {
+        reset();
+        return false;
+    }
+}
+
+bool WindowGlass::setTint(HWND window, Windows::UI::Color color) {
+    if (!attach(window)) return false;
+    try {
+        if (!tint) {
+            auto c=glassCompositor();
+            tint=c.CreateColorBrush(color);
+            auto fill=c.CreateSpriteVisual();
+            fill.RelativeSizeAdjustment({1,1});
+            fill.Brush(tint);
+            target.Root().as<Comp::SpriteVisual>().Children().InsertAtTop(fill);
+        } else tint.Color(color);
         return true;
     } catch (hresult_error const &) {
         reset();
@@ -81,9 +120,9 @@ void TerminalGlass::reset() {
     chain=nullptr;
 }
 
-bool TerminalGlass::create(HWND window, ID2D1Factory1 *d2d, UINT width, UINT height) {
+bool TerminalGlass::create(HWND window, ID2D1Factory1 *d2d, UINT width, UINT height, bool useBackdrop) {
     if (context) return resize(width,height);
-    if (!enableHostBackdrop(window)) return false;
+    if (useBackdrop && !enableHostBackdrop(window)) return false;
     if (device && FAILED(device->GetDeviceRemovedReason())) device=nullptr;
     if (!device && FAILED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                             nullptr,0,D3D11_SDK_VERSION,device.put(),nullptr,nullptr))) return false;
@@ -106,11 +145,17 @@ bool TerminalGlass::create(HWND window, ID2D1Factory1 *d2d, UINT width, UINT hei
     desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.AlphaMode=DXGI_ALPHA_MODE_PREMULTIPLIED;
     return SUCCEEDED(factory->CreateSwapChainForComposition(device.get(),&desc,nullptr,chain.put())) &&
-           resize(width,height) && backdrop.attach(window,chain.get());
+           resize(width,height) && backdrop.attach(window,chain.get(),useBackdrop);
 }
 
-bool TerminalGlass::resize(UINT width, UINT height) {
+bool TerminalGlass::resize(UINT width, UINT height, bool live) {
     auto size=context->GetPixelSize();
+    constexpr auto reserve = WindowGlass::reserve;
+    if (live && size.width >= width+reserve/2 && size.height >= height+reserve/2) return true;
+    if (live) {
+        width+=reserve;
+        height+=reserve;
+    }
     if (size.width==width && size.height==height) return true;
     if (size.width || size.height) {
         context->SetTarget(nullptr);

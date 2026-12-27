@@ -1,10 +1,24 @@
-"""Minimal SFTP v3 test peer. Drop the pipe at a chosen byte offset."""
+"""Small SFTP v3 test peer with optional packet and disconnect faults."""
 import struct
 import sys
 from pathlib import Path
 
 reader, writer = sys.stdin.buffer, sys.stdout.buffer
 cut = int(sys.argv[1])
+mode = sys.argv[2] if len(sys.argv) > 2 else ""
+held = None
+if mode:
+    # Bound negative tests even if the client waits for a missing reply.
+    import os
+    import threading
+
+    def timeout():
+        Path("timeout").touch()
+        os._exit(3)
+
+    watchdog = threading.Timer(10, timeout)
+    watchdog.daemon = True
+    watchdog.start()
 
 
 def u32(n):
@@ -16,7 +30,15 @@ def string(value):
 
 
 def reply(kind, data):
-    writer.write(string(bytes([kind]) + sequence + data))
+    global held
+    packet = string(bytes([kind]) + sequence + data)
+    if op in (5, 6) and mode == "reverse" and offset == 0:
+        held = packet
+        return
+    writer.write(packet)
+    if held is not None:
+        writer.write(held)
+        held = None
     writer.flush()
 
 
@@ -57,8 +79,24 @@ while header := reader.read(4):
         if op == 6 or length > 4096:
             with open("offsets", "a") as log:
                 print(op, offset, file=log)
+        if mode == "stall":
+            # Leave stdout idle and stop reading stdin. Cancellation must
+            # interrupt both ends even when the writer is blocked.
+            threading.Event().wait()
+        if offset == 32768 and mode == "hole":
+            mode = ""
+            reply(101, u32(3) + string(b"denied"))
+            continue
+        if offset == 32768 and mode == "wrong-id":
+            sequence = u32(0xFFFF)
         if op == 5:
+            if mode == "reverse":
+                length = min(length, 8191)
             data = handle.read(length)
+            if mode == "grow" and not data:
+                data = b"!"
+            elif mode == "shrink" and length < 32768:
+                data = b""
             if data:
                 reply(103, string(data))
             else:

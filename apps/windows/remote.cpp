@@ -3,6 +3,10 @@
 #include "remote_ids.h"
 #include "settings.hpp"
 #include "remote_theme.hpp"
+#include "host_json.hpp"
+#include "json_file.hpp"
+#include <winrt/Windows.Foundation.Collections.h>
+#include <cmath>
 #include <shobjidl.h>
 #include <wincred.h>
 #include <wrl/client.h>
@@ -18,6 +22,7 @@
 
 using Microsoft::WRL::ComPtr;
 namespace fs = std::filesystem;
+namespace json = winrt::Windows::Data::Json;
 namespace {
 bool singleLine(const std::wstring &s) {
     return s.find_first_of(L"\r\n") == s.npos && s.find(L'\0') == s.npos;
@@ -48,13 +53,65 @@ std::optional<fs::path> choose(HWND owner, bool folder, const wchar_t *title) {
     CoTaskMemFree(value);
     return path;
 }
-fs::path hostPath() { return settingsPath().parent_path() / L"ssh-hosts.txt"; }
+fs::path hostPath() { return settingsPath().parent_path() / L"ssh-hosts.json"; }
 } // namespace
 
 static bool credentialId(const std::wstring &id) {
     GUID guid{};
-    return id.size() == 38 && SUCCEEDED(CLSIDFromString(id.c_str(),&guid));
+    return id.size() == 38 && id.front() == L'{' && id.back() == L'}' && id.find(L'\0') == id.npos &&
+           SUCCEEDED(CLSIDFromString(id.c_str(),&guid));
 }
+static std::wstring newId() {
+    GUID guid{};
+    wchar_t id[40]{};
+    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid,id,40)) return {};
+    return std::wstring(id + 1, 36);
+}
+
+static void setHostFields(const json::JsonObject &object, const RemoteHost &host) {
+    auto text = [&](const wchar_t *key, const std::wstring &value) {
+        if (!value.empty()) object.SetNamedValue(key, json::JsonValue::CreateStringValue(value));
+        else if (object.HasKey(key)) object.Remove(key);
+    };
+    text(L"id", host.id);
+    text(L"name", host.name);
+    text(L"host", host.host);
+    object.SetNamedValue(L"port", json::JsonValue::CreateNumberValue(host.port));
+    text(L"user", host.user);
+    text(L"group", host.group);
+    text(L"identityFile", host.identity);
+    // The Windows credential target includes braces. The shared file stores bare UUIDs.
+    text(L"passwordRef", credentialId(host.passwordRef) ? host.passwordRef.substr(1,36) : host.passwordRef);
+    text(L"proxy", host.proxy);
+    text(L"proxyUser", host.proxyUser);
+    text(L"proxyPasswordRef", host.proxyPasswordRef);
+}
+json::JsonObject hostJson(const RemoteHost &host) {
+    json::JsonObject object;
+    setHostFields(object, host);
+    return object;
+}
+std::optional<RemoteHost> hostFromJson(const json::JsonObject &object) try {
+    if (!object || object.HasKey(L"password") || object.HasKey(L"proxyPassword")) return {};
+    auto text = [&](const wchar_t *key) {
+        return object.HasKey(key) ? std::wstring(object.GetNamedString(key)) : std::wstring{};
+    };
+    double port = object.HasKey(L"port") ? object.GetNamedNumber(L"port") : 0;
+    if (!(port >= 0 && port <= 65535) || std::trunc(port) != port) return {};
+    auto ref = text(L"passwordRef");
+    if (object.HasKey(L"passwordRef") && ref != L"prompt") ref = L"{" + ref + L"}";
+    RemoteHost host{text(L"name"), text(L"host"), text(L"user"), text(L"identityFile"), uint16_t(port),
+                    ref, text(L"group"), text(L"proxy"), text(L"proxyUser"), text(L"proxyPasswordRef"), text(L"id")};
+    if ((object.HasKey(L"id") && host.id.empty()) || (object.HasKey(L"proxy") && host.proxy.empty()) ||
+        (object.HasKey(L"proxyUser") && host.proxyUser.empty()) ||
+        (object.HasKey(L"proxyPasswordRef") && host.proxyPasswordRef.empty()) || !validRemoteHost(host))
+        return {};
+    return host;
+} catch (const winrt::hresult_error &) {
+    return {};
+}
+
+static std::vector<RemoteHost> readHosts(std::wstring &error, json::JsonObject &document);
 std::wstring credentialTarget(std::wstring_view destination,unsigned port,std::wstring_view id) {
     return L"xst/ssh/" + std::wstring(id) + L"/" + std::to_wstring(port) + L"/" + std::wstring(destination);
 }
@@ -67,7 +124,7 @@ std::wstring proxyEndpoint(const RemoteHost &host) {
 static std::wstring proxyCredential(const RemoteHost &host) {
     return L"xst/proxy/" + proxyEndpoint(host);
 }
-std::wstring updateRemoteHost(const RemoteHost *before, const RemoteHost *after) {
+std::wstring updateRemoteHost(const RemoteHost *before, const RemoteHost *after) try {
     if ((!before && !after) || (after && !validRemoteHost(*after)))
         return L"远程主机配置无效。";
     auto path = hostPath();
@@ -87,45 +144,41 @@ std::wstring updateRemoteHost(const RemoteHost *before, const RemoteHost *after)
         ~Unlock() { CloseHandle(h); }
     } lock{handle};
     std::wstring error;
-    auto hosts = remoteHosts(error);
+    json::JsonObject document{nullptr};
+    auto hosts = readHosts(error,document);
     if (!error.empty())
         return error;
-    auto position = hosts.end();
+    auto entries = document.GetNamedArray(L"hosts");
+    uint32_t position = entries.Size();
     if (before) {
         auto old = std::find(hosts.begin(), hosts.end(), *before);
         if (old == hosts.end())
             return L"这条主机配置已更改，请重新打开列表。";
-        position = hosts.erase(old);
+        position = uint32_t(old - hosts.begin());
     }
     if (after) {
-        if (std::any_of(hosts.begin(), hosts.end(),
-                        [&](const auto &h) { return !_wcsicmp(h.name.c_str(), after->name.c_str()); }))
-            return L"名称已存在，请使用其他名称。";
-        hosts.insert(position,*after);
+        auto updated = *after;
+        if (before) updated.id = before->id;
+        else if (updated.id.empty()) updated.id = newId();
+        if (updated.id.empty()) return L"无法创建主机标识。";
+        for (size_t i=0; i<hosts.size(); ++i) {
+            if (i == position) continue;
+            if (!_wcsicmp(hosts[i].name.c_str(),updated.name.c_str())) return L"名称已存在，请使用其他名称。";
+            if (!_wcsicmp(hosts[i].id.c_str(),updated.id.c_str())) return L"主机标识重复。";
+        }
+        if (before) setHostFields(entries.GetObjectAt(position), updated);
+        else entries.Append(hostJson(updated));
+    } else {
+        entries.RemoveAt(position);
     }
-    std::ostringstream out;
-    for (const auto &h : hosts) {
-        out << std::quoted(utf8(h.name)) << ' ' << std::quoted(utf8(h.host)) << ' '
-            << std::quoted(utf8(h.user)) << ' ' << h.port << ' ' << std::quoted(utf8(h.identity));
-        if (!h.group.empty() || !h.proxy.empty())
-            out << ' ' << std::quoted(utf8(h.passwordRef)) << ' ' << std::quoted(utf8(h.group)) << ' ' << std::quoted(utf8(h.proxy));
-        else if (!h.passwordRef.empty()) out << ' ' << std::quoted(utf8(h.passwordRef));
-        if (!h.proxyPasswordRef.empty())
-            out << ' ' << std::quoted(utf8(h.proxyUser)) << ' ' << std::quoted(utf8(h.proxyPasswordRef));
-        out << '\n';
-    }
-    if (!writeAtomic(path,out.str())) return L"无法保存远程主机。";
+    if (!json_file::write(path,document)) return L"无法保存远程主机。";
     if (before && credentialId(before->passwordRef) && (!after || hostCredential(*before) != hostCredential(*after)))
         CredDeleteW(hostCredential(*before).c_str(),CRED_TYPE_GENERIC,0);
     if (before && !before->proxyPasswordRef.empty() && (!after || proxyEndpoint(*before)!=proxyEndpoint(*after)))
         CredDeleteW(proxyCredential(*before).c_str(),CRED_TYPE_GENERIC,0);
     return {};
-}
-static std::wstring newCredentialId() {
-    GUID guid{};
-    wchar_t id[40]{};
-    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid,id,40)) return {};
-    return id;
+} catch (const winrt::hresult_error &) {
+    return L"无法保存远程主机。";
 }
 static bool storeCredential(std::wstring &target, const void *data, size_t size) {
     CREDENTIALW record{};
@@ -143,14 +196,14 @@ std::wstring saveHostForm(const RemoteHost *original, RemoteHost updated, std::w
         if (password.size()>1022 || password.find_first_of(L"\r\n")!=password.npos ||
             WideCharToMultiByte(CP_UTF8,0,password.data(),int(password.size()),nullptr,0,nullptr,nullptr)>1022)
             return L"密码过长或含有换行符。";
-        updated.passwordRef=newCredentialId();
-        if (updated.passwordRef.empty()) return L"无法创建凭据。";
+        auto id=newId();
+        if (id.empty()) return L"无法创建凭据。";
+        updated.passwordRef=L"{"+id+L"}";
         sshTarget=hostCredential(updated);
     }
     if (!proxyPassword.empty()) {
-        auto id=newCredentialId();
-        if (id.empty()) return L"无法创建代理凭据。";
-        updated.proxyPasswordRef=id.substr(1,36);
+        updated.proxyPasswordRef=newId();
+        if (updated.proxyPasswordRef.empty()) return L"无法创建代理凭据。";
         proxyTarget=proxyCredential(updated);
     } else if (!updated.proxyUser.empty()) {
         if (!original || original->proxy!=updated.proxy || original->proxyUser!=updated.proxyUser ||
@@ -208,6 +261,7 @@ bool validProxy(const std::wstring &proxy) {
     return true;
 }
 bool validRemoteHost(const RemoteHost &h) {
+    if (!h.id.empty() && !credentialId(L"{"+h.id+L"}")) return false;
     if (!h.proxyUser.empty() || !h.proxyPasswordRef.empty()) {
         if (h.proxy.empty() || h.proxyUser.empty() || !singleLine(h.proxyUser) || utf8(h.proxyUser).size()>255 ||
             (!h.proxy.starts_with(L"socks5://") && h.proxyUser.find(L':')!=h.proxyUser.npos) ||
@@ -231,18 +285,12 @@ std::vector<HostGroup> groupedHosts(const std::vector<RemoteHost> &hosts) {
     }
     return groups;
 }
-std::vector<RemoteHost> remoteHosts(std::wstring &error) {
-    error.clear();
-    std::vector<RemoteHost> result;
-    auto path = hostPath();
+static bool importLegacyHosts(const fs::path &path, const json::JsonArray &entries) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        std::error_code ec;
-        if (fs::exists(path, ec) || ec)
-            error = L"无法读取已保存的远程主机。";
-        return {};
-    }
+    if (!in) return false;
     for (std::string line; std::getline(in, line);) {
+        if (line.size() > INT_MAX || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, line.data(), int(line.size()), nullptr, 0))
+            return false;
         std::istringstream row(line);
         std::string n, h, u, k, ref, group, proxy, proxyUser, proxyRef;
         unsigned p;
@@ -258,18 +306,61 @@ std::vector<RemoteHost> remoteHosts(std::wstring &error) {
                             wide(u.data(), int(u.size())), wide(k.data(), int(k.size())),
                             static_cast<uint16_t>(p),wide(ref.data(),int(ref.size())),
                             wide(group.data(),int(group.size())),wide(proxy.data(),int(proxy.size())),
-                            wide(proxyUser.data(),int(proxyUser.size())),wide(proxyRef.data(),int(proxyRef.size()))};
-            if (validRemoteHost(item)) {
-                result.push_back(std::move(item));
-                continue;
-            }
+                            wide(proxyUser.data(),int(proxyUser.size())),wide(proxyRef.data(),int(proxyRef.size())),newId()};
+            if (item.id.empty() || !validRemoteHost(item)) return false;
+            entries.Append(hostJson(item));
+        } else return false;
+    }
+    return in.eof() && !in.bad();
+}
+
+static std::vector<RemoteHost> readHosts(std::wstring &error, json::JsonObject &document) try {
+    error.clear();
+    const auto path = hostPath();
+    bool missing;
+    document = json_file::read(path,missing);
+    if (missing) {
+        document = json::JsonObject();
+        document.SetNamedValue(L"version",json::JsonValue::CreateNumberValue(1));
+        json::JsonArray entries;
+        document.SetNamedValue(L"hosts",entries);
+        const auto legacy = path.parent_path() / L"ssh-hosts.txt";
+        std::error_code ec;
+        if (!fs::exists(legacy,ec) && !ec) return {};
+        if (ec || !importLegacyHosts(legacy,entries)) {
+            error = L"无法导入远程主机，请检查 ssh-hosts.txt。";
+            return {};
         }
-        error = L"远程主机配置格式错误，请检查 ssh-hosts.txt。";
+        // A concurrent first launch may have won. Never replace its generated IDs.
+        if (!json_file::write(path,document,false)) document = json_file::read(path,missing);
+    }
+    if (!document) {
+        error = L"无法读取或创建 ssh-hosts.json，请检查文件格式和权限。";
         return {};
     }
-    if (in.bad())
-        error = L"读取远程主机时出现错误。";
+    if (document.GetNamedNumber(L"version") != 1) {
+        error = L"不支持此版本的 ssh-hosts.json。";
+        return {};
+    }
+    std::vector<RemoteHost> result;
+    auto less = [](const auto &a,const auto &b) { return _wcsicmp(a.c_str(),b.c_str()) < 0; };
+    std::set<std::wstring,decltype(less)> ids;
+    for (auto entry : document.GetNamedArray(L"hosts")) {
+        auto host = hostFromJson(entry.GetObject());
+        if (!host || host->id.empty() || !ids.insert(host->id).second) {
+            error = L"主机配置无效或标识重复，请检查 ssh-hosts.json。";
+            return {};
+        }
+        result.push_back(std::move(*host));
+    }
     return result;
+} catch (const winrt::hresult_error &) {
+    error = L"远程主机配置格式错误，请检查 ssh-hosts.json。";
+    return {};
+}
+std::vector<RemoteHost> remoteHosts(std::wstring &error) {
+    json::JsonObject document{nullptr};
+    return readHosts(error,document);
 }
 std::optional<std::wstring> choosePrivateKey(HWND owner) {
     if (auto file = choose(owner, false, L"选择私钥文件")) return file->wstring();

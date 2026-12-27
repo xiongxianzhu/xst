@@ -46,6 +46,8 @@
 #include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
 #include <winrt/Microsoft.UI.Interop.h>
 #include "settings.hpp"
+#include "session_environment.hpp"
+#include "proxy_test.hpp"
 #include "error_dialog.hpp"
 #include "icon_resources.h"
 #include "remote_ids.h"
@@ -547,7 +549,21 @@ static void alignCaption(HWND host,CaptionInput const &input) {
     if (left<client.right && bounds.left!=left)
         SetWindowPos(buttons,nullptr,left,bounds.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
 }
-static LRESULT CALLBACK frameProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR legacyCorners) {
+static void settingsBorders(HWND window,CaptionInput const &input) {
+    if (IsZoomed(window) || IsIconic(window)) return;
+    RECT r{};
+    if (!GetClientRect(window,&r)) return;
+    using Kind=Microsoft::UI::Input::NonClientRegionKind;
+    const auto dpi=GetDpiForWindow(window);
+    const int edge=MulDiv(4,dpi,96), corner=MulDiv(12,dpi,96);
+    input.SetRegionRects(Kind::LeftBorder,{{0,0,edge,r.bottom}});
+    input.SetRegionRects(Kind::RightBorder,{{r.right-edge,0,edge,r.bottom}});
+    input.SetRegionRects(Kind::BottomBorder,{{0,r.bottom-edge,r.right,edge},
+        {0,r.bottom-corner,corner,corner-edge},{r.right-corner,r.bottom-corner,corner,corner-edge}});
+}
+enum FrameOptions : DWORD_PTR { LegacyCorners=1, SettingsFrame=2 };
+static LRESULT CALLBACK frameProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR options) {
+    const bool legacyCorners=options&LegacyCorners, settings=options&SettingsFrame;
     auto host=reinterpret_cast<HWND>(id);
     if (msg==WM_NCDESTROY) RemoveWindowSubclass(w,frameProc,id);
     if (w==host) {
@@ -557,6 +573,24 @@ static LRESULT CALLBACK frameProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR i
         if (msg==WM_NCPAINT) return 0;
         if (msg==WM_NCACTIVATE) return TRUE;
         if (legacyCorners && msg==WM_SIZE && wp!=SIZE_MINIMIZED) roundLegacyFrame(w);
+        if ((legacyCorners || settings) && msg==WM_EXITSIZEMOVE) {
+            auto result=DefSubclassProc(w,msg,wp,lp);
+            if (legacyCorners) roundLegacyFrame(w);
+            if (settings) {
+                // The system clears custom non-client side regions when the sizing loop ends.
+                auto queue=Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
+                queue.TryEnqueue([host] {
+                    if (GetWindowThreadProcessId(host,nullptr)!=GetCurrentThreadId() ||
+                        IsZoomed(host) || IsIconic(host)) return;
+                    auto input=CaptionInput::GetForWindowId(Microsoft::UI::GetWindowIdFromWindow(host));
+                    using Kind=Microsoft::UI::Input::NonClientRegionKind;
+                    input.ClearRegionRects(Kind::LeftBorder);
+                    input.ClearRegionRects(Kind::RightBorder);
+                    settingsBorders(host,input);
+                });
+            }
+            return result;
+        }
         // DefWindowProc can paint a classic caption synchronously, without
         // WM_NCPAINT. Preserve the title and icon updates, including their result.
         if ((msg==WM_SETICON || msg==WM_SETTEXT) && IsWindowVisible(w)) {
@@ -571,9 +605,14 @@ static LRESULT CALLBACK frameProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR i
         ScreenToClient(host,&pt);
         RECT r{};
         GetClientRect(host,&r);
-        int edge=MulDiv(4,GetDpiForWindow(host),96);
-        bool top=pt.y<edge,bottom=pt.y>=r.bottom-edge;
-        bool left=pt.x<edge,right=pt.x>=r.right-edge;
+        const auto dpi=GetDpiForWindow(host);
+        const int edge=MulDiv(4,dpi,96), corner=MulDiv(12,dpi,96);
+        // The rounded cutout consumes most of the intersection of the two edge strips.
+        bool nearSide=pt.x<corner || pt.x>=r.right-corner;
+        bool nearEnd=pt.y<corner || pt.y>=r.bottom-corner;
+        int margin=nearSide && nearEnd ? corner : edge;
+        bool top=pt.y<margin,bottom=pt.y>=r.bottom-margin;
+        bool left=pt.x<margin,right=pt.x>=r.right-margin;
         if (top || bottom || left || right) {
             if (w!=host) return HTTRANSPARENT;
             if (top) return left?HTTOPLEFT:right?HTTOPRIGHT:HTTOP;
@@ -590,11 +629,12 @@ struct CaptionRegions {
     event_token token{};
     ~CaptionRegions() { if (input) input.RegionsChanged(token); }
 };
-static void borderlessFrame(HWND host,X::Hosting::DesktopWindowXamlSource const &island,CaptionRegions &regions) {
+static void borderlessFrame(HWND host,X::Hosting::DesktopWindowXamlSource const &island,CaptionRegions &regions,bool settings=false) {
     auto child=Microsoft::UI::GetWindowFromWindowId(island.SiteBridge().WindowId());
     DWM_WINDOW_CORNER_PREFERENCE preference=DWMWCP_ROUND;
     bool legacyCorners=FAILED(DwmSetWindowAttribute(host,DWMWA_WINDOW_CORNER_PREFERENCE,&preference,sizeof preference));
-    for (auto w:{host,child}) SetWindowSubclass(w,frameProc,reinterpret_cast<UINT_PTR>(host),legacyCorners);
+    const DWORD_PTR options=(legacyCorners?LegacyCorners:0) | (settings?SettingsFrame:0);
+    for (auto w:{host,child}) SetWindowSubclass(w,frameProc,reinterpret_cast<UINT_PTR>(host),options);
     SetWindowPos(host,nullptr,0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
     // The SDK also rebuilds regions after tab layout and window fade transitions.
     regions.input=CaptionInput::GetForWindowId(Microsoft::UI::GetWindowIdFromWindow(host));
@@ -1268,7 +1308,7 @@ struct GlassBackdrop : M::SystemBackdropT<GlassBackdrop> {
 };
 static constexpr X::CornerRadius dialogCorners{16,16,16,16};
 static void dialogMaterial(X::Window dialog,C::Grid root,UiColor background,bool dark,bool contrast,
-                           C::SystemBackdropElement rounded=nullptr) {
+                           C::SystemBackdropElement rounded,WindowGlass *surface=nullptr) {
     root.RequestedTheme(dark?X::ElementTheme::Dark:X::ElementTheme::Light);
     auto handle=Microsoft::UI::GetWindowFromWindowId(dialog.AppWindow().Id());
     COLORREF none=DWMWA_COLOR_NONE;
@@ -1276,19 +1316,23 @@ static void dialogMaterial(X::Window dialog,C::Grid root,UiColor background,bool
     auto bar=dialog.AppWindow().TitleBar();
     captionColors(bar,dark);
     try {
-        // Keep the HWND transparent outside the WinUI surface, even in solid mode.
-        if (rounded && !dialog.SystemBackdrop()) dialog.SystemBackdrop(make<GlassBackdrop>(nullptr).as<M::SystemBackdrop>());
+        // Keep the HWND transparent outside rounded panels and behind resizable XAML content.
+        if ((rounded || surface) && !dialog.SystemBackdrop())
+            dialog.SystemBackdrop(make<GlassBackdrop>(nullptr).as<M::SystemBackdrop>());
         if (!contrast && glassEnabled() && clearWindowSurface(handle,true)) {
-            auto attach=[handle](auto const &target) {
-                if (!target.SystemBackdrop()) target.SystemBackdrop(make<GlassBackdrop>(handle).as<M::SystemBackdrop>());
-            };
-            if (rounded) attach(rounded);
-            else attach(dialog);
             background.A=dark?194:209;
+            if (surface) {
+                // The compositor covers newly exposed pixels before the XAML tree is arranged.
+                if (surface->setTint(handle,background)) background.A=0;
+                else background.A=255;
+            } else if (!rounded.SystemBackdrop()) {
+                rounded.SystemBackdrop(make<GlassBackdrop>(handle).as<M::SystemBackdrop>());
+            }
             root.Background(M::SolidColorBrush(background));
             return;
         }
     } catch (hresult_error const &) { /* Use the opaque window fill below. */ }
+    if (surface) surface->reset();
     if (rounded) rounded.SystemBackdrop(nullptr);
     else dialog.SystemBackdrop(nullptr);
     if (contrast) material(root,dark);
@@ -1302,6 +1346,12 @@ struct AppPanel {
     bool dimOwner;
 };
 static std::map<HWND,AppPanel> panels;
+bool activateAppPanel(HWND owner) {
+    auto it=panels.find(owner);
+    if (it==panels.end()) return false;
+    it->second.window.Activate();
+    return true;
+}
 bool helpPanelOpen(HWND owner) {
     auto it=panels.find(owner);
     return it!=panels.end() && it->second.dimOwner;
@@ -1374,50 +1424,121 @@ static LRESULT CALLBACK panelProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR i
     }
     return DefSubclassProc(w,msg,wp,lp);
 }
+struct PanelWindow {
+    X::Window dialog;
+    HWND hwnd=Microsoft::UI::GetWindowFromWindowId(dialog.AppWindow().Id());
+    C::Grid frame,root;
+    C::SystemBackdropElement glass;
+    int padding;
+
+    PanelWindow(HWND owner,const wchar_t *title,bool shadow) : padding(shadow ? panelShadowSpace : 0) {
+        auto native=dialog.AppWindow();
+        prepareInitialFrame(hwnd);
+        SetWindowLongPtrW(hwnd,GWLP_HWNDPARENT,reinterpret_cast<LONG_PTR>(owner));
+        dialog.Title(title);
+        auto presenter=native.Presenter().try_as<Microsoft::UI::Windowing::OverlappedPresenter>();
+        if (presenter) {
+            presenter.IsMaximizable(false); presenter.IsMinimizable(false); presenter.IsResizable(false);
+            presenter.SetBorderAndTitleBar(false,false);
+        }
+        SetWindowSubclass(hwnd,panelProc,1,padding);
+        auto z=(GetWindowLongPtrW(owner,GWL_EXSTYLE)&WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_TOP;
+        SetWindowPos(hwnd,z,0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+
+        C::Grid surface;
+        if (padding) {
+            C::Grid receiver;
+            receiver.IsHitTestVisible(false);
+            frame.Children().Append(receiver);
+            M::ThemeShadow shadow;
+            shadow.Receivers().Append(receiver);
+            surface.Shadow(shadow);
+            surface.Translation({0,0,24});
+            surface.CornerRadius(dialogCorners);
+            surface.Margin({panelShadowSpace,panelShadowSpace,panelShadowSpace,panelShadowSpace});
+        }
+        frame.Children().Append(surface);
+        glass.CornerRadius(dialogCorners);
+        glass.IsHitTestVisible(false);
+        root.CornerRadius(dialogCorners);
+        surface.Children().Append(glass);
+        surface.Children().Append(root);
+    }
+    C::Button closeButton(M::SolidColorBrush ink,M::SolidColorBrush hover,M::SolidColorBrush pressed,M::SolidColorBrush focus) {
+        C::Button close;
+        C::FontIcon cross;
+        cross.Glyph(L"\uE711");cross.FontSize(13);
+        close.Content(cross);
+        close.HorizontalAlignment(X::HorizontalAlignment::Right);
+        close.VerticalAlignment(X::VerticalAlignment::Top);
+        close.Margin({0,3,6,0});close.Padding({});
+        M::SolidColorBrush clear(UiColor{});
+        panelButton(close,ink,clear,hover,pressed,focus);
+        close.MinWidth(0);close.MinHeight(0);
+        close.Width(28);close.Height(28);
+        close.CornerRadius({14,14,14,14});
+        X::Automation::AutomationProperties::SetName(close,L"关闭窗口");
+        root.Children().Append(close);
+        return close;
+    }
+    void place(HWND owner,int width,int height,int dragHeight) {
+        dialog.Content(frame);
+        auto native=dialog.AppWindow();
+        auto dpi=GetDpiForWindow(owner);
+        int requestedWidth=MulDiv(width+2*padding,dpi,96);
+        int requestedHeight=MulDiv(height+2*padding,dpi,96);
+        MONITORINFO monitor{sizeof(monitor)};
+        bool haveMonitor=GetMonitorInfoW(MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST),&monitor);
+        if (haveMonitor) {
+            auto work=monitor.rcWork;
+            requestedWidth=std::min<int>(requestedWidth,work.right-work.left);
+            requestedHeight=std::min<int>(requestedHeight,work.bottom-work.top);
+        }
+        native.Resize({requestedWidth,requestedHeight});
+        RECT parent{},bounds{};
+        GetWindowRect(owner,&parent);
+        GetWindowRect(hwnd,&bounds);
+        int w=bounds.right-bounds.left,h=bounds.bottom-bounds.top;
+        int x=(parent.left+parent.right-w)/2,y=(parent.top+parent.bottom-h)/2;
+        if (haveMonitor) {
+            auto work=monitor.rcWork;
+            x=std::max<LONG>(work.left,std::min<LONG>(x,work.right-w));
+            y=std::max<LONG>(work.top,std::min<LONG>(y,work.bottom-h));
+        }
+        native.Move({x,y});
+        // Let the OS take capture directly on press. The close button occupies
+        // the last 40 DIP and must never initiate a move.
+        auto layout=[hwnd=hwnd,padding=padding,dragHeight] {
+            RECT client{};
+            GetClientRect(hwnd,&client);
+            auto dpi=GetDpiForWindow(hwnd);
+            auto input=CaptionInput::GetForWindowId(Microsoft::UI::GetWindowIdFromWindow(hwnd));
+            int inset=MulDiv(padding,dpi,96);
+            Windows::Graphics::RectInt32 drag{inset,inset,int(client.right)-2*inset-MulDiv(40,dpi,96),MulDiv(dragHeight,dpi,96)};
+            if (drag.Width>0) input.SetRegionRects(Microsoft::UI::Input::NonClientRegionKind::Caption,{drag});
+        };
+        root.SizeChanged([layout](auto &&,auto &&){layout();});
+        layout();
+        BOOL disableTransitions=TRUE;
+        DwmSetWindowAttribute(hwnd,DWMWA_TRANSITIONS_FORCEDISABLED,&disableTransitions,sizeof disableTransitions);
+        native.Closing([owner,hwnd=hwnd](auto &&,auto const &args){
+            if (panels.contains(owner) && fadeDialogOnClose(hwnd)) args.Cancel(true);
+        });
+    }
+};
+
 static bool showAppPanel(HWND owner,const Values &config,DialogKind kind,const wchar_t *title,
                          const wchar_t *message=nullptr,const wchar_t *action=nullptr,
                          std::function<void(bool)> completion=nullptr) {
-    if (auto it=panels.find(owner);it!=panels.end()) {
-        it->second.window.Activate();
-        return false;
-    }
+    if (activateAppPanel(owner)) return false;
     const bool checking=kind==DialogKind::Updates;
     const bool confirm=kind==DialogKind::Confirmation;
     const bool branded=kind==DialogKind::About || checking;
-    X::Window dialog;
-    auto native=dialog.AppWindow();
-    const auto hwnd=Microsoft::UI::GetWindowFromWindowId(native.Id());
-    prepareInitialFrame(hwnd);
-    SetWindowLongPtrW(hwnd,GWLP_HWNDPARENT,reinterpret_cast<LONG_PTR>(owner));
-    dialog.Title(title);
-    auto presenter=native.Presenter().try_as<Microsoft::UI::Windowing::OverlappedPresenter>();
-    if (presenter) {
-        presenter.IsMaximizable(false); presenter.IsMinimizable(false); presenter.IsResizable(false);
-        presenter.SetBorderAndTitleBar(false,false);
-    }
-    const int padding=branded ? panelShadowSpace : 0;
-    SetWindowSubclass(hwnd,panelProc,1,padding);
-    SetWindowPos(hwnd,nullptr,0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
-
-    C::Grid frame,surface,root;
-    if (branded) {
-        C::Grid receiver;
-        receiver.IsHitTestVisible(false);
-        frame.Children().Append(receiver);
-        M::ThemeShadow shadow;
-        shadow.Receivers().Append(receiver);
-        surface.Shadow(shadow);
-        surface.Translation({0,0,24});
-        surface.CornerRadius(dialogCorners);
-        surface.Margin({panelShadowSpace,panelShadowSpace,panelShadowSpace,panelShadowSpace});
-    }
-    frame.Children().Append(surface);
-    C::SystemBackdropElement glass;
-    glass.CornerRadius(dialogCorners);
-    glass.IsHitTestVisible(false);
-    root.CornerRadius(dialogCorners);
-    surface.Children().Append(glass);
-    surface.Children().Append(root);
+    PanelWindow panel(owner,title,branded);
+    auto dialog=panel.dialog;
+    auto hwnd=panel.hwnd;
+    auto frame=panel.frame,root=panel.root;
+    auto glass=panel.glass;
     C::StackPanel body,buttons;
     C::Border icon;
     C::TextBlock heading,detail,status;
@@ -1494,22 +1615,7 @@ static bool showAppPanel(HWND owner,const Values &config,DialogKind kind,const w
             PostMessageW(hwnd,WM_CLOSE,0,0);
         }
     });
-    dialog.Content(frame);
-    C::Button close;
-    C::FontIcon cross;
-    cross.Glyph(L"\uE711");cross.FontSize(13);
-    close.Content(cross);
-    close.HorizontalAlignment(X::HorizontalAlignment::Right);
-    close.VerticalAlignment(X::VerticalAlignment::Top);
-    close.Margin({0,3,6,0});close.Padding({});
-    M::SolidColorBrush clear(UiColor{});
-    panelButton(close,ink,clear,hover,pressed,focus);
-    close.MinWidth(0);close.MinHeight(0);
-    close.Width(28);close.Height(28);
-    close.CornerRadius({14,14,14,14});
-    X::Automation::AutomationProperties::SetName(close,L"关闭窗口");
-    close.Click([hwnd](auto &&,auto &&){PostMessageW(hwnd,WM_CLOSE,0,0);});
-    root.Children().Append(close);
+    panel.closeButton(ink,hover,pressed,focus).Click([hwnd](auto &&,auto &&){PostMessageW(hwnd,WM_CLOSE,0,0);});
     auto apply=[dialog,root,glass,icon,branded,ink,secondary,accent,neutral,primary,hover,pressed,focus,
                 primaryInk,primaryHover,primaryPressed,primaryFocus](const Values &values) {
         bool dark=values.at(L"appearance")==L"dark";
@@ -1542,41 +1648,10 @@ static bool showAppPanel(HWND owner,const Values &config,DialogKind kind,const w
         focus.Color(mix(bg,highlight,.34));
     };
     apply(config);
-    auto dpi=GetDpiForWindow(owner);
     const int width=checking?420:380;
     body.Measure({float(width),10000.f});
     int height=std::max(checking?300:branded?248:178,int(std::ceil(body.DesiredSize().Height)));
-    native.Resize({MulDiv(width+2*padding,dpi,96),MulDiv(height+2*padding,dpi,96)});
-    RECT parent{},bounds{};
-    GetWindowRect(owner,&parent);
-    GetWindowRect(hwnd,&bounds);
-    int w=bounds.right-bounds.left,h=bounds.bottom-bounds.top;
-    int x=(parent.left+parent.right-w)/2,y=(parent.top+parent.bottom-h)/2;
-    MONITORINFO monitor{sizeof(monitor)};
-    if (GetMonitorInfoW(MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST),&monitor)) {
-        auto work=monitor.rcWork;
-        x=std::max<LONG>(work.left,std::min<LONG>(x,work.right-w));
-        y=std::max<LONG>(work.top,std::min<LONG>(y,work.bottom-h));
-    }
-    native.Move({x,y});
-    // Let the OS take capture directly on press. The close button occupies
-    // the last 40 DIP and must never initiate a move.
-    auto layout=[hwnd,padding] {
-        RECT client{};
-        GetClientRect(hwnd,&client);
-        auto dpi=GetDpiForWindow(hwnd);
-        auto input=CaptionInput::GetForWindowId(Microsoft::UI::GetWindowIdFromWindow(hwnd));
-        int inset=MulDiv(padding,dpi,96);
-        Windows::Graphics::RectInt32 drag{inset,inset,int(client.right)-2*inset-MulDiv(40,dpi,96),MulDiv(30,dpi,96)};
-        if (drag.Width>0) input.SetRegionRects(Microsoft::UI::Input::NonClientRegionKind::Caption,{drag});
-    };
-    root.SizeChanged([layout](auto &&,auto &&){layout();});
-    layout();
-    BOOL disableTransitions=TRUE;
-    DwmSetWindowAttribute(hwnd,DWMWA_TRANSITIONS_FORCEDISABLED,&disableTransitions,sizeof disableTransitions);
-    native.Closing([owner,hwnd](auto &&,auto const &args){
-        if (panels.contains(owner) && fadeDialogOnClose(hwnd)) args.Cancel(true);
-    });
+    panel.place(owner,width,height,30);
     dialog.Closed([owner,hwnd,branded,accepted,completion=std::move(completion)](auto &&,auto &&) {
         closeAppPanel(hwnd);
         const bool live=panels.erase(owner) && IsWindow(owner);
@@ -1842,8 +1917,7 @@ struct SheetMask : implements<SheetMask,Windows::Graphics::IGeometrySource2D,
     D2D1_RECT_F bounds;
     D2D1_ROUNDED_RECT hole;
     SheetMask(float width,float height,float w,float h) {
-        // The cutout moves with the sheet. Keep the host covered at either limit.
-        bounds=D2D1::RectF(-width,-height,2*width,2*height);
+        bounds=D2D1::RectF(0,0,width,height);
         // Leave the antialiased perimeter over the host, not an uncovered seam.
         auto rect=D2D1::RectF((width-w)/2+.5f,(height-h)/2+.5f,(width+w)/2-.5f,(height+h)/2-.5f);
         hole=D2D1::RoundedRect(rect,float(dialogCorners.TopLeft)-.5f,float(dialogCorners.TopLeft)-.5f);
@@ -1873,79 +1947,6 @@ static X::FrameworkElement sheetSurface(C::ContentDialog const &dialog) {
     return node;
 }
 
-// Move the sheet in XAML coordinates, without relaying out the form or
-// rebuilding the glass cutout on each pointer event.
-static void draggableHostSheet(C::ContentDialog const &prompt,C::Grid const &root) {
-    // Route presses on the title text to the same surface as its empty margins.
-    C::TextBlock title;
-    title.Text(unbox_value<hstring>(prompt.Title()));
-    title.IsHitTestVisible(false);
-    prompt.Title(title);
-    // Opened can precede template attachment. The form has a sheet ancestor
-    // once it enters the visual tree, including on the first cold open.
-    prompt.Content().as<X::FrameworkElement>().Loaded([host=make_weak(root),owner=make_weak(prompt)](auto &&,auto &&) {
-        auto dialog=owner.get();
-        if (!dialog) return;
-        auto node=sheetSurface(dialog);
-        if (!node) return;
-        auto place=[host,element=make_weak(node)](float x,float y) {
-            auto root=host.get();
-            auto node=element.get();
-            if (!root || !node) return;
-            float dx=float(root.ActualWidth()-node.ActualWidth())/2;
-            float dy=float(root.ActualHeight()-node.ActualHeight())/2;
-            float margin=std::max(0.f,dx-8);
-            x=std::clamp(x,-margin,margin);
-            y=std::clamp(y,std::min(0.f,36-dy),std::max(0.f,dy-8));
-            node.Translation({x,y,node.Translation().z});
-            if (auto clip=X::Hosting::ElementCompositionPreview::GetElementVisual(root).Clip())
-                clip.Offset({x,y});
-        };
-        struct Grab { uint32_t pointer=0; float x=0,y=0; };
-        auto grab=std::make_shared<Grab>();
-        auto body=make_weak(dialog.Content().as<X::FrameworkElement>());
-        node.PointerPressed([body,grab](auto const &sender,X::Input::PointerRoutedEventArgs const &args) {
-            auto sheet=sender.template as<X::FrameworkElement>();
-            auto content=body.get();
-            auto point=args.GetCurrentPoint(sheet);
-            if (!content || grab->pointer || !point.Properties().IsLeftButtonPressed() ||
-                point.Position().Y>=content.TransformToVisual(sheet).TransformPoint({0,0}).Y ||
-                !sheet.CapturePointer(args.Pointer())) return;
-            auto p=args.GetCurrentPoint(nullptr).Position();
-            auto pos=sheet.Translation();
-            *grab={args.Pointer().PointerId(),p.X-pos.x,p.Y-pos.y};
-            args.Handled(true);
-        });
-        node.PointerMoved([grab,place](auto &&,X::Input::PointerRoutedEventArgs const &args) {
-            if (grab->pointer!=args.Pointer().PointerId()) return;
-            auto p=args.GetCurrentPoint(nullptr).Position();
-            place(p.X-grab->x,p.Y-grab->y);
-            args.Handled(true);
-        });
-        node.PointerReleased([grab,place](auto const &sender,X::Input::PointerRoutedEventArgs const &args) {
-            if (grab->pointer!=args.Pointer().PointerId()) return;
-            auto p=args.GetCurrentPoint(nullptr).Position();
-            place(p.X-grab->x,p.Y-grab->y);
-            grab->pointer=0;
-            sender.template as<X::UIElement>().ReleasePointerCapture(args.Pointer());
-            args.Handled(true);
-        });
-        node.PointerCaptureLost([grab](auto &&,auto const &args) {
-            if (grab->pointer==args.Pointer().PointerId()) grab->pointer=0;
-        });
-        auto constrain=[place,element=make_weak(node)](auto &&,auto &&) {
-            if (auto sheet=element.get()) {
-                auto pos=sheet.Translation();
-                place(pos.x,pos.y);
-            }
-        };
-        node.SizeChanged(constrain);
-        if (auto root=host.get()) {
-            auto token=root.SizeChanged(constrain);
-            dialog.Closed([host,token](auto &&,auto &&) { if (auto root=host.get()) root.SizeChanged(token); });
-        }
-    });
-}
 static void revealSheetGlass(C::ContentDialog const &prompt,C::Grid const &root,M::SolidColorBrush const &glass) {
     prompt.Opened([root,glass](C::ContentDialog const &dialog,auto &&) {
         auto visual=X::Hosting::ElementCompositionPreview::GetElementVisual(root);
@@ -1968,8 +1969,6 @@ static void revealSheetGlass(C::ContentDialog const &prompt,C::Grid const &root,
                 auto c=visual.Compositor();
                 Microsoft::UI::Composition::CompositionPath path(make<SheetMask>(size[0],size[1],size[2],size[3]));
                 auto clip=c.CreateGeometricClip(c.CreatePathGeometry(path));
-                auto pos=node.Translation();
-                clip.Offset({pos.x,pos.y});
                 visual.Clip(clip);
                 glass.Opacity(.68);
             } catch (hresult_error const &) {
@@ -2005,7 +2004,7 @@ static void controlSurfaces(UiColor bg,UiColor fg,UiColor accent,bool dark,Apply
     apply(L"FlyoutPresenterBackground",popup);
 }
 
-static C::ContentDialog appPrompt(C::Grid root,UiColor bg,UiColor fg,UiColor accent,const wchar_t *title,const wchar_t *action,C::ContentDialogButton defaultButton,double minWidth=304.) {
+static C::ContentDialog appPrompt(C::Grid root,UiColor bg,UiColor fg,UiColor accent,const wchar_t *title,const wchar_t *action,C::ContentDialogButton defaultButton) {
     C::ContentDialog prompt;
     prompt.XamlRoot(root.XamlRoot());
     prompt.RequestedTheme(root.ActualTheme());
@@ -2018,8 +2017,8 @@ static C::ContentDialog appPrompt(C::Grid root,UiColor bg,UiColor fg,UiColor acc
     prompt.BorderThickness({0,0,0,0});
     auto resources=prompt.Resources();
     auto set=[&](const wchar_t *key,auto value) { resources.Insert(box_value(hstring(key)),box_value(value)); };
-    set(L"ContentDialogMinWidth",minWidth);
-    set(L"ContentDialogMaxWidth",std::max(360.,minWidth));
+    set(L"ContentDialogMinWidth",304.);
+    set(L"ContentDialogMaxWidth",360.);
     set(L"ContentDialogMinHeight",0.);
     set(L"ContentDialogPadding",X::Thickness{20,12,20,12});
     set(L"ContentDialogTitleMargin",X::Thickness{0,2,0,10});
@@ -2078,6 +2077,7 @@ static C::ContentDialog appPrompt(C::Grid root,UiColor bg,UiColor fg,UiColor acc
 }
 class FileBrowserSurface final : public RemoteFileSurface {
     X::Window dialog;
+    WindowGlass glass;
     HWND hwnd;
     C::Grid root,caption,header;
     UiColor fileBackground{};
@@ -2440,7 +2440,7 @@ public:
         ink.Color(fg);secondary.Color(contrast?fg:mix(fg,bg,.25));accent.Color(contrast?fg:schemeColor(cfg,dark,L"accent"));
         fileBackground=bg;
         auto panel=mix(bg,fg,dark?.065:.04);
-        dialogMaterial(dialog,root,bg,dark,contrast);
+        dialogMaterial(dialog,root,bg,dark,contrast,nullptr,&glass);
         if (dialog.SystemBackdrop()) panel.A=dark?88:110;
         sheet.Background(M::SolidColorBrush(panel));
         auto resources=path.Resources();
@@ -2474,6 +2474,7 @@ std::unique_ptr<RemoteFileSurface> makeRemoteFileSurface(HWND owner,const Remote
 bool runSshPrompt(const wchar_t *host,const wchar_t *prompt,bool confirm,bool loginPassword,HANDLE parent,
                   std::function<bool(std::wstring_view)> answer) {
     X::Window dialog;
+    WindowGlass glass;
     auto native=dialog.AppWindow();
     HWND hwnd=Microsoft::UI::GetWindowFromWindowId(native.Id());
     dialog.Title(confirm?L"xst · 主机认证确认":L"xst · SSH 身份验证");
@@ -2504,7 +2505,7 @@ bool runSshPrompt(const wchar_t *host,const wchar_t *prompt,bool confirm,bool lo
         bool night=current.at(L"appearance")==L"dark";
         bool contrast=Windows::UI::ViewManagement::AccessibilitySettings().HighContrast();
         auto bg=schemeColor(current,night,L"background"),fg=schemeColor(current,night,L"foreground");
-        dialogMaterial(dialog,root,bg,night,contrast);
+        dialogMaterial(dialog,root,bg,night,contrast,nullptr,&glass);
         auto fill=mix(bg,fg,night?.065:.04);
         if(dialog.SystemBackdrop()) fill.A=night?105:135;
         panel.Color(fill);
@@ -2594,6 +2595,26 @@ bool runSshPrompt(const wchar_t *host,const wchar_t *prompt,bool confirm,bool lo
     return sent;
 }
 
+static fire_and_forget probeTerminalProxy(std::string payload, weak_ref<C::Button> button,
+                                        weak_ref<C::TextBlock> status, std::shared_ptr<unsigned> revision) {
+    auto ui=Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
+    auto request=*revision;
+    co_await resume_background();
+    auto elapsed=testProxyTunnel(payload);
+    SecureZeroMemory(payload.data(),payload.size());
+    try {
+        ui.TryEnqueue([button,status,revision,request,elapsed] {
+            auto test=button.get();
+            auto result=status.get();
+            if (!test || !result) return;
+            test.IsEnabled(true);
+            if (*revision!=request) return;
+            result.Text(elapsed ? L"连接成功，"+std::to_wstring(*elapsed)+L" ms" :
+                std::wstring(L"连接失败，请检查代理地址、认证信息及目标可达性。"));
+        });
+    } catch (const hresult_error &) { /* The owning UI thread has exited. */ }
+}
+
 class GlassSettings final : public SettingsView {
     // XAML and UI Automation can retain controls after their host HWND closes.
     std::shared_ptr<int> lifetime = std::make_shared<int>(0);
@@ -2604,22 +2625,39 @@ class GlassSettings final : public SettingsView {
     }
     HWND window;
     C::ContentDialog confirmation{nullptr};
+    HWND hostDialog{};
     HWND gripWindow{};
     C::ColumnDefinition navColumn{nullptr};
+    C::Grid layout;
+    C::Border sidebarSurface{nullptr};
+    C::ListView navigation{nullptr};
+    C::ComboBox compactSections{nullptr};
+    C::ScrollViewer viewport{nullptr};
+    bool compact=false;
     double preferredSidebar=164., dragStartWidth=0.;
     LONG dragStartX=0;
     void positionGrip() {
-        if (!gripWindow || !navColumn) return;
+        if (!navColumn) return;
+        if (compact) {
+            navColumn.Width({0,X::GridUnitType::Pixel});
+            if (gripWindow) {
+                if (GetCapture()==gripWindow) ReleaseCapture();
+                ShowWindow(gripWindow,SW_HIDE);
+            }
+            return;
+        }
         RECT client{};GetClientRect(window,&client);
         int dpi=GetDpiForWindow(window);
         double maxWidth=std::clamp(client.right*96./dpi-310.,144.,300.);
         double width=std::clamp(preferredSidebar,144.,maxWidth);
         navColumn.Width({width,X::GridUnitType::Pixel});
+        if (!gripWindow) return;
         int x=int(std::lround(width*dpi/96.));
         int half=MulDiv(8,dpi,96),top=MulDiv(34,dpi,96);
         POINT origin{x-half,top};
         ClientToScreen(window,&origin);
-        SetWindowPos(gripWindow,HWND_TOP,origin.x,origin.y,half*2,std::max<LONG>(0,client.bottom-top),SWP_NOACTIVATE);
+        int bottom=IsZoomed(window)?0:MulDiv(4,dpi,96);
+        SetWindowPos(gripWindow,HWND_TOP,origin.x,origin.y,half*2,std::max<LONG>(0,client.bottom-top-bottom),SWP_NOACTIVATE|SWP_SHOWWINDOW);
     }
     static LRESULT CALLBACK gripProc(HWND grip,UINT msg,WPARAM wp,LPARAM lp) {
         auto self=reinterpret_cast<GlassSettings*>(GetWindowLongPtrW(grip,GWLP_USERDATA));
@@ -2628,7 +2666,7 @@ class GlassSettings final : public SettingsView {
             SetWindowLongPtrW(grip,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));
         }
         if(self) switch(msg) {
-        case WM_NCHITTEST: return self->confirmation ? HTTRANSPARENT : HTCLIENT;
+        case WM_NCHITTEST: return self->confirmation || self->hostDialog ? HTTRANSPARENT : HTCLIENT;
         case WM_PAINT: ValidateRect(grip,nullptr);return 0;
         case WM_ERASEBKGND: return TRUE;
         case WM_SETCURSOR: SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));return TRUE;
@@ -2662,7 +2700,7 @@ class GlassSettings final : public SettingsView {
             0,0,0,0,window,nullptr,wc.hInstance,this);
         if(gripWindow) {
             SetLayeredWindowAttributes(gripWindow,0,1,LWA_ALPHA);
-            positionGrip(); ShowWindow(gripWindow,SW_SHOWNA);
+            positionGrip();
         }
     }
 
@@ -2682,7 +2720,8 @@ class GlassSettings final : public SettingsView {
     C::ToggleSwitch traySwitch{nullptr};
     C::TextBlock error, heading;
     C::TextBlock fontSample{nullptr};
-    static constexpr const wchar_t *sections[] = {L"外观", L"配色", L"终端", L"快捷键", L"远程主机", L"关于"};
+    static constexpr const wchar_t *sections[] = {L"外观", L"配色", L"终端", L"快捷键", L"远程主机", L"网络代理", L"关于"};
+    static constexpr int aboutSection=int(std::size(sections))-1;
     struct SettingLocation {
         int section;
         std::wstring title, location, terms, target;
@@ -2735,13 +2774,17 @@ class GlassSettings final : public SettingsView {
             }
         }
         bool clear=glassEnabled();
-        if (!clear) glass.reset();
-        if (clearWindowSurface(window,clear) && clear) {
-            glass.attach(window);
-            bg.A=dark?184:200;
+        bool composed=false;
+        // The rename dialog has a native caption. Extending the client glass over
+        // that caption would leave its white icons directly over the desktop.
+        if ((rename || clearWindowSurface(window,clear)) && clear) {
+            auto tint=bg;
+            tint.A=dark?184:200;
+            composed=glass.setTint(window,tint);
         }
+        if (!composed) glass.reset();
         if (highContrast) material(root,dark);
-        else root.Background(M::SolidColorBrush(bg));
+        else root.Background(M::SolidColorBrush(composed ? UiColor{} : bg));
     }
     void commit() {
         if (rename) return;
@@ -2806,10 +2849,15 @@ class GlassSettings final : public SettingsView {
         container.Children().Append(r);
         return r;
     }
-    void put(C::Grid r, X::FrameworkElement control) {
+    void put(C::Grid r, X::FrameworkElement control, X::FrameworkElement detail=nullptr) {
         C::Grid::SetColumn(control, 1);
         r.Children().Append(control);
-        for (int i = 0; i < 2; ++i) {
+        if (detail) {
+            C::Grid::SetColumn(detail, 1);
+            C::Grid::SetRow(detail, 1);
+            r.Children().Append(detail);
+        }
+        for (int i = 0; i < (detail ? 3 : 2); ++i) {
             C::RowDefinition line;
             line.Height({1, X::GridUnitType::Auto});
             r.RowDefinitions().Append(line);
@@ -2818,10 +2866,12 @@ class GlassSettings final : public SettingsView {
             auto grid = sender.template as<C::Grid>();
             bool narrow = args.NewSize().Width < 420;
             C::Grid::SetColumnSpan(grid.Children().GetAt(0).template as<X::FrameworkElement>(),narrow?2:1);
-            auto input = grid.Children().GetAt(1).template as<X::FrameworkElement>();
-            C::Grid::SetRow(input, narrow ? 1 : 0);
-            C::Grid::SetColumn(input, narrow ? 0 : 1);
-            C::Grid::SetColumnSpan(input, narrow ? 2 : 1);
+            for (int i=1; i<int(grid.Children().Size()); ++i) {
+                auto input = grid.Children().GetAt(i).template as<X::FrameworkElement>();
+                C::Grid::SetRow(input, narrow ? i : i-1);
+                C::Grid::SetColumn(input, narrow ? 0 : 1);
+                C::Grid::SetColumnSpan(input, narrow ? 2 : 1);
+            }
             grid.RowSpacing(narrow ? 4 : 0);
         });
     }
@@ -3086,16 +3136,23 @@ class GlassSettings final : public SettingsView {
     }
     void imagePicker(const wchar_t *label) {
         auto r = row(label);
-        C::StackPanel panel;
-        panel.Spacing(4);
         C::StackPanel buttons;
         buttons.Orientation(C::Orientation::Horizontal);
         C::Button choose, clear;
         choose.Content(box_value(L"选择图片…"));
         clear.Content(box_value(L"移除"));
-        auto file = text(std::filesystem::path(draft[L"image"]).filename().c_str(), 12);
+        settingsButton(choose);
+        settingsButton(clear);
+        auto file = text(L"", 12);
+        file.Margin({0,4,0,0});
         file.TextTrimming(X::TextTrimming::CharacterEllipsis);
-        choose.Click(whileOpen([this, file](auto &&, auto &&) {
+        auto updateFile=[this,file] {
+            auto &path=draft.at(L"image");
+            file.Text(std::filesystem::path(path).filename().wstring());
+            file.Visibility(path.empty()?X::Visibility::Collapsed:X::Visibility::Visible);
+        };
+        updateFile();
+        choose.Click(whileOpen([this, updateFile](auto &&, auto &&) {
             wchar_t path[32768]{};
             OPENFILENAMEW f{sizeof f};
             f.hwndOwner = window;
@@ -3105,21 +3162,19 @@ class GlassSettings final : public SettingsView {
             f.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
             if (GetOpenFileNameW(&f)) {
                 draft[L"image"] = path;
-                file.Text(std::filesystem::path(path).filename().wstring());
+                updateFile();
                 commit();
             }
         }));
-        clear.Click(whileOpen([this, file](auto &&, auto &&) {
+        clear.Click(whileOpen([this, updateFile](auto &&, auto &&) {
             draft[L"image"].clear();
-            file.Text(L"");
+            updateFile();
             commit();
         }));
         buttons.Spacing(6);
         buttons.Children().Append(choose);
         buttons.Children().Append(clear);
-        panel.Children().Append(buttons);
-        panel.Children().Append(file);
-        put(r, panel);
+        put(r, buttons, file);
     }
     void input(const wchar_t *label, std::wstring key) {
         auto r = row(label);
@@ -3223,6 +3278,83 @@ class GlassSettings final : public SettingsView {
         }));
         C::ToolTipService::SetToolTip(button,box_value(L"录入时按 Esc 取消，按 Delete 清除"));
         put(row(label),button);
+    }
+    void settingsButton(C::Button const &button,bool primary=false) {
+        if (Windows::UI::ViewManagement::AccessibilitySettings().HighContrast()) return;
+        auto bg=schemeColor(persisted,dark,L"background"),fg=schemeColor(persisted,dark,L"foreground"),
+             accent=schemeColor(persisted,dark,L"accent");
+        auto brush=[](UiColor color) { return M::SolidColorBrush(color); };
+        if (primary)
+            panelButton(button,brush(dialogButtonInk(accent)),brush(accent),brush(mix(accent,fg,.12)),
+                        brush(mix(accent,bg,.18)),brush(mix(accent,fg,.32)));
+        else
+            panelButton(button,brush(fg),brush(mix(bg,fg,.14)),brush(mix(bg,fg,.20)),
+                        brush(mix(bg,accent,.42)),brush(mix(bg,accent,.34)));
+    }
+    void configurationFile() {
+        namespace fs=std::filesystem;
+        auto file=settingsPath();
+        std::error_code ec;
+        if (!file.empty() && file.is_relative()) file=fs::absolute(file,ec);
+        if (file.empty() || ec) {
+            fields.Children().Append(text(L"无法获取配置文件路径。",14));
+            return;
+        }
+        auto path=text(file.c_str(),13);
+        path.FontFamily(M::FontFamily(L"Consolas"));
+        path.TextWrapping(X::TextWrapping::Wrap);
+        path.IsTextSelectionEnabled(true);
+        C::ToolTipService::SetToolTip(path,box_value(hstring(file.c_str())));
+        X::Automation::AutomationProperties::SetAutomationId(path,L"SettingsFilePath");
+        fields.Children().Append(path);
+
+        C::StackPanel buttons;
+        buttons.Spacing(8);
+        buttons.Orientation(C::Orientation::Horizontal);
+        buttons.SizeChanged([](auto const &sender,auto const &args) {
+            sender.template as<C::StackPanel>().Orientation(args.NewSize().Width<280 ?
+                C::Orientation::Vertical : C::Orientation::Horizontal);
+        });
+        auto action=[&](const wchar_t *label,const wchar_t *glyph) {
+            C::Button button;
+            C::StackPanel line;
+            line.Orientation(C::Orientation::Horizontal);
+            line.Spacing(8);
+            C::FontIcon icon;
+            icon.Glyph(glyph);
+            icon.FontSize(16);
+            line.Children().Append(icon);
+            line.Children().Append(text(label,14));
+            button.Content(line);
+            X::Automation::AutomationProperties::SetName(button,label);
+            settingsButton(button);
+            buttons.Children().Append(button);
+            visibleSettings.emplace(label,button);
+            return button;
+        };
+        auto open=action(L"打开配置文件",L"\uE8A5");
+        auto folder=action(L"打开所在目录",L"\uE8B7");
+        fields.Children().Append(buttons);
+        open.Click(whileOpen([this,file](auto &&,auto &&) {
+            std::error_code ec;
+            // Never replace a file written by another instance between the check and creation.
+            if (!fs::exists(file,ec) && !ec) saveSettings(persisted,false);
+            if (!fs::is_regular_file(file,ec) ||
+                INT_PTR(ShellExecuteW(window,L"open",file.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)
+                showAppError(window,L"配置文件",L"无法打开配置文件，请检查目录权限和 .json 文件的默认应用。");
+        }));
+        folder.Click(whileOpen([this,file](auto &&,auto &&) {
+            if (auto item=ILCreateFromPathW(file.c_str())) {
+                auto result=SHOpenFolderAndSelectItems(item,0,nullptr,0);
+                CoTaskMemFree(item);
+                if (SUCCEEDED(result)) return;
+            }
+            auto directory=file.parent_path();
+            std::error_code ec;
+            fs::create_directories(directory,ec);
+            if (ec || INT_PTR(ShellExecuteW(window,L"open",directory.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)
+                showAppError(window,L"配置文件",L"无法打开配置文件所在目录，请检查目录权限。");
+        }));
     }
     void shellPicker(const wchar_t *label) {
         using Preset = std::pair<std::wstring,std::wstring>;
@@ -3475,11 +3607,26 @@ class GlassSettings final : public SettingsView {
             put(r, strip);
         }
     }
-    void hostForm(std::optional<RemoteHost> original) {
-        if (confirmation) return;
-        auto prompt=appPrompt(root,schemeColor(persisted,dark,L"background"),schemeColor(persisted,dark,L"foreground"),
-                              schemeColor(persisted,dark,L"accent"),original ? L"编辑远程主机" : L"添加远程主机",
-                              L"保存主机",C::ContentDialogButton::Primary,464.);
+    void hostForm(std::optional<RemoteHost> original,C::Button invokingButton) try {
+        if (confirmation || activateAppPanel(window)) return;
+        const auto title=original ? L"编辑远程主机" : L"添加远程主机";
+        PanelWindow panel(window,title,true);
+        auto hwnd=panel.hwnd;
+        auto dialog=panel.dialog;
+        auto surface=panel.root;
+        C::Grid content;
+        C::RowDefinition header,body,footer;
+        header.Height({48,X::GridUnitType::Pixel});
+        footer.Height({1,X::GridUnitType::Auto});
+        content.RowDefinitions().Append(header);
+        content.RowDefinitions().Append(body);
+        content.RowDefinitions().Append(footer);
+        auto caption=text(title,20);
+        caption.Margin({20,0,44,0});
+        caption.VerticalAlignment(X::VerticalAlignment::Center);
+        caption.IsHitTestVisible(false);
+        content.Children().Append(caption);
+        surface.Children().Append(content);
         C::StackPanel form;
         form.Spacing(6);
         auto row=[&](const wchar_t *label) {
@@ -3578,7 +3725,7 @@ class GlassSettings final : public SettingsView {
         X::Automation::AutomationProperties::SetName(key,L"私钥路径");
         C::Button browse;
         browse.Content(box_value(L"选择文件"));
-        browse.Click(whileOpen([this,key](auto &&,auto &&) { if (auto file = choosePrivateKey(window)) key.Text(*file); }));
+        browse.Click([hwnd,key](auto &&,auto &&) { if (auto file = choosePrivateKey(hwnd)) key.Text(*file); });
         picker.Children().Append(key);
         C::Grid::SetColumn(browse,1);
         picker.Children().Append(browse);
@@ -3611,23 +3758,79 @@ class GlassSettings final : public SettingsView {
         for (auto field : {nameBox,groupBox,address,user,port,key,endpoint,proxyUser})
             field.TextChanging([message](auto &&,auto &&) { message.Visibility(X::Visibility::Collapsed); });
         form.Children().Append(message);
-        // Keep the centered sheet clear of the extended caption on short windows.
         C::ScrollViewer scroll;
-        // Reserve a separate lane for the overlay scrollbar outside the fields.
-        scroll.Margin({0,0,-14,0});
+        scroll.Margin({20,0,6,0});
         form.Margin({0,0,14,0});
         scroll.Content(form);
-        auto fit=[scroll](double height) {
-            constexpr double dialogChrome=116, caption=36;
-            scroll.MaxHeight(std::max(96.,height-dialogChrome-2*caption));
+        C::Grid::SetRow(scroll,1);
+        content.Children().Append(scroll);
+        C::Grid buttons;
+        buttons.Margin({20,12,20,16});
+        buttons.ColumnSpacing(8);
+        buttons.ColumnDefinitions().Append(C::ColumnDefinition());
+        buttons.ColumnDefinitions().Append(C::ColumnDefinition());
+        C::Button submit,cancel;
+        submit.Content(box_value(L"保存主机"));
+        cancel.Content(box_value(L"取消"));
+        M::SolidColorBrush ink,primaryInk,neutral,hover,pressed,focus,primary,primaryHover,primaryPressed,primaryFocus;
+        panelButton(submit,primaryInk,primary,primaryHover,primaryPressed,primaryFocus);
+        panelButton(cancel,ink,neutral,hover,pressed,focus);
+        for (auto button:{submit,cancel}) {
+            button.HorizontalAlignment(X::HorizontalAlignment::Stretch);
+            buttons.Children().Append(button);
+        }
+        C::Grid::SetColumn(cancel,1);
+        C::Grid::SetRow(buttons,2);
+        content.Children().Append(buttons);
+        auto close=panel.closeButton(ink,hover,pressed,focus);
+        close.Margin({0,10,10,0});
+        auto apply=[dialog,surface,glass=panel.glass,ink,primaryInk,neutral,hover,pressed,focus,
+                    primary,primaryHover,primaryPressed,primaryFocus](const Values &values) {
+            bool night=values.at(L"appearance")==L"dark";
+            bool contrast=Windows::UI::ViewManagement::AccessibilitySettings().HighContrast();
+            using Role=Windows::UI::ViewManagement::UIColorType;
+            Windows::UI::ViewManagement::UISettings sys;
+            auto bg=contrast?sys.GetColorValue(Role::Background):schemeColor(values,night,L"background");
+            auto fg=contrast?sys.GetColorValue(Role::Foreground):schemeColor(values,night,L"foreground");
+            auto accent=contrast?sys.GetColorValue(Role::Accent):schemeColor(values,night,L"accent");
+            dialogMaterial(dialog,surface,bg,night,contrast,glass);
+            ink.Color(fg);
+            primaryInk.Color(contrast?fg:dialogButtonInk(accent));
+            primary.Color(accent);
+            primaryHover.Color(mix(accent,fg,.12));
+            primaryPressed.Color(mix(accent,bg,.18));
+            primaryFocus.Color(mix(accent,fg,.32));
+            neutral.Color(mix(bg,fg,.14));
+            hover.Color(mix(bg,fg,.20));
+            pressed.Color(mix(bg,accent,.42));
+            focus.Color(mix(bg,accent,.34));
+            if (!contrast) {
+                auto color=[surface](const wchar_t *key,UiColor value) {
+                    surface.Resources().Insert(box_value(hstring(key)),M::SolidColorBrush(value));
+                };
+                controlSurfaces(bg,fg,accent,night,color);
+                color(L"TextFillColorPrimaryBrush",fg);
+                color(L"TextFillColorSecondaryBrush",mix(fg,bg,.24));
+                for (auto key:{L"TextControlBorderBrush",L"TextControlBorderBrushFocused",L"TextControlBorderBrushPointerOver",
+                               L"ComboBoxBorderBrush",L"ComboBoxBorderBrushPointerOver",L"ComboBoxBorderBrushFocused",
+                               L"ComboBoxBorderBrushPressed",L"ButtonBorderBrush",L"ButtonBorderBrushPointerOver",L"ButtonBorderBrushPressed"})
+                    color(key,UiColor{});
+            }
         };
-        fit(root.ActualHeight());
-        auto token=root.SizeChanged([fit](auto &&,auto const &args) { fit(args.NewSize().Height); });
-        prompt.Closed([hostRoot=root,token](auto &&,auto &&) { hostRoot.SizeChanged(token); });
-        prompt.Content(scroll);
-        draggableHostSheet(prompt,root);
-        prompt.Opened([nameBox](auto &&,auto &&) { nameBox.Focus(X::FocusState::Keyboard); });
-        prompt.PrimaryButtonClick(whileOpen([original,nameBox,groupBox,address,user,port,key,method,password,message,protocol,endpoint,proxyUser,proxyPassword](auto &&,auto const &args) {
+        apply(persisted);
+        panel.place(window,492,476,48);
+
+        struct EditState {
+            bool composing=false,closing=false;
+            std::wstring saved;
+        };
+        auto state=std::make_shared<EditState>();
+        auto dismiss=[hwnd,state] {
+            if (!std::exchange(state->closing,true)) PostMessageW(hwnd,WM_CLOSE,0,0);
+        };
+        dialog.AppWindow().Closing([state](auto &&,auto &&){state->closing=true;});
+        auto accept=whileOpen([this,hwnd,state,dismiss,original,nameBox,groupBox,address,user,port,key,method,password,message,protocol,endpoint,proxyUser,proxyPassword] {
+            if (hostDialog!=hwnd || state->closing) return;
             std::wstring number(port.Text());
             unsigned long n = wcstoul(number.c_str(),nullptr,10);
             std::wstring problem;
@@ -3676,20 +3879,74 @@ class GlassSettings final : public SettingsView {
                     }
                 }
             }
-            if (problem.empty()) return;
-            args.Cancel(true);
+            if (problem.empty()) {
+                state->saved=nameBox.Text();
+                dismiss();
+                return;
+            }
             message.Text(problem);
             message.Visibility(X::Visibility::Visible);
             message.StartBringIntoView();
+        });
+        submit.Click([accept](auto &&,auto &&) { accept(); });
+        for (auto button:{cancel,close}) button.Click([dismiss](auto &&,auto &&) { dismiss(); });
+        for (auto field:{nameBox,groupBox,address,user,port,key,endpoint,proxyUser}) {
+            field.TextCompositionStarted([state](auto &&,auto &&){state->composing=true;});
+            field.TextCompositionEnded([state](auto &&,auto &&){state->composing=false;});
+        }
+        surface.KeyDown([state,dismiss,accept,method,protocol](auto &&,X::Input::KeyRoutedEventArgs const &args) {
+            using Key=Windows::System::VirtualKey;
+            if (args.Handled() || state->composing || method.IsDropDownOpen() || protocol.IsDropDownOpen()) return;
+            if (args.Key()==Key::Escape) dismiss();
+            else if (args.Key()==Key::Enter) {
+                auto source=args.OriginalSource();
+                if (!source.try_as<C::TextBox>() && !source.try_as<C::PasswordBox>()) return;
+                accept();
+            } else return;
+            args.Handled(true);
+        });
+
+        // Block only the settings content. Keep the frame live for moving and resizing.
+        C::Border shade;
+        shade.Background(M::SolidColorBrush(UiColor{modalShadeAlpha,GetRValue(modalShade),GetGValue(modalShade),GetBValue(modalShade)}));
+        auto child=Microsoft::UI::GetWindowFromWindowId(island.SiteBridge().WindowId());
+        dialog.Closed(whileOpen([this,child,state,invokingButton,password,proxyPassword](auto &&,auto &&) {
+            if (!panels.erase(window)) return;
+            state->closing=true;
+            hostDialog=nullptr;
+            password.Password(L"");
+            proxyPassword.Password(L"");
+            root.Children().RemoveAtEnd();
+            EnableWindow(child,TRUE);
+            SetActiveWindow(window);
+            if (state->saved.empty()) invokingButton.Focus(X::FocusState::Programmatic);
+            else {
+                page(4);
+                if (auto it=visibleSettings.find(L"host:"+state->saved); it!=visibleSettings.end()) {
+                    it->second.as<C::Control>().Focus(X::FocusState::Programmatic);
+                    it->second.StartBringIntoView();
+                }
+            }
         }));
-        showPrompt(prompt,[this] { page(4); });
+        dialog.Activate();
+        if (dialog.SystemBackdrop()) clearWindowSurface(hwnd,true);
+        nameBox.DispatcherQueue().TryEnqueue(Microsoft::UI::Dispatching::DispatcherQueuePriority::Low,
+            [nameBox,hwnd] { if (IsWindow(hwnd)) nameBox.Focus(X::FocusState::Keyboard); });
+        revealAfterLayout(hwnd,panel.frame);
+        panels.emplace(window,AppPanel{dialog,std::move(apply),false});
+        root.Children().Append(shade);
+        hostDialog=hwnd;
+        EnableWindow(child,FALSE);
+    } catch (const hresult_error &failure) {
+        closeAppPanel(window);
+        error.Text(failure.message());
     }
     void hostList() {
         C::StackPanel list;
         list.Spacing(8);
         C::Button add;
         add.Content(box_value(L"添加主机"));
-        add.Click(whileOpen([this](auto &&, auto &&) { hostForm(std::nullopt); }));
+        add.Click(whileOpen([this](auto const &sender, auto &&) { hostForm(std::nullopt,sender.template as<C::Button>()); }));
         list.Children().Append(add);
         std::wstring problem;
         auto hosts=remoteHosts(problem);
@@ -3758,7 +4015,7 @@ class GlassSettings final : public SettingsView {
                 C::MenuFlyout flyout;
                 C::MenuFlyoutItem edit,remove;
                 edit.Text(L"编辑"); remove.Text(L"删除");
-                edit.Click(whileOpen([this,host](auto &&,auto &&) { hostForm(host); }));
+                edit.Click(whileOpen([this,host,button=make_weak(more)](auto &&,auto &&) { if (auto b=button.get()) hostForm(host,b); }));
                 remove.Click(whileOpen([this,host](auto &&,auto &&) { confirm(L"删除主机配置",L"从主机列表移除“"+host.name+L"”？",L"移除",[this,host] {
                         auto problem=updateRemoteHost(&host,nullptr);
                         if (problem.empty()) page(4); else error.Text(problem);
@@ -3776,6 +4033,137 @@ class GlassSettings final : public SettingsView {
         }
         if (!problem.empty()) list.Children().Append(text(problem.c_str(), 13));
         fields.Children().Append(list);
+    }
+    void proxySettings() {
+        const auto &current=persisted.at(L"terminal-proxy");
+        auto separator=current.find(L"://");
+        auto selector=[&](const wchar_t *label,std::initializer_list<const wchar_t *> choices,int selected) {
+            C::ComboBox box;
+            capsuleInput(box);
+            box.HorizontalAlignment(X::HorizontalAlignment::Stretch);
+            X::Automation::AutomationProperties::SetName(box,label);
+            for (auto choice:choices) box.Items().Append(box_value(hstring(choice)));
+            box.SelectedIndex(selected);
+            auto line=row(label);
+            put(line,box);
+            return std::pair{box,line};
+        };
+        auto mode=selector(L"代理模式",{L"系统代理",L"直连",L"自定义"},current.empty()?0:current==L"off"?1:2).first;
+        auto [protocol,protocolRow]=selector(L"代理协议",{L"HTTP",L"HTTPS",L"SOCKS5"},
+            current.starts_with(L"https://")?1:current.starts_with(L"socks5://")?2:0);
+        C::TextBox address,user;
+        C::PasswordBox password;
+        capsuleInput(address);
+        capsuleInput(user);
+        capsuleInput(password);
+        X::Automation::AutomationProperties::SetName(address,L"代理地址和端口");
+        X::Automation::AutomationProperties::SetName(user,L"代理账号");
+        X::Automation::AutomationProperties::SetName(password,L"代理密码");
+        address.PlaceholderText(L"127.0.0.1:7890");
+        if (separator!=current.npos) address.Text(current.substr(separator+3));
+        user.Text(persisted.at(L"terminal-proxy-user"));
+        user.PlaceholderText(L"可选");
+        password.PlaceholderText(user.Text().empty()?L"可选":L"留空保留已存密码");
+        auto addressRow=row(L"地址和端口"),userRow=row(L"账号"),passwordRow=row(L"密码");
+        put(addressRow,address);
+        put(userRow,user);
+        put(passwordRow,password);
+        auto hint=text(L"",13);
+        hint.TextWrapping(X::TextWrapping::Wrap);
+        hint.Opacity(.78);
+        fields.Children().Append(hint);
+        C::StackPanel actionsRow;
+        actionsRow.Orientation(C::Orientation::Horizontal);
+        actionsRow.HorizontalAlignment(X::HorizontalAlignment::Right);
+        actionsRow.Spacing(8);
+        C::Button test,apply;
+        test.Content(box_value(L"测试连接"));
+        apply.Content(box_value(L"保存代理"));
+        settingsButton(test);
+        settingsButton(apply,true);
+        actionsRow.Children().Append(test);
+        actionsRow.Children().Append(apply);
+        fields.Children().Append(actionsRow);
+        auto result=text(L"",13);
+        result.TextWrapping(X::TextWrapping::Wrap);
+        X::Automation::AutomationProperties::SetLiveSetting(result,X::Automation::Peers::AutomationLiveSetting::Polite);
+        fields.Children().Append(result);
+        auto revision=std::make_shared<unsigned>(0);
+        auto reset=[revision,result](auto &&,auto &&) { ++*revision;result.Text(L""); };
+        auto show=[protocolRow,addressRow,userRow,passwordRow,hint,button=make_weak(test)](int index) {
+            auto visibility=index==2?X::Visibility::Visible:X::Visibility::Collapsed;
+            for (auto r:{protocolRow,addressRow,userRow,passwordRow}) r.Visibility(visibility);
+            if (auto test=button.get()) test.Visibility(visibility);
+            hint.Text(index==0 ? L"新终端优先使用系统静态代理，未配置时沿用启动环境。不解析 PAC 脚本。" :
+                      index==1 ? L"新终端会清除代理环境变量。命令自身的代理设置仍然有效。" :
+                      L"仅对新终端中支持代理环境变量的命令生效。测试目标为 github.com:443。"
+                      L"\n密码存入 Windows 凭据管理器，子进程可通过环境变量读取。");
+        };
+        show(mode.SelectedIndex());
+        mode.SelectionChanged([show,reset](auto const &sender,auto &&args) {
+            show(sender.template as<C::ComboBox>().SelectedIndex());
+            reset(sender,args);
+        });
+        auto edited=[password,reset](auto const &sender,auto &&args) {
+            password.Password(L"");
+            password.PlaceholderText(L"可选");
+            reset(sender,args);
+        };
+        protocol.SelectionChanged(edited);
+        address.TextChanging(edited);
+        user.TextChanging(edited);
+        password.PasswordChanged(reset);
+        auto perform=whileOpen([this,mode,protocol,address,user,password,result,revision](C::Button probe) {
+            ++*revision;
+            bool manual=mode.SelectedIndex()==2;
+            std::wstring endpoint=mode.SelectedIndex()==1?L"off":L"";
+            if (manual) {
+                const wchar_t *schemes[]={L"http://",L"https://",L"socks5://"};
+                std::wstring value(address.Text());
+                value.erase(0,value.find_first_not_of(L" \t"));
+                value.erase(value.find_last_not_of(L" \t")+1);
+                int i=protocol.SelectedIndex();
+                if (i>=0 && i<int(std::size(schemes))) endpoint=schemes[i]+value;
+                if (endpoint.empty() || !validTerminalProxy(endpoint)) {
+                    result.Text(L"请输入有效的地址和端口，例如 127.0.0.1:7890 或 [::1]:7890。");
+                    address.Focus(X::FocusState::Programmatic);
+                    result.StartBringIntoView();
+                    return;
+                }
+            }
+            std::wstring account=manual?std::wstring(user.Text()):L"";
+            std::wstring secret=manual?std::wstring(password.Password()):L"";
+            std::wstring problem;
+            if (probe) {
+                std::wstring resolved;
+                problem=terminalProxyPassword(persisted,endpoint,account,secret,resolved);
+                if (problem.empty()) {
+                    auto payload=utf8(endpoint)+'\0'+utf8(account)+'\0'+utf8(resolved);
+                    probe.IsEnabled(false);
+                    result.Text(L"正在测试连接…");
+                    probeTerminalProxy(std::move(payload),make_weak(probe),make_weak(result),revision);
+                }
+                session_environment::wipe(resolved);
+            } else {
+                problem=saveTerminalProxy(persisted,endpoint,account,secret,[this](const Values &changes) {
+                    auto failure=save(changes,L"");
+                    if (failure.empty())
+                        for (const auto &item:changes) draft[item.first]=persisted[item.first]=item.second;
+                    return failure;
+                });
+                if (problem.empty()) {
+                    if (!manual) {user.Text(L"");address.Text(L"");}
+                    password.Password(L"");
+                    password.PlaceholderText(account.empty()?L"可选":L"留空保留已存密码");
+                    result.Text(L"已保存，对新开的本地终端生效。");
+                }
+            }
+            session_environment::wipe(secret);
+            if (!problem.empty()) result.Text(problem);
+            result.StartBringIntoView();
+        });
+        test.Click([perform](auto const &sender,auto &&){perform(sender.template as<C::Button>());});
+        apply.Click([perform](auto &&,auto &&){perform(C::Button{nullptr});});
     }
     template<class F> void eachSetting(int section, F add) {
         if (section == 0) {
@@ -3812,6 +4200,7 @@ class GlassSettings final : public SettingsView {
                 choices(label, L"completion", {L"静音提醒", L"提醒并播放声音", L"关闭"}, {L"silent", L"sound", L"off"});
             });
             add(L"会话", L"启动命令", [&](auto label) { shellPicker(label); });
+            add(L"配置文件", L"打开所在目录", [&](auto) { configurationFile(); });
         } else if (section == 3) {
             auto shortcuts = [&](const wchar_t *group, std::initializer_list<Action> ids) {
                 for (auto id : ids)
@@ -3829,6 +4218,8 @@ class GlassSettings final : public SettingsView {
                 shortcuts(L"跳转到标签页", {static_cast<Action>(id)});
         } else if (section == 4) {
             add(L"远程主机", L"SSH 主机连接", [&](auto) { hostList(); });
+        } else if (section == 5) {
+            add(L"网络代理", L"代理模式", [&](auto) { proxySettings(); });
         }
     }
     void page(int i) {
@@ -3862,7 +4253,8 @@ class GlassSettings final : public SettingsView {
         }
         if (i == 0) {
             auto preview = contentCard(sectionFill);
-            auto sample = text(L"❯ xst    Aa 0123    中文", 18);
+            auto sample = text(L"❯ xst  Aa 0123  中文", 18);
+            sample.TextWrapping(X::TextWrapping::Wrap);
             fontSample = sample;
             sample.FontFamily(M::FontFamily(draft[L"font"]));
             sample.FontSize(std::clamp(_wtof(draft[L"size"].c_str()), 6., 72.) * 96. / 72.);
@@ -3879,7 +4271,7 @@ class GlassSettings final : public SettingsView {
             build(label);
             visibleSettings.emplace(label, fields.Children().GetAt(first));
         });
-        if (i == 5) {
+        if (i == aboutSection) {
             group(L"xst");
             C::Grid summary;
             C::ColumnDefinition logoColumn, detailsColumn;
@@ -3960,7 +4352,7 @@ class GlassSettings final : public SettingsView {
         std::vector<SettingLocation> index;
         // Index setting keys and common names as well as the labels shown in the form.
         const auto defaults=options();
-        for (int section=0;section<5;++section) {
+        for (int section=0;section<aboutSection;++section) {
             eachSetting(section,[&](const wchar_t *group,const wchar_t *label,auto) {
                 std::wstring title(label), location=sections[section];
                 if(location!=group) location+=L" · "+std::wstring(group);
@@ -3970,9 +4362,14 @@ class GlassSettings final : public SettingsView {
                         terms+=L" "+opt.key;
                 if(title==L"等宽字体") terms+=L" font 字体";
                 if(title==L"启动命令") terms+=L" shell PowerShell CMD 默认终端";
+                if(title==L"打开所在目录") {
+                    terms+=L" config.json 配置文件路径 配置目录 文件夹 config folder";
+                    index.push_back({section,L"打开配置文件",location,L"终端 打开配置文件 编辑配置文件",L"打开配置文件"});
+                }
                 if(title==L"背景不透明度") terms+=L" opacity 窗口透明度 窗口不透明度";
                 if(title==L"主题") terms+=L" appearance 深色 浅色";
                 if(title==L"SSH 主机连接") terms+=L" SFTP 添加主机 密码 私钥";
+                if(title==L"代理模式") terms+=L" 系统代理 直连 自定义 proxy HTTP HTTPS SOCKS5 终端 代理地址 端口 代理账号 代理密码 测试连接";
                 index.push_back({section,title,location,terms,title});
             });
             if(section<4) {
@@ -3980,8 +4377,8 @@ class GlassSettings final : public SettingsView {
                 index.push_back({section,title,sections[section],title+L" 重置 默认设置 reset",L"reset"});
             }
         }
-        index.push_back({5,L"检查更新",L"关于",L"关于 版本 检查更新 version update",L"检查更新"});
-        index.push_back({5,L"项目仓库",L"关于",L"关于 项目仓库 GitHub repository",L"项目仓库"});
+        index.push_back({aboutSection,L"检查更新",L"关于",L"关于 版本 检查更新 version update",L"检查更新"});
+        index.push_back({aboutSection,L"项目仓库",L"关于",L"关于 项目仓库 GitHub repository",L"项目仓库"});
         auto search=settingsQuery;
         search.PlaceholderText(L"搜索设置");
         search.MinHeight(36);
@@ -3995,6 +4392,7 @@ class GlassSettings final : public SettingsView {
         shortcut.Modifiers(Windows::System::VirtualKeyModifiers::Control);
         shortcut.Invoked([search](auto &&,auto const &args) {
             search.Focus(X::FocusState::Keyboard);
+            search.StartBringIntoView();
             search.SelectAll();
             args.Handled(true);
         });
@@ -4069,7 +4467,8 @@ class GlassSettings final : public SettingsView {
             auto key=args.Key();
             if(key==Key::Escape) {
                 settingsQuery.Text(L"");
-                if(auto item=navigation.ContainerFromIndex(navigation.SelectedIndex()).template try_as<C::Control>())
+                if (compact) compactSections.Focus(X::FocusState::Keyboard);
+                else if(auto item=navigation.ContainerFromIndex(navigation.SelectedIndex()).template try_as<C::Control>())
                     item.Focus(X::FocusState::Keyboard);
             } else if(key==Key::Enter) openHit(resultsList.SelectedIndex());
             else if((key==Key::Up || key==Key::Down) && !matches.empty()) {
@@ -4090,7 +4489,28 @@ class GlassSettings final : public SettingsView {
         magnifier.IsHitTestVisible(false);
         X::Automation::AutomationProperties::SetAccessibilityView(magnifier,X::Automation::Peers::AccessibilityView::Raw);
         searchField.Children().Append(magnifier);
-        sidebar.Children().Append(searchField);
+        C::Grid controls;
+        controls.ColumnDefinitions().Append(C::ColumnDefinition());
+        C::ColumnDefinition category;
+        category.Width({1,X::GridUnitType::Auto});
+        controls.ColumnDefinitions().Append(category);
+        controls.Children().Append(searchField);
+        compactSections=C::ComboBox();
+        capsuleInput(compactSections);
+        compactSections.Width(114);
+        compactSections.MinHeight(36);
+        compactSections.Margin({8,0,0,0});
+        compactSections.Visibility(X::Visibility::Collapsed);
+        X::Automation::AutomationProperties::SetName(compactSections,L"设置分类");
+        for (auto title:sections) compactSections.Items().Append(box_value(hstring(title)));
+        compactSections.SelectedIndex(navigation.SelectedIndex());
+        compactSections.SelectionChanged(whileOpen([this](auto const &sender,auto &&) {
+            int i=sender.template as<C::ComboBox>().SelectedIndex();
+            if (i>=0 && i!=this->navigation.SelectedIndex()) this->navigation.SelectedIndex(i);
+        }));
+        C::Grid::SetColumn(compactSections,1);
+        controls.Children().Append(compactSections);
+        sidebar.Children().Append(controls);
 
     }
 
@@ -4149,7 +4569,6 @@ class GlassSettings final : public SettingsView {
                 root.Resources().Insert(box_value(hstring(key)), clear);
             }
         }
-        C::Grid layout;
         layout.Padding(ren ? X::Thickness{12,12,24,8} : X::Thickness{0,0,16,0});
         layout.RowSpacing(4);
         layout.ColumnSpacing(16);
@@ -4162,7 +4581,8 @@ class GlassSettings final : public SettingsView {
         layout.RowDefinitions().Append(content);
         layout.RowDefinitions().Append(footer);
         if (!ren) {
-            C::ListView list;
+            navigation=C::ListView();
+            auto list=navigation;
             // Each outline uses the same 20-DIP canvas and rounded stroke.
             static constexpr const wchar_t *icons[] = {
                 L"M10 6 A4 4 0 1 1 9.99 6 Z M10 1.5 V3 M10 17 V18.5 M1.5 10 H3 M17 10 H18.5 M4 4 L5 5 M15 15 L16 16 M16 4 L15 5 M5 15 L4 16",
@@ -4170,9 +4590,11 @@ class GlassSettings final : public SettingsView {
                 L"M4 3.5 H16 Q18 3.5 18 5.5 V14.5 Q18 16.5 16 16.5 H4 Q2 16.5 2 14.5 V5.5 Q2 3.5 4 3.5 Z M5.5 7 L8.5 10 L5.5 13 M10.5 13 H14.5",
                 L"M3.5 4.3 H16.5 Q18.5 4.3 18.5 6.3 V13.7 Q18.5 15.7 16.5 15.7 H3.5 Q1.5 15.7 1.5 13.7 V6.3 Q1.5 4.3 3.5 4.3 Z M5 8 H5.3 M8.3 8 H8.6 M11.6 8 H11.9 M15 8 H15.3 M6 12 H14",
                 L"M4 3 H16 Q17.5 3 17.5 4.5 V7 Q17.5 8.5 16 8.5 H4 Q2.5 8.5 2.5 7 V4.5 Q2.5 3 4 3 Z M4 11.5 H16 Q17.5 11.5 17.5 13 V15.5 Q17.5 17 16 17 H4 Q2.5 17 2.5 15.5 V13 Q2.5 11.5 4 11.5 Z M5.5 5.8 H6 M5.5 14.2 H6",
+                L"M10 2 A8 8 0 1 1 9.99 2 Z M2 10 H18 M10 2 C5 6 5 14 10 18 C15 14 15 6 10 2 Z",
                 L"M10 2 A8 8 0 1 1 9.99 2 Z M10 9 V14 M10 6 V6.3"
             };
-            for (int i = 0; i < 6; i++) {
+            static_assert(std::size(icons)==std::size(sections));
+            for (int i = 0; i < int(std::size(sections)); i++) {
                 C::StackPanel line;
                 line.Spacing(8);
                 line.Orientation(C::Orientation::Horizontal);
@@ -4213,6 +4635,7 @@ class GlassSettings final : public SettingsView {
             list.SelectionChanged(whileOpen([this](auto const &l, auto &&) {
                 int i = l.template as<C::ListView>().SelectedIndex();
                 if (i >= 0) {
+                    compactSections.SelectedIndex(i);
                     settingsQuery.Text(L"");
                     page(i);
                     revealContent(groups,std::chrono::milliseconds(150));
@@ -4227,7 +4650,7 @@ class GlassSettings final : public SettingsView {
             sidebar.Children().Append(list);
             C::ScrollViewer navScroll;
             navScroll.Content(sidebar);
-            C::Border sidebarSurface;
+            sidebarSurface=C::Border();
             sidebarSurface.Padding({12,12,8,8});
             sidebarSurface.Child(navScroll);
             C::Grid::SetRowSpan(sidebarSurface,2);
@@ -4283,26 +4706,54 @@ class GlassSettings final : public SettingsView {
         C::Grid::SetRow(bottom, 1);
         C::Grid::SetColumnSpan(bottom, 2);
         layout.Children().Append(bottom);
-        root.Children().Append(layout);
+        if (ren) root.Children().Append(layout);
+        else {
+            // Even below the space needed by a single control, the window follows
+            // the OS size limits. Scroll the compact layout instead of clipping it.
+            viewport=C::ScrollViewer();
+            viewport.Content(layout);
+            root.Children().Append(viewport);
+        }
         island.Content(root);
         island.SiteBridge().Show();
         if(!ren) createGrip();
     }
     void resize(int width, int height) override {
         island.SiteBridge().MoveAndResize({0,0,width,height});
-        positionGrip();
-        if (!rename) {
-            const UINT dpi=GetDpiForWindow(window);
-            const double caption=settingsTitleBar ? std::ceil(settingsTitleBar.Height()*96.0/dpi) : 0.0;
-            const double top=settingsTitleBar ? std::max(32.0,caption)+8.0 : 14.0;
-            // Reserve space outside the viewport: both scrolling content and scrollbar stay below the caption.
-            settingsScroll.Margin({0,top,0,0});
-            resultsArea.Margin({0,top,0,8});
+        if (rename) return;
+        const UINT dpi=GetDpiForWindow(window);
+        const double w=width*96./dpi, h=height*96./dpi;
+        const double caption=settingsTitleBar ? std::ceil(settingsTitleBar.Height()*96.0/dpi) : 0.0;
+        const double top=settingsTitleBar ? std::max(32.0,caption)+8.0 : 14.0;
+        if (compact != (w<454)) {
+            compact=w<454;
+            auto side=compact?X::Visibility::Collapsed:X::Visibility::Visible;
+            brand.Visibility(side);
+            navigation.Visibility(side);
+            compactSections.Visibility(compact?X::Visibility::Visible:X::Visibility::Collapsed);
+            C::Grid::SetColumnSpan(sidebarSurface,compact?2:1);
+            sidebarSurface.VerticalAlignment(compact?X::VerticalAlignment::Top:X::VerticalAlignment::Stretch);
         }
-        if (settingsTitleBar && width > settingsTitleBar.RightInset()) {
-            Windows::Graphics::RectInt32 drag{0,0,width-settingsTitleBar.RightInset(),MulDiv(32,GetDpiForWindow(window),96)};
-            settingsTitleBar.SetDragRectangles({drag});
-
+        positionGrip();
+        // Keep the caption outside the scrollable area even in very short windows.
+        const double inset=h<180 ? top : 0.;
+        viewport.Margin({0,inset,0,0});
+        sidebarSurface.Margin({0,compact?top-inset:0.,0,0});
+        sidebarSurface.Padding(compact?X::Thickness{16,0,0,0}:X::Thickness{12,12,8,8});
+        layout.Width(std::max(300.,w));
+        layout.Height(std::max(180.,h)-inset);
+        viewport.HorizontalScrollMode(w<300?C::ScrollMode::Enabled:C::ScrollMode::Disabled);
+        viewport.HorizontalScrollBarVisibility(w<300?C::ScrollBarVisibility::Auto:C::ScrollBarVisibility::Disabled);
+        viewport.VerticalScrollMode(h<180?C::ScrollMode::Enabled:C::ScrollMode::Disabled);
+        viewport.VerticalScrollBarVisibility(h<180?C::ScrollBarVisibility::Auto:C::ScrollBarVisibility::Disabled);
+        const double bodyTop=top-inset+(compact?48.:0.);
+        settingsScroll.Margin({0,bodyTop,0,0});
+        resultsArea.Margin({0,bodyTop,0,8});
+        if (settingsTitleBar) {
+            int end=width-settingsTitleBar.RightInset();
+            if (end>0) settingsTitleBar.SetDragRectangles({{0,0,end,MulDiv(32,dpi,96)}});
+            else settingsTitleBar.SetDragRectangles({});
+            if (captionRegions.input) settingsBorders(window,captionRegions.input);
         }
     }
     void setAppIcon(const std::wstring &value) override {
@@ -4329,7 +4780,12 @@ class GlassSettings final : public SettingsView {
         settingsMaterial();
     }
     void reveal() override {
-        if (settingsTitleBar) borderlessFrame(window,island,captionRegions);
+        if (settingsTitleBar) {
+            borderlessFrame(window,island,captionRegions,true);
+            RECT client{};
+            GetClientRect(window,&client);
+            resize(client.right,client.bottom);
+        }
         revealAfterLayout(window,root);
     }
     void confirm(const wchar_t *title,const std::wstring &question,const wchar_t *action,std::function<void()> accepted) override {

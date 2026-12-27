@@ -16,14 +16,17 @@ class Session {
     bool closing = false, eof = false;
     std::thread reader, writer;
 
-    void readLoop() {
+    void readLoop(HWND window) {
         char bytes[32768];
         DWORD n;
         while (ReadFile(output, bytes, sizeof bytes, &n, nullptr) && n) {
             std::unique_lock lock(mutex);
             changed.wait(lock, [&] { return closing || incoming.size() < 262144; });
-            if (!closing)
+            if (!closing) {
+                const bool wake = incoming.empty();
                 incoming.append(bytes, n);
+                if (wake && window) PostMessageW(window, OutputReady, 0, 0);
+            }
         }
         std::lock_guard lock(mutex);
         eof = true;
@@ -49,9 +52,11 @@ class Session {
     }
 
   public:
+    static constexpr UINT OutputReady = WM_APP + 2;
     Session() = default;
     Session(const Session &) = delete;
-    HRESULT start(std::wstring command, COORD size, const wchar_t *directory = nullptr, const wchar_t *executable = nullptr, wchar_t *environment = nullptr) {
+    HRESULT start(std::wstring command, COORD size, const wchar_t *directory = nullptr, const wchar_t *executable = nullptr,
+                  wchar_t *environment = nullptr, HWND window = nullptr) {
         HANDLE readInput{}, writeOutput{};
         if (!CreatePipe(&readInput, &input, nullptr, 0))
             return HRESULT_FROM_WIN32(GetLastError());
@@ -65,7 +70,27 @@ class Session {
         CloseHandle(writeOutput);
         if (FAILED(hr))
             return hr;
-        reader = std::thread(&Session::readLoop, this);
+        reader = std::thread(&Session::readLoop, this, window);
+        job = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits))
+            return HRESULT_FROM_WIN32(GetLastError());
+        hr = launch(command, directory, executable, environment, &process);
+        if (SUCCEEDED(hr))
+            writer = std::thread(&Session::writeLoop, this);
+        return hr;
+    }
+    // Run the short-lived repair in the same pseudoconsole and job. Attaching
+    // the GUI process would change control handlers for every terminal window.
+    void repairPrompt(const wchar_t *executable, std::wstring command, wchar_t *environment) {
+        if (FAILED(launch(command, nullptr, executable, environment, nullptr)))
+            OutputDebugStringW(L"xst: could not launch SSH resize helper\n");
+    }
+  private:
+    HRESULT launch(std::wstring &command, const wchar_t *directory, const wchar_t *executable,
+                   wchar_t *environment, HANDLE *primary) {
+        HRESULT hr = S_OK;
         SIZE_T length{};
         InitializeProcThreadAttributeList(nullptr, 1, 0, &length);
         std::vector<BYTE> storage(length);
@@ -84,21 +109,16 @@ class Session {
         DeleteProcThreadAttributeList(startup.lpAttributeList);
         if (FAILED(hr))
             return hr;
-        process = child.hProcess;
-        job = CreateJobObjectW(nullptr, nullptr);
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!job ||
-            !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits) ||
-            !AssignProcessToJobObject(job, process) || ResumeThread(child.hThread) == DWORD(-1)) {
+        if (!AssignProcessToJobObject(job, child.hProcess) || ResumeThread(child.hThread) == DWORD(-1)) {
             hr = HRESULT_FROM_WIN32(GetLastError());
-            TerminateProcess(process, 1);
+            TerminateProcess(child.hProcess, 1);
         }
         CloseHandle(child.hThread);
-        if (SUCCEEDED(hr))
-            writer = std::thread(&Session::writeLoop, this);
+        if (primary && SUCCEEDED(hr)) *primary = child.hProcess;
+        else CloseHandle(child.hProcess);
         return hr;
     }
+  public:
     void send(const char *bytes, size_t length) {
         std::lock_guard lock(mutex);
         outgoing.append(bytes, length);

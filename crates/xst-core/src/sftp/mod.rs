@@ -457,16 +457,19 @@ fn stage_download(
     result
 }
 
-struct Response {
-    kind: u8,
-    body: Vec<u8>,
-}
+struct Response(Vec<u8>);
 impl Response {
+    fn id(&self) -> u32 {
+        u32::from_be_bytes(self.0[1..5].try_into().unwrap())
+    }
+    fn kind(&self) -> u8 {
+        self.0[0]
+    }
     fn status(&self) -> io::Result<u32> {
-        if self.kind != STATUS {
+        if self.kind() != STATUS {
             return Err(invalid("Unexpected SFTP response"));
         }
-        let mut s = self.body.as_slice();
+        let mut s = &self.0[5..];
         let code = number(&mut s)?;
         if code <= 1 {
             return Ok(code);
@@ -483,8 +486,8 @@ impl Response {
         ))
     }
     fn expect(&self, kind: u8) -> io::Result<&[u8]> {
-        if self.kind == kind {
-            return Ok(&self.body);
+        if self.kind() == kind {
+            return Ok(&self.0[5..]);
         }
         self.status()?;
         Err(invalid("Unexpected SFTP response"))
@@ -498,13 +501,49 @@ impl Response {
     }
 }
 type ProgressCallback = extern "C" fn(*mut std::ffi::c_void, *const u8, usize, u64, u64);
+type Progress = Option<(ProgressCallback, *mut std::ffi::c_void)>;
 
-pub struct XSftp {
-    progress: Option<(ProgressCallback, *mut std::ffi::c_void)>,
-    transport: XSftpCancel,
-    input: ChildStdin,
+fn report(progress: Progress, path: &str, done: u64, total: Option<u64>) {
+    if let Some((callback, context)) = progress {
+        callback(
+            context,
+            path.as_ptr(),
+            path.len(),
+            done,
+            total.unwrap_or(u64::MAX),
+        );
+    }
+}
+
+fn write_packet(input: &mut ChildStdin, packet: &[u8]) -> io::Result<()> {
+    input.write_all(&(packet.len() as u32).to_be_bytes())?;
+    input.write_all(packet)?;
+    input.flush()
+}
+
+fn request_packet(sequence: &mut u32, kind: u8, args: &[&[u8]], tail: &[u8]) -> Vec<u8> {
+    *sequence = sequence.wrapping_add(1);
+    let mut p =
+        Vec::with_capacity(5 + args.iter().map(|s| 4 + s.len()).sum::<usize>() + tail.len());
+    p.push(kind);
+    p.extend(sequence.to_be_bytes());
+    for arg in args {
+        string(&mut p, arg);
+    }
+    p.extend(tail);
+    p
+}
+
+struct Reader {
     output: ChildStdout,
     diagnostics: Receiver<Vec<u8>>,
+}
+
+pub struct XSftp {
+    progress: Progress,
+    transport: XSftpCancel,
+    input: ChildStdin,
+    reader: Reader,
     sequence: u32,
     endpoint: String,
     retry_root: Option<PathBuf>,
@@ -515,18 +554,6 @@ impl Drop for XSftp {
     }
 }
 impl XSftp {
-    fn report(&self, path: &str, done: u64, total: Option<u64>) {
-        if let Some((callback, context)) = self.progress {
-            callback(
-                context,
-                path.as_ptr(),
-                path.len(),
-                done,
-                total.unwrap_or(u64::MAX),
-            );
-        }
-    }
-
     fn open(
         host: &str,
         port: u16,
@@ -576,8 +603,10 @@ impl XSftp {
         let mut client = Self {
             transport: token,
             input,
-            output,
-            diagnostics,
+            reader: Reader {
+                output,
+                diagnostics,
+            },
             sequence: 0,
             endpoint: String::new(),
             progress: None,
@@ -596,18 +625,15 @@ impl XSftp {
                 return Err(Error::last_os_error());
             }
         }
-        client.write_packet(&[1, 0, 0, 0, 3])?;
-        let version = client.read_packet()?;
+        write_packet(&mut client.input, &[1, 0, 0, 0, 3])?;
+        let version = client.reader.read_packet()?;
         if !version.starts_with(&[2, 0, 0, 0, 3]) {
             return Err(invalid("SFTP v3 subsystem unavailable"));
         }
         Ok(client)
     }
-    fn write_packet(&mut self, packet: &[u8]) -> io::Result<()> {
-        self.input.write_all(&(packet.len() as u32).to_be_bytes())?;
-        self.input.write_all(packet)?;
-        self.input.flush()
-    }
+}
+impl Reader {
     fn read_packet(&mut self) -> io::Result<Vec<u8>> {
         let mut len = [0; 4];
         if let Err(e) = self.output.read_exact(&mut len) {
@@ -628,23 +654,17 @@ impl XSftp {
         self.output.read_exact(&mut packet)?;
         Ok(packet)
     }
+}
+impl XSftp {
     fn request(&mut self, kind: u8, args: &[&[u8]], tail: &[u8]) -> io::Result<Response> {
-        self.sequence = self.sequence.wrapping_add(1);
-        let mut p = vec![kind];
-        p.extend(self.sequence.to_be_bytes());
-        for arg in args {
-            string(&mut p, arg);
-        }
-        p.extend(tail);
-        self.write_packet(&p)?;
-        let mut reply = self.read_packet()?;
-        if reply[1..5] != self.sequence.to_be_bytes() {
+        let p = request_packet(&mut self.sequence, kind, args, tail);
+        write_packet(&mut self.input, &p)?;
+        let reply = Response(self.reader.read_packet()?);
+        if reply.id() != self.sequence {
+            self.transport.cancel();
             return Err(invalid("Mismatched SFTP response ID"));
         }
-        Ok(Response {
-            kind: reply[0],
-            body: reply.split_off(5),
-        })
+        Ok(reply)
     }
     fn realpath(&mut self, path: &str) -> io::Result<String> {
         let r = self.request(REALPATH, &[path.as_bytes()], &[])?;
@@ -679,7 +699,7 @@ impl XSftp {
             let mut listing_bytes = 0;
             loop {
                 let r = c.request(READDIR, &[h], &[])?;
-                if r.kind == STATUS && r.status()? == 1 {
+                if r.kind() == STATUS && r.status()? == 1 {
                     break;
                 }
                 let mut s = r.expect(NAME)?;
@@ -757,7 +777,7 @@ impl XSftp {
             return Err(invalid("Cannot transfer a Windows reparse point"));
         }
         if meta.is_dir() && !meta.is_symlink() {
-            self.report(&local.to_string_lossy(), 0, None);
+            report(self.progress, &local.to_string_lossy(), 0, None);
             self.request(MKDIR, &[remote.as_bytes()], &mode_attrs(0o700))?
                 .ok()?;
             created.push((remote.to_owned(), true));
@@ -819,7 +839,7 @@ impl XSftp {
         let attr = self.stat(remote)?;
         match attr.kind {
             DIR => {
-                self.report(remote, 0, None);
+                report(self.progress, remote, 0, None);
                 private_directory(local)?;
                 created.push((local.to_owned(), true));
                 for (name, _) in self.list(remote)? {
@@ -945,15 +965,130 @@ mod tests {
     }
 
     fn peer(root: &Path, cutoff: usize) -> XSftp {
+        peer_mode(root, cutoff, "")
+    }
+
+    fn peer_mode(root: &Path, cutoff: usize, mode: &str) -> XSftp {
         let mut cmd = Command::new(if cfg!(windows) { "python" } else { "python3" });
         cmd.current_dir(root)
             .arg("-I")
             .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/sftp_peer.py"))
-            .arg(cutoff.to_string());
+            .arg(cutoff.to_string())
+            .arg(mode);
         let mut client = XSftp::start_with_token(cmd, XSftpCancel::default()).unwrap();
         client.endpoint = root.to_string_lossy().into_owned();
         client.retry_root = Some(root.join("config"));
         client
+    }
+
+    #[test]
+    fn pipeline_orders_replies_fills_short_reads_and_retries_from_first_gap() {
+        for mode in ["reverse", "hole"] {
+            for upload in [true, false] {
+                let root = TestDir::new();
+                let local = root.0.join("local");
+                let remote = root.0.join("remote");
+                let (source, target) = if upload {
+                    (&local, &remote)
+                } else {
+                    (&remote, &local)
+                };
+                let data = (0..CHUNK * 17 + 37)
+                    .map(|i| (i % 251) as u8)
+                    .collect::<Vec<_>>();
+                fs::write(source, &data).unwrap();
+                let mut client = peer_mode(&root.0, usize::MAX, mode);
+                let transfer = |client: &mut XSftp| {
+                    if upload {
+                        client.upload(&local, "remote")
+                    } else {
+                        client.download("remote", &local)
+                    }
+                };
+                if mode == "hole" {
+                    assert_eq!(
+                        transfer(&mut client).unwrap_err().kind(),
+                        ErrorKind::PermissionDenied
+                    );
+                    assert!(!target.exists());
+                    // The remaining responses (including later successful writes)
+                    // must not interfere with CLOSE or the next command.
+                    if upload {
+                        let dir = fs::read_dir(&root.0)
+                            .unwrap()
+                            .flatten()
+                            .find(|e| e.file_name().to_string_lossy().starts_with(".xst-upload-"))
+                            .unwrap();
+                        let name = format!("{}/payload", dir.file_name().to_string_lossy());
+                        assert!(client.stat(&name).unwrap().size > 2 * CHUNK as u64);
+                    } else {
+                        assert_eq!(client.stat("remote").unwrap().size, data.len() as u64);
+                    }
+                    let log = root.0.join("offsets");
+                    fs::write(&log, "").unwrap();
+                    transfer(&mut client).unwrap();
+                    let op = if upload { WRITE } else { READ };
+                    assert_eq!(
+                        fs::read_to_string(log).unwrap().lines().next().unwrap(),
+                        format!("{op} {CHUNK}")
+                    );
+                } else {
+                    transfer(&mut client).unwrap();
+                }
+                assert_eq!(fs::read(target).unwrap(), data);
+            }
+        }
+    }
+
+    #[test]
+    fn pipeline_rejects_wrong_ids_and_changed_download_lengths() {
+        for mode in ["wrong-id", "grow", "shrink"] {
+            let root = TestDir::new();
+            let local = root.0.join("local");
+            fs::write(root.0.join("remote"), vec![42; CHUNK * 8 + 17]).unwrap();
+            let mut client = peer_mode(&root.0, usize::MAX, mode);
+            assert_eq!(
+                client.download("remote", &local).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert!(!local.exists());
+            if mode == "wrong-id" {
+                assert!(client.stat("remote").is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_a_stalled_pipeline_unblocks_both_pipes() {
+        for upload in [true, false] {
+            let root = TestDir::new();
+            let local = root.0.join("local");
+            let remote = root.0.join("remote");
+            fs::write(if upload { &local } else { &remote }, vec![7; CHUNK * 16]).unwrap();
+            let mut client = peer_mode(&root.0, usize::MAX, "stall");
+            let token = client.transport.clone();
+            let log = root.0.join("offsets");
+            let cancel = std::thread::spawn(move || {
+                for _ in 0..500 {
+                    if log.exists() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                token.cancel();
+                assert!(log.exists());
+            });
+            let result = if upload {
+                client.upload(&local, "remote")
+            } else {
+                client.download("remote", &local)
+            };
+            cancel.join().unwrap();
+            assert!(result.is_err());
+            let target = if upload { remote } else { local };
+            assert!(!target.exists());
+            assert!(!root.0.join("timeout").exists());
+        }
     }
 
     #[test]

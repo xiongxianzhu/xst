@@ -57,6 +57,28 @@ impl Hits {
         self.len += 1;
         self.last = start;
     }
+    // Keep the encoded prefix in place. Only the final retained group needs
+    // decoding to recover the write offset and the base for the next delta.
+    pub fn retain_before(&mut self, cut: u64) {
+        let keep = self.partition(cut, false);
+        if keep == self.len {
+            return;
+        }
+        self.len = keep;
+        self.groups.truncate(keep.div_ceil(GROUP));
+        let Some(first) = self.groups.last() else {
+            self.bytes.clear();
+            self.last = 0;
+            return;
+        };
+        let mut rest = &self.bytes[first.offset..];
+        self.last = first.start;
+        for _ in 0..=(keep - 1) % GROUP {
+            self.last += read_number(&mut rest);
+            read_number(&mut rest);
+        }
+        self.bytes.truncate(self.bytes.len() - rest.len());
+    }
     fn group(&self, n: usize) -> impl Iterator<Item = (u64, u64)> + '_ {
         let first = &self.groups[n];
         let mut pos = first.start;
@@ -101,6 +123,32 @@ impl Hits {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn truncation_preserves_delta_encoding_when_appending_again() {
+        // Exercise cuts on either side of checkpoints and inside repeated positions.
+        for repeats in [1, 3, 70] {
+            for cut in 0..=200 {
+                let mut hits = Hits::default();
+                let mut expected = Hits::default();
+                for i in 0..192 {
+                    let start = (i / repeats) * 1024;
+                    let hit = (start, start + 256);
+                    hits.push(hit);
+                    if start < cut * 1024 {
+                        expected.push(hit);
+                    }
+                }
+                hits.retain_before(cut * 1024);
+                assert_eq!(hits, expected);
+                for n in 0..70 {
+                    let start = cut * 1024 + n;
+                    hits.push((start, start + 1));
+                    expected.push((start, start + 1));
+                }
+                assert_eq!(hits, expected);
+            }
+        }
+    }
     #[test]
     fn compressed_positions_agree_with_a_flat_index() {
         let expected: Vec<_> = (0..900u64)

@@ -1,7 +1,7 @@
 //! Directory and web links use terminal cell positions, not UTF-8 byte offsets.
 use super::Grid;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{CStr, CString, c_char},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -12,9 +12,48 @@ pub(super) struct Links {
     spans: Vec<(usize, usize, CString, bool)>,
     hover: Option<usize>,
     cache: HashMap<PathBuf, bool>,
+    skip_listing: bool,
     refreshed: Option<Instant>,
     cwd: Option<PathBuf>,
 }
+
+// A listing can rule out a new, simple name, never prove that it is a directory.
+// Keep following links and checking case sensitivity through the filesystem.
+fn simple_name(word: &str) -> bool {
+    if word == "~"
+        || !word.is_ascii()
+        || word.contains(['/', '\\', ':'])
+        || word.ends_with(['.', ' '])
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        // read_dir does not report DOS aliases, including manually assigned names.
+        let (stem, ext) = word.split_once('.').unwrap_or((word, ""));
+        if stem.len() <= 8 && ext.len() <= 3 {
+            return false;
+        }
+    }
+    true
+}
+
+fn short_listing(base: &Path) -> Option<HashSet<String>> {
+    let mut names = HashSet::new();
+    for (n, entry) in std::fs::read_dir(base).ok()?.enumerate() {
+        if n >= 256 {
+            return None;
+        }
+        let name = entry.ok()?.file_name().into_string().ok()?;
+        // Unicode normalization and case folding depend on the volume.
+        if !name.is_ascii() {
+            return None;
+        }
+        names.insert(name.to_ascii_lowercase());
+    }
+    Some(names)
+}
+
 impl Links {
     fn span(&self, pos: usize) -> Option<&(usize, usize, CString, bool)> {
         self.spans
@@ -108,9 +147,16 @@ impl Grid {
             return;
         }
         let mut links = std::mem::take(&mut self.links);
-        if expired {
+        // Bound the rolling cache between refreshes, never evict partway
+        // through a large viewport and force a second scan of the same words.
+        if expired || links.cache.len() > self.cols * self.rows.len() {
             links.cache.clear();
+        }
+        if expired {
             links.refreshed = Some(Instant::now());
+        }
+        if expired || links.cwd.as_deref() != cwd {
+            links.skip_listing = false;
         }
         links.cwd = cwd.map(Path::to_owned);
         let mut spans = Vec::new();
@@ -223,6 +269,27 @@ impl Grid {
                     input_start = None;
                 }
             }
+            // Only batch misses for the current directory, and only within one
+            // refresh. A new name on the next frame must see newly created paths.
+            let mut misses = 0;
+            let mut listing = None;
+            let mut is_directory = |path: &Path, base: &Path, word: &str| {
+                *links.cache.entry(path.to_owned()).or_insert_with(|| {
+                    if !links.skip_listing && Some(base) == cwd && simple_name(word) {
+                        misses += 1;
+                        if misses == 16 {
+                            listing = short_listing(base);
+                            links.skip_listing = listing.is_none();
+                        }
+                        if let Some(names) = &listing
+                            && !names.contains(&word.to_ascii_lowercase())
+                        {
+                            return false;
+                        }
+                    }
+                    path.is_dir()
+                })
+            };
             let mut finish = |word: &mut String, start: &mut Option<usize>, end| {
                 if let Some(left) = start.take()
                     && let Some(base) = {
@@ -237,10 +304,7 @@ impl Grid {
                         }
                     }
                     && let Some(path) = resolve(word, base)
-                    && *links
-                        .cache
-                        .entry(path.clone())
-                        .or_insert_with(|| path.is_dir())
+                    && is_directory(&path, base, word)
                     && let Some(text) = path.to_str()
                     && let Ok(target) = CString::new(text)
                 {
@@ -293,8 +357,13 @@ impl Grid {
                 spans.sort_unstable_by_key(|s| s.0);
             }
         }
-        if spans != links.spans {
+        // A link at the same viewport position after scrolling may now be
+        // attached to a different row. Its old raster must not be copied.
+        if spans != links.spans
+            || (!spans.is_empty() && self.painted_origin != self.top_line - self.offset as u64)
+        {
             self.dirty.fill(true);
+            self.first_edited = 0;
         }
         links.spans = spans;
         self.links = links;
@@ -365,6 +434,7 @@ extern "C" fn xst_directory_hover(g: &mut Grid, row: i32, col: i32) -> bool {
     if old == new {
         return false;
     }
+    g.first_edited = 0;
     for (a, b) in [old, new].into_iter().flatten() {
         let height = g.dirty.len();
         for row in g
@@ -382,6 +452,79 @@ extern "C" fn xst_directory_hover(g: &mut Grid, row: i32, col: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_filters_only_missing_names_and_expires_with_the_cache() {
+        let cwd = std::env::temp_dir().join(format!("xst-listing-{}", std::process::id()));
+        let folder = cwd.join("ExistingFolder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(cwd.join("ordinary-file"), []).unwrap();
+        let mut g = Grid::new(64, 12);
+        g.output_cwd = Some(cwd.as_path().into());
+        for n in 0..24 {
+            g.feed(format!("absent-{n:04} ").as_bytes());
+        }
+        g.feed(b"\r\nExistingFolder existingfolder ordinary-file");
+        g.refresh_links(Some(&cwd));
+        assert!(!g.links.skip_listing);
+        let expected = 1 + usize::from(cwd.join("existingfolder").is_dir());
+        assert_eq!(g.links.spans.len(), expected);
+        // A newly printed name gets a fresh lookup even within the cache TTL.
+        std::fs::create_dir(cwd.join("new-folder")).unwrap();
+        g.feed(b"\r\nnew-folder");
+        g.refresh_links(Some(&cwd));
+        assert_eq!(g.links.spans.len(), expected + 1);
+        std::fs::remove_dir(folder).unwrap();
+        std::fs::create_dir(cwd.join("absent-0020")).unwrap();
+        g.links.refreshed = None;
+        g.dirty.fill(false);
+        g.refresh_links(Some(&cwd));
+        assert_eq!(g.links.spans.len(), 2);
+        assert!(
+            g.links.spans[0]
+                .2
+                .to_str()
+                .unwrap()
+                .ends_with("absent-0020")
+        );
+        assert!(g.dirty.contains(&true));
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[test]
+    fn incomplete_listings_and_special_paths_require_a_direct_lookup() {
+        for name in ["~", "..", "./fold", "name-with-dot.", "文件夹"] {
+            assert!(!simple_name(name));
+        }
+        #[cfg(windows)]
+        for name in ["MANUAL", "PROGRA~1", "FOO~1.DIR", "C:\\local-folder"] {
+            assert!(!simple_name(name));
+        }
+        let cwd = std::env::temp_dir().join(format!("xst-list-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        assert!(short_listing(&cwd.join("missing")).is_none());
+        for i in 0..257 {
+            std::fs::write(cwd.join(i.to_string()), []).unwrap();
+        }
+        assert!(short_listing(&cwd).is_none());
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[test]
+    fn scrolling_does_not_reuse_a_row_with_stale_link_decoration() {
+        let mut g = Grid::new(30, 3);
+        g.feed(b"top\r\nhttps://example.org\r\nlast");
+        g.refresh_links(None);
+        g.begin_frame(3, false);
+        g.dirty.fill(false);
+        g.feed(b"\r\nmore");
+        g.refresh_links(None);
+        assert_eq!(g.begin_frame(3, true).count, 0);
+        assert!(g.dirty[0]);
+        assert!(xst_directory_hover(&mut g, 0, 1));
+        g.scroll(1);
+        assert_eq!(g.begin_frame(3, true).count, 0);
+    }
 
     #[test]
     fn web_links_in_local_and_remote_output() {

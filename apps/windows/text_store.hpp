@@ -19,6 +19,7 @@ class TextStore final : public ITextStoreACP, public ITfContextOwnerCompositionS
     bool range(LONG a, LONG b) const { return a >= 0 && a <= b && size_t(b) <= text.size(); }
 
   public:
+    static constexpr UINT Committed = WM_APP + 3;
     explicit TextStore(HWND w) : window(w) {}
     const std::wstring &marked() const { return text; }
     std::wstring take() {
@@ -94,6 +95,7 @@ class TextStore final : public ITextStoreACP, public ITfContextOwnerCompositionS
         lock = 0;
         if (!composing && !text.empty()) {
             TS_TEXTCHANGE change{0, LONG(text.size()), 0};
+            if (ready.empty()) PostMessageW(window, Committed, 0, 0);
             ready += text;
             text.clear();
             selection = {0, 0, {TS_AE_END, FALSE}};

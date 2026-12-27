@@ -824,8 +824,19 @@ class SideTool final : public ToolPanel {
         X::Automation::AutomationProperties::SetName(dock, free ? (left ? L"吸附到左侧" : L"吸附到右侧") : L"独立浮层");
         PostMessageW(host, ToolLayoutChanged, action, 0);
     }
+    void fitContent() {
+        if (!island) return;
+        auto bridge=island.SiteBridge();
+        RECT r{};
+        if (!bridge || !GetClientRect(window,&r) || r.right<=0 || r.bottom<=0) return;
+        bridge.MoveAndResize({0,0,r.right,r.bottom});
+        int radius=dip(host,32);
+        if (auto region=CreateRoundRectRgn(0,0,r.right+1,r.bottom+1,radius,radius))
+            if (!SetWindowRgn(window,region,TRUE)) DeleteObject(region);
+    }
     static LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref) {
         auto self = reinterpret_cast<SideTool *>(ref);
+        if (msg==WM_SIZE && self->floating && wp!=SIZE_MINIMIZED) self->fitContent();
         if (msg == WM_CLOSE) {
             PostMessageW(self->host, WM_COMMAND, 100 + self->action, 0);
             return 0;
@@ -960,6 +971,7 @@ class SideTool final : public ToolPanel {
             DestroyWindow(window);
     }
     bool detached() const override { return floating; }
+    bool resizingDock() const override { return resizing && !floating; }
     void detach() override { if(!floating) setFloating(true); }
     void reveal() override {
         if (floating)
@@ -985,12 +997,10 @@ class SideTool final : public ToolPanel {
         int w = std::max(1,std::min({dip(host,width),client-pad*2,maxWidth})), h = std::max(1,height-pad*2);
         if (!floating)
             SetWindowPos(window, HWND_TOP, left ? pad : client - w - pad, top + pad, w, h, SWP_NOACTIVATE);
-        RECT r;
-        GetClientRect(window, &r);
         root.RequestedTheme(night ? X::ElementTheme::Dark : X::ElementTheme::Light);
         bool contrast = Windows::UI::ViewManagement::AccessibilitySettings().HighContrast();
         bool effects = glassEnabled();
-        if (floating && effects) glass.attach(window);
+        if (floating && effects) effects=glass.attach(window);
         else glass.reset();
         auto tint=brush(night ? RGB(65,65,82) : RGB(236,238,248)).Color();
         highlight.Color(brush(contrast?GetSysColor(COLOR_WINDOWTEXT):night?RGB(203,166,247):RGB(111,61,180)).Color());
@@ -1005,15 +1015,9 @@ class SideTool final : public ToolPanel {
         if (refreshStyle)
             revealContent(root, std::chrono::milliseconds(150));
         transition = false;
-        auto bridge=island.SiteBridge();
-        if (!bridge) return 0;
-        bridge.MoveAndResize({0, 0, std::max(1L, r.right), std::max(1L, r.bottom)});
-        int radius = dip(host, 32);
-        if (auto region = CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, radius, radius))
-            if (!SetWindowRgn(window, region, TRUE))
-                DeleteObject(region);
+        fitContent();
         ShowWindow(window, SW_SHOWNOACTIVATE);
-        return !floating && client >= dip(host, 620) ? w + 2 * pad : 0;
+        return floating ? 0 : w + 2 * pad;
     }
     void track() override {
         if (pressedCode) {trackCode();return;}
@@ -1028,6 +1032,7 @@ class SideTool final : public ToolPanel {
                 setFloating(false);
             }
             title.Text(action == OtpCodes ? L"动态口令" : L"资源监控");
+            if (resizingDock()) PostMessageW(host, ToolLayoutChanged, action, 0);
             started = snap = resizing = dragging = false;
             return;
         }
@@ -1039,7 +1044,7 @@ class SideTool final : public ToolPanel {
                     resizeY<0?origin.bottom-floatingHeight:origin.top,floatingWidth,floatingHeight,SWP_NOACTIVATE|SWP_NOZORDER);
             } else width=std::clamp(MulDiv(origin.right-origin.left+resizeX*dx,96,GetDpiForWindow(host)),248,420);
             SetCursor(LoadCursorW(nullptr,resizeX && resizeY ? (resizeX==resizeY?IDC_SIZENWSE:IDC_SIZENESW):resizeX?IDC_SIZEWE:IDC_SIZENS));
-            PostMessageW(host,ToolLayoutChanged,action,0);
+            if (!floating) PostMessageW(host,ToolLayoutChanged,action,0);
             return;
         }
         SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));

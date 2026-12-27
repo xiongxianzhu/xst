@@ -1,6 +1,7 @@
 //! Retry records contain no hostnames, paths or credentials. Only a failed
 //! single-file operation can hand its random staging name to a later attempt.
 use super::*;
+use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Seek, SeekFrom};
 
@@ -107,19 +108,169 @@ fn complete(offset: u64, size: u64) -> io::Result<()> {
     Ok(())
 }
 
-impl XSftp {
-    fn block(&mut self, h: &[u8], offset: u64, limit: usize) -> io::Result<Vec<u8>> {
-        let mut tail = offset.to_be_bytes().to_vec();
-        tail.extend((limit as u32).to_be_bytes());
-        let r = self.request(READ, &[h], &tail)?;
-        if r.kind == STATUS && r.status()? == 1 {
-            return Ok(Vec::new());
+// One transport, bounded in both directions. Replies can arrive out of
+// order, but the local file and retry offset advance only through a
+// contiguous prefix of successful requests.
+const WINDOW: usize = 8;
+
+enum Transfer<'a> {
+    Download(&'a mut File),
+    Upload(&'a mut File),
+}
+
+struct Chunk {
+    id: u32,
+    len: usize,
+    response: Option<Response>,
+}
+
+fn receive(reader: &mut Reader, pending: &mut VecDeque<Chunk>) -> io::Result<(usize, Response)> {
+    loop {
+        if let Some(response) = pending[0].response.take() {
+            let first = pending.pop_front().unwrap();
+            return Ok((first.len, response));
         }
-        let data = bytes(&mut r.expect(DATA)?)?;
+        let response = Response(reader.read_packet()?);
+        let slot = pending
+            .iter_mut()
+            .find(|chunk| chunk.id == response.id() && chunk.response.is_none())
+            .ok_or_else(|| invalid("Unknown or duplicate SFTP response ID"))?;
+        slot.response = Some(response);
+    }
+}
+
+fn read_request(offset: u64, len: usize) -> [u8; 12] {
+    let mut tail = [0; 12];
+    tail[..8].copy_from_slice(&offset.to_be_bytes());
+    tail[8..].copy_from_slice(&(len as u32).to_be_bytes());
+    tail
+}
+
+impl Response {
+    fn data(&self, limit: usize) -> io::Result<&[u8]> {
+        if self.kind() == STATUS && self.status()? == 1 {
+            return Ok(&[]);
+        }
+        let data = bytes(&mut self.expect(DATA)?)?;
         if data.is_empty() || data.len() > limit {
             return Err(invalid("Invalid SFTP read length"));
         }
-        Ok(data.to_vec())
+        Ok(data)
+    }
+}
+
+impl XSftp {
+    fn block(&mut self, h: &[u8], offset: u64, limit: usize) -> io::Result<Vec<u8>> {
+        let r = self.request(READ, &[h], &read_request(offset, limit))?;
+        Ok(r.data(limit)?.to_vec())
+    }
+
+    fn transfer(
+        &mut self,
+        h: &[u8],
+        mut file: Transfer<'_>,
+        offset: &mut u64,
+        size: u64,
+        path: &str,
+    ) -> io::Result<()> {
+        let progress = self.progress;
+        let input = &mut self.input;
+        let transport = &self.transport;
+        let reader = &mut self.reader;
+        let sequence = &mut self.sequence;
+        // Writing large blocks synchronously before reading replies could fill
+        // both SSH pipes. Only multi-block transfers need a second thread.
+        std::thread::scope(|scope| {
+            let (send, packets) = mpsc::sync_channel::<Vec<u8>>(WINDOW);
+            let writer = std::thread::Builder::new().spawn_scoped(scope, move || {
+                for packet in packets {
+                    if let Err(e) = write_packet(input, &packet) {
+                        transport.cancel();
+                        return Err(e);
+                    }
+                }
+                Ok(())
+            })?;
+            let mut pending = VecDeque::with_capacity(WINDOW);
+            let mut receive_next = |pending: &mut VecDeque<Chunk>| {
+                receive(reader, pending).inspect_err(|_| {
+                    // Framing and ID errors make the outstanding count unreliable.
+                    // Waiting for a missing response here could block forever.
+                    pending.clear();
+                    transport.cancel();
+                })
+            };
+            let mut queue = |pos: u64, len: usize, data: Option<&[u8]>| {
+                let packet = match data {
+                    None => request_packet(sequence, READ, &[h], &read_request(pos, len)),
+                    Some(data) => {
+                        let mut p = request_packet(sequence, WRITE, &[h], &pos.to_be_bytes());
+                        string(&mut p, data);
+                        p
+                    }
+                };
+                if send.send(packet).is_err() {
+                    // The writer already cancelled SSH. Collect earlier ACKs
+                    // before the reader encounters the broken pipe.
+                    transport.cancel();
+                }
+                Chunk {
+                    id: *sequence,
+                    len,
+                    response: None,
+                }
+            };
+            let mut next = *offset;
+            let mut buf = [0; CHUNK];
+            let result = (|| {
+                while *offset < size {
+                    while pending.len() < WINDOW && next < size {
+                        let len = (size - next).min(CHUNK as u64) as usize;
+                        let data = match &mut file {
+                            Transfer::Download(_) => None,
+                            Transfer::Upload(input) => {
+                                input.read_exact(&mut buf[..len])?;
+                                Some(&buf[..len])
+                            }
+                        };
+                        pending.push_back(queue(next, len, data));
+                        next += len as u64;
+                    }
+                    let (len, response) = receive_next(&mut pending)?;
+                    match &mut file {
+                        Transfer::Upload(_) => {
+                            response.ok()?;
+                            *offset += len as u64;
+                        }
+                        Transfer::Download(out) => {
+                            let data = response.data(len)?;
+                            if data.is_empty() {
+                                return Err(invalid("Unexpected end of SFTP source"));
+                            }
+                            out.write_all(data)?;
+                            *offset += data.len() as u64;
+                            if data.len() < len {
+                                pending.push_front(queue(*offset, len - data.len(), None));
+                            }
+                        }
+                    }
+                    report(progress, path, *offset, Some(size));
+                }
+                Ok(())
+            })();
+            // A remote status or local I/O error must not leave queued replies
+            // for CLOSE or for the next operation on this connection.
+            drop(send);
+            while !pending.is_empty() {
+                if let Err(e) = receive_next(&mut pending) {
+                    return result.and(Err(e));
+                }
+            }
+            let sent = writer
+                .join()
+                .map_err(|_| Error::other("SFTP writer stopped"))?;
+            result.and(sent)
+        })
     }
 
     pub(super) fn read_chunks(
@@ -130,18 +281,24 @@ impl XSftp {
         size: Option<u64>,
         path: &str,
     ) -> io::Result<()> {
-        self.report(path, *offset, size);
+        report(self.progress, path, *offset, size);
+        if let Some(n) = size
+            && n.saturating_sub(*offset) > CHUNK as u64
+        {
+            self.transfer(h, Transfer::Download(out), offset, n, path)?;
+        }
+        // Unknown sizes and small files stay serial. Always verify EOF.
         loop {
             let data = self.block(h, *offset, CHUNK)?;
             if data.is_empty() {
                 break;
             }
-            if size.is_some_and(|n| *offset + data.len() as u64 > n) {
+            if size.is_some_and(|n| data.len() as u64 > n.saturating_sub(*offset)) {
                 return Err(invalid("SFTP source grew during transfer"));
             }
             out.write_all(&data)?;
             *offset += data.len() as u64;
-            self.report(path, *offset, size);
+            report(self.progress, path, *offset, size);
         }
         if let Some(n) = size {
             complete(*offset, n)?;
@@ -157,21 +314,24 @@ impl XSftp {
         size: u64,
         path: &str,
     ) -> io::Result<()> {
-        self.report(path, *offset, Some(size));
+        report(self.progress, path, *offset, Some(size));
+        if size.saturating_sub(*offset) > CHUNK as u64 {
+            self.transfer(h, Transfer::Upload(input), offset, size, path)?;
+        }
         let mut buf = [0; CHUNK];
         loop {
             let n = input.read(&mut buf)?;
             if n == 0 {
                 break;
             }
-            if *offset + n as u64 > size {
+            if n as u64 > size.saturating_sub(*offset) {
                 return Err(invalid("Upload source grew during transfer"));
             }
             let mut data = offset.to_be_bytes().to_vec();
             string(&mut data, &buf[..n]);
             self.request(WRITE, &[h], &data)?.ok()?;
             *offset += n as u64;
-            self.report(path, *offset, Some(size));
+            report(self.progress, path, *offset, Some(size));
         }
         complete(*offset, size)
     }
@@ -226,9 +386,10 @@ impl XSftp {
                 if retry.stamp == stamp
                     && part.size >= retry.offset
                     && part.size <= meta.len()
-                    && self.matches_prefix(&path, &mut input, part.size)?
+                    // Later writes may have succeeded past an unacknowledged
+                    // gap. Overwrite everything beyond the confirmed prefix.
+                    && self.matches_prefix(&path, &mut input, retry.offset)?
                 {
-                    retry.offset = part.size;
                     return Ok(true);
                 }
                 let _ = self.request(REMOVE, &[path.as_bytes()], &[]);

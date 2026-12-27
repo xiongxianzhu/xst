@@ -77,6 +77,30 @@ public static class XstTestWindow {
                 throw new InvalidOperationException("弹窗阴影不应拦截鼠标。");
         } finally { SetThreadDpiAwarenessContext(previous); }
     }
+    [DllImport("user32")] static extern bool SetWindowPos(IntPtr w,IntPtr after,int x,int y,int width,int height,uint flags);
+    [DllImport("user32")] static extern int GetWindowRgnBox(IntPtr w,out Rect bounds);
+    public static void CheckLiveResize(IntPtr w) {
+        var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            Rect original;
+            if(!GetClientRect(w,out original)) throw new InvalidOperationException("无法读取窗口尺寸");
+            const uint flags=0x16; // SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+            SendMessage(w,0x231,IntPtr.Zero,IntPtr.Zero); // WM_ENTERSIZEMOVE
+            try {
+                foreach(int step in new[]{1,2,3,1}) {
+                    int width=original.Right+step*30, height=original.Bottom+step*19;
+                    Rect clip;
+                    if(!SetWindowPos(w,IntPtr.Zero,0,0,width,height,flags) ||
+                       (GetWindowRgnBox(w,out clip)!=0 && (clip.Right<width || clip.Bottom<height)))
+                        throw new InvalidOperationException("调整大小时窗口裁剪区落后于客户区。");
+                }
+            } finally {
+                SetWindowPos(w,IntPtr.Zero,0,0,original.Right,original.Bottom,flags);
+                SendMessage(w,0x232,IntPtr.Zero,IntPtr.Zero); // WM_EXITSIZEMOVE
+            }
+            CheckFrame(w);
+        } finally { SetThreadDpiAwarenessContext(previous); }
+    }
     public static void CheckFrame(IntPtr w) {
         var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
         try {
@@ -93,8 +117,17 @@ public static class XstTestWindow {
                 if(SendMessage(w,0x84,IntPtr.Zero,point).ToInt32()!=hits[i])
                     throw new InvalidOperationException("窗口缩放命中区失效，预期 HT 值 "+hits[i]);
             }
-            // Just inside the 4 DIP resize strip, the close button must already be live.
             double scale=GetDpiForWindow(w)/96.0;
+            // The outermost corner pixel may be cut away by DWM. Check the usable
+            // diagonal grip well inside the rounded corner, beyond the straight strip.
+            int inset=(int)Math.Round(8*scale);
+            foreach (int i in new[] {0,2,6,8}) {
+                int px=i%3==0 ? window.Left+inset : window.Right-inset;
+                int py=i/3==0 ? window.Top+inset : window.Bottom-inset;
+                if(SendMessage(w,0x84,IntPtr.Zero,(IntPtr)((px&0xffff)|(py<<16))).ToInt32()!=hits[i])
+                    throw new InvalidOperationException("窗口圆角内侧无法斜向缩放，预期 HT 值 "+hits[i]);
+            }
+            // Just inside the 4 DIP resize strip, the close button must already be live.
             int x=window.Right-(int)Math.Ceiling(6*scale), y=window.Top+(int)Math.Round(16*scale);
             if(SendMessage(w,0x84,IntPtr.Zero,(IntPtr)((x&0xffff)|(y<<16))).ToInt32()!=20)
                 throw new InvalidOperationException("关闭按钮和右侧缩放区之间存在空隙。");
@@ -150,6 +183,26 @@ public static class XstTestWindow {
                 throw new InvalidOperationException("终端最小尺寸未按 DPI 缩放");
         } finally { SetThreadDpiAwarenessContext(previous); }
     }
+    public static void CheckHostEditor(IntPtr settings,IntPtr form) {
+        var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            var limits=new Sizing();
+            ReadSizing(settings,0x24,IntPtr.Zero,ref limits);
+            var scale=GetDpiForWindow(settings)/96.0;
+            int width=(int)Math.Round(420*scale),height=(int)Math.Round(280*scale);
+            if(limits.minTrack.X>width || limits.minTrack.Y>height || !IsWindowEnabled(settings))
+                throw new InvalidOperationException("主机表单打开时设置窗口无法自由调整尺寸。");
+            Rect before,after,owner;
+            if(!GetWindowRect(form,out before) || !SetWindowPos(settings,IntPtr.Zero,0,0,width,height,0x16) ||
+                !GetWindowRect(form,out after) || !GetWindowRect(settings,out owner) ||
+                owner.Right-owner.Left!=width || owner.Bottom-owner.Top!=height ||
+                before.Left!=after.Left || before.Top!=after.Top || before.Right!=after.Right || before.Bottom!=after.Bottom)
+                throw new InvalidOperationException("调整设置窗口尺寸时主机表单跟随移动或缩放。");
+            int x=before.Left+(int)Math.Round(100*scale),y=before.Top+(int)Math.Round(54*scale);
+            if(SendMessage(form,0x84,IntPtr.Zero,(IntPtr)((x&0xffff)|(y<<16))).ToInt32()!=2)
+                throw new InvalidOperationException("主机表单的标题不能拖动。");
+        } finally { SetThreadDpiAwarenessContext(previous); }
+    }
     public static void EditRightPaneTitle(IntPtr w) {
         var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
         Rect r; GetClientRect(w,out r);
@@ -176,7 +229,7 @@ public static class XstTestWindow {
         if(cancel) SendMessage(w,0x1f,IntPtr.Zero,IntPtr.Zero);
         SendMessage(w,0x202,IntPtr.Zero,(IntPtr)end);
     }
-    public static void DragMiddle(IntPtr w,bool stacked,int barHeight) {
+    public static IntPtr BeginDragMiddle(IntPtr w,bool stacked,int barHeight) {
         var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
         Rect r; GetClientRect(w,out r);
         SetThreadDpiAwarenessContext(previous);
@@ -186,7 +239,7 @@ public static class XstTestWindow {
         int end=stacked ? x+(((bar+r.Bottom)/2-r.Bottom/8)<<16) : r.Right/3+(y<<16);
         SendMessage(w,0x201,(IntPtr)1,(IntPtr)(x+(y<<16)));
         SendMessage(w,0x200,(IntPtr)1,(IntPtr)end);
-        SendMessage(w,0x202,IntPtr.Zero,(IntPtr)end);
+        return (IntPtr)end;
     }
     public static IntPtr Find(int id,string name="xst-terminal",long exclude=0) {
         IntPtr result=IntPtr.Zero;
@@ -210,7 +263,7 @@ try {
     if ($LASTEXITCODE) { throw '更新测试构建失败' }
     & "$testOut/update-tests.exe" $runDir
     if ($LASTEXITCODE) { throw '更新包选择或校验测试失败' }
-    cl.exe /nologo /utf-8 /std:c++20 /EHsc /MD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 "/I$testRoot/crates/xst-core/include" "$testRoot/apps/windows/tests/remote_hosts_test.cpp" "$testRoot/apps/windows/remote.cpp" "/Fo$testOut\" "/Fe$testOut/remote-tests.exe" /link "$testRoot/target/release/xst_core.lib" comctl32.lib uxtheme.lib dwmapi.lib gdi32.lib ole32.lib shell32.lib user32.lib advapi32.lib userenv.lib ws2_32.lib bcrypt.lib ntdll.lib uuid.lib credui.lib secur32.lib dbghelp.lib iphlpapi.lib pdh.lib
+    cl.exe /nologo /utf-8 /std:c++20 /EHsc /MD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 "/I$testRoot/crates/xst-core/include" "$testRoot/apps/windows/tests/remote_hosts_test.cpp" "$testRoot/apps/windows/remote.cpp" "$testRoot/apps/windows/settings.cpp" "/Fo$testOut\" "/Fe$testOut/remote-tests.exe" /link "$testRoot/target/release/xst_core.lib" windowsapp.lib comctl32.lib uxtheme.lib dwmapi.lib gdi32.lib ole32.lib shell32.lib user32.lib advapi32.lib userenv.lib ws2_32.lib bcrypt.lib ntdll.lib uuid.lib credui.lib secur32.lib dbghelp.lib iphlpapi.lib pdh.lib
     if ($LASTEXITCODE) { throw 'Windows 远程主机测试构建失败' }
     & "$testOut/remote-tests.exe" (Join-Path $runDir 'remote-test')
     if ($LASTEXITCODE) { throw 'Windows 远程主机保存或 SSH 参数检测失败' }
@@ -235,7 +288,35 @@ $previousTerminfo = $env:TERMINFO
 $env:XST_CONFIG_DIR = $runDir
 $env:TERMINFO = $runDir
 $launchDir = (New-Item -Type Directory -Path (Join-Path $runDir "资源管理器 & xst's 文件夹")).FullName
-[IO.File]::WriteAllText((Join-Path $runDir 'settings.ini'), "appearance=system`r`nlight-ansi=legacy-palette`r`nshell=powershell.exe -NoLogo -NoProfile`r`nkey.tab=Ctrl+Shift+Y`r`n")
+$configPath=Join-Path $runDir 'config.json'
+$hostsPath=Join-Path $runDir 'ssh-hosts.json'
+$layoutPath=Join-Path $runDir 'layout.json'
+function Read-TestLayout {
+    $document=[IO.File]::ReadAllText($layoutPath) | ConvertFrom-Json
+    if ($document.version -ne 1 -or $document.platform -cne 'windows' -or !$document.root) {
+        throw '布局缺少有效的版本、来源平台或根节点'
+    }
+    return $document
+}
+function Read-TestConfig { [IO.File]::ReadAllText($configPath) | ConvertFrom-Json }
+function Write-TestConfig($values) { [IO.File]::WriteAllText($configPath, ($values | ConvertTo-Json -Depth 20)) }
+$lightAnsi=@(0..15 | ForEach-Object { '#A1B2{0:X2}' -f $_ })
+Write-TestConfig @{
+    appearance='light'
+    light=@{ansi=$lightAnsi}
+    windows=@{shell='powershell.exe -NoLogo -NoProfile';shortcuts=@{tab='Ctrl+Shift+Y'}}
+}
+$oldLayout=Join-Path $runDir 'layout.txt'
+[IO.File]::WriteAllText($oldLayout, @'
+xst-layout-1 "旧布局"
+right 0.35
+title "编辑器"
+pane 0 "cmd.exe" "C:\\"
+layers 1
+pane 0 "cmd.exe" ""
+remote 1 0 22 "旧主机" "test.invalid" "alice" ""
+'@)
+$originalLayout=(Get-FileHash -LiteralPath $oldLayout).Hash
 try {
     $app = Start-Process -FilePath "$OutputDirectory/xst.exe" -WorkingDirectory $launchDir -PassThru
 } finally {
@@ -269,6 +350,18 @@ function Record-Shell([string]$name, [string]$expectedDirectory) {
     }
     throw "Shell 未回写 $name"
 }
+function Test-DividerDrag([bool]$stacked, [int]$barHeight, [string]$name) {
+    $start = Record-Shell "$name-before"
+    $end = [XstTestWindow]::BeginDragMiddle($handle,$stacked,$barHeight)
+    try {
+        $during = Record-Shell "$name-during"
+        if ($during[0] -ne $start[0] -or $during[1] -ne $start[1] -or $during[2] -ne $start[2]) {
+            throw "$name 拖动中切换了 shell 或提前改变了 PTY 尺寸"
+        }
+    } finally {
+        [XstTestWindow]::SendMessage($handle,0x202,[IntPtr]::Zero,$end) | Out-Null
+    }
+}
 try {
     # The HWND already exists during WM_CREATE, before WinUI and opacity are ready.
     $handle=[IntPtr]::Zero
@@ -284,6 +377,14 @@ try {
         Start-Sleep -Milliseconds 100
     }
     if (!$ready) { throw '终端窗口未显示' }
+    for ($i=0;$i -lt 80 -and !(Test-Path $layoutPath);$i++){Start-Sleep -Milliseconds 50}
+    $imported=Read-TestLayout
+    if ($imported.name -cne '旧布局' -or $imported.active -ne 1 -or !$imported.root.vertical -or
+        $imported.root.ratio -ne 0.35 -or $imported.root.first.title -cne '编辑器' -or
+        $imported.root.first.directory -cne 'C:\' -or $imported.root.second.underneath.Count -ne 1 -or
+        $imported.root.second.profile.host -cne 'test.invalid' -or (Get-FileHash -LiteralPath $oldLayout).Hash -ne $originalLayout) {
+        throw '旧布局导入丢失分屏、标题、目录或 SSH 层，或原文件被改动'
+    }
     if ([XstTestWindow]::GetWindowLongW($handle,-20) -band 0x80000) { throw '背景透明度不应淡化整个终端窗口' }
     [XstTestWindow]::CheckMinimum($handle)
     [XstTestWindow]::CheckFrame($handle)
@@ -368,6 +469,7 @@ try {
     $editor=[XstTestWindow]::Find($app.Id,'xst-editor')
     if ($editor -eq [IntPtr]::Zero) { throw '设置窗口未打开' }
     [XstTestWindow]::CheckFrame($editor)
+    [XstTestWindow]::CheckLiveResize($editor)
     if ([XstTestWindow]::Title($handle) -ne 'xst' -or [XstTestWindow]::Title($editor) -ne 'xst 设置') {
         throw '终端或设置窗口缺少系统可读取的标题'
     }
@@ -393,7 +495,7 @@ try {
         if ((Read-WindowIcon $handle $kind) -eq $catIcons[$kind] -or
             (Read-WindowIcon $otherWindow $kind) -eq $otherCatIcons[$kind]) { throw '切换经典图标未更新所有窗口' }
     }
-    if ((Get-Content -Raw (Join-Path $runDir 'settings.ini')) -notmatch '(?m)^appIcon=classic\r?$') {
+    if ((Read-TestConfig).appIcon -cne 'classic') {
         throw '图标选择未即时写入设置'
     }
     $cat.GetCurrentPattern($selection).Select()
@@ -419,7 +521,7 @@ try {
         if ($sizePopup.Current.ExpandCollapseState -eq [Windows.Automation.ExpandCollapseState]::Expanded) {
             $sizePopup.Collapse()
         }
-        if ((Get-Content -Raw (Join-Path $runDir 'settings.ini')) -notmatch "(?m)^size=$pt\r?$") {
+        if ((Read-TestConfig).font.size -ne $pt) {
             throw "选择字号 $pt 后未即时保存"
         }
     }
@@ -427,6 +529,25 @@ try {
     if (!$searchInput) { $searchInput=$search }
     $searchInput.SetFocus()
     $value=$searchInput.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+    $value.SetValue('背景图片')
+    $null=Find-Setting $settings '搜索结果' ([Windows.Automation.ControlType]::List)
+    [XstTestWindow]::KeyInEditor($editor,0x0D)
+    for ($i=0;$i -lt 40 -and $value.Current.Value;$i++) { Start-Sleep -Milliseconds 50 }
+    $chooseImage=Find-Setting $settings '选择图片…' ([Windows.Automation.ControlType]::Button)
+    $imageLabel=Find-Setting $settings '背景图片' ([Windows.Automation.ControlType]::Text)
+    $removeImage=Find-Setting $settings '移除' ([Windows.Automation.ControlType]::Button)
+    for ($i=0;$i -lt 40;$i++) {
+        if ($chooseImage.Current.HasKeyboardFocus -and !$imageLabel.Current.BoundingRectangle.IsEmpty -and
+            !$chooseImage.Current.BoundingRectangle.IsEmpty -and !$removeImage.Current.BoundingRectangle.IsEmpty) { break }
+        Start-Sleep -Milliseconds 50
+    }
+    $centers=@($imageLabel,$chooseImage,$removeImage) | ForEach-Object {
+        $rect=$_.Current.BoundingRectangle
+        if ($rect.IsEmpty) { throw '背景图片控件未显示' }
+        $rect.Top + $rect.Height / 2
+    } | Measure-Object -Minimum -Maximum
+    if ($centers.Maximum - $centers.Minimum -gt 1) { throw '背景图片标签和按钮的中心未对齐' }
+    $searchInput.SetFocus()
     $value.SetValue('xst-no-such-setting')
     $null=Find-Setting $settings '未找到设置项' ([Windows.Automation.ControlType]::Text)
     [XstTestWindow]::KeyInEditor($editor,0x1B)
@@ -445,6 +566,15 @@ try {
         Start-Sleep -Milliseconds 50
     }
     if (!$focus) { throw '搜索未定位到启动命令控件' }
+    $null=Find-Setting $settings $configPath ([Windows.Automation.ControlType]::Text)
+    $null=Find-Setting $settings '打开配置文件' ([Windows.Automation.ControlType]::Button)
+    $searchInput.SetFocus()
+    $value.SetValue('config.json')
+    $null=Find-Setting $settings '搜索结果' ([Windows.Automation.ControlType]::List)
+    [XstTestWindow]::KeyInEditor($editor,0x0D)
+    $folder=Find-Setting $settings '打开所在目录' ([Windows.Automation.ControlType]::Button)
+    for ($i=0;$i -lt 40 -and !$folder.Current.HasKeyboardFocus;$i++) { Start-Sleep -Milliseconds 50 }
+    if (!$folder.Current.HasKeyboardFocus) { throw '搜索 config.json 未定位到打开所在目录按钮' }
     $searchInput.SetFocus()
     $value.SetValue('主题')
     [XstTestWindow]::KeyInEditor($editor,0x0D)
@@ -486,7 +616,7 @@ try {
     $percentValue.SetValue('73')
     [XstTestWindow]::KeyInEditor($editor,13)
     for ($i=0;$i -lt 40 -and $range.Current.Value -ne 73;$i++) { Start-Sleep -Milliseconds 50 }
-    if ($range.Current.Value -ne 73 -or (Get-Content -Raw (Join-Path $runDir 'settings.ini')) -notmatch '(?m)^opacity=73\r?$') {
+    if ($range.Current.Value -ne 73 -or (Read-TestConfig).opacity -ne 0.73) {
         throw '回车未将百分比同步至滑块并保存'
     }
     $percentBox.SetFocus()
@@ -522,17 +652,35 @@ try {
     $reset=Find-Setting $settings '恢复默认快捷键' ([Windows.Automation.ControlType]::Button)
     $reset.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     for ($i=0;$i -lt 50;$i++) {
-        if ((Get-Content -Raw (Join-Path $runDir 'settings.ini')) -match '(?m)^key\.tab=Ctrl\+T\r?$') { break }
+        if ((Read-TestConfig).windows.shortcuts.tab -ceq 'Ctrl+T') { break }
         Start-Sleep -Milliseconds 50
     }
     if ($i -eq 50) { throw '快捷键默认值未恢复' }
     [XstTestWindow]::SendMessage($editor,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
     Start-Sleep -Milliseconds 300
-    if ((Get-Content -Raw (Join-Path $runDir 'settings.ini')) -notmatch 'appearance=dark') { throw '设置未保存' }
-    if ((Get-Content -Raw (Join-Path $runDir 'settings.ini')) -notmatch '(?m)^light-ansi=legacy-palette\r?$') { throw '保存外观时覆盖了未编辑的旧配色' }
-    Invoke-Action 8
+    $savedConfig=Read-TestConfig
+    if ($savedConfig.appearance -cne 'dark') { throw '设置未保存' }
+    if (($savedConfig.light.ansi -join ',') -cne ($lightAnsi -join ',')) { throw '保存外观时覆盖了未编辑的浅色配色' }
+    Invoke-Action 13
     $reopenedEditor=[XstTestWindow]::Find($app.Id,'xst-editor')
     if (!$reopenedEditor.ToInt64()) { throw '关闭后无法再次打开设置' }
+    $remotePage=[Windows.Automation.AutomationElement]::FromHandle($reopenedEditor)
+    $add=Find-Setting $remotePage '添加主机' ([Windows.Automation.ControlType]::Button)
+    $add.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    for ($i=0;$i -lt 80;$i++) {
+        $hostEditor=[XstTestWindow]::OwnedPanel($reopenedEditor,'添加远程主机')
+        if ($hostEditor -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 50
+    }
+    if ($hostEditor -eq [IntPtr]::Zero) { throw '未打开独立的远程主机表单' }
+    $form=[Windows.Automation.AutomationElement]::FromHandle($hostEditor)
+    $cancel=Find-Setting $form '取消' ([Windows.Automation.ControlType]::Button)
+    [XstTestWindow]::CheckHostEditor($reopenedEditor,$hostEditor)
+    $cancel.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    for ($i=0;$i -lt 80 -and [XstTestWindow]::IsWindowVisible($hostEditor);$i++){Start-Sleep -Milliseconds 50}
+    if ([XstTestWindow]::IsWindowVisible($hostEditor) -or (Test-Path $hostsPath)) {
+        throw '取消添加主机后弹窗未关闭或意外写入了配置'
+    }
     [XstTestWindow]::SendMessage($reopenedEditor,0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
     function Use-PaneMenu([double]$x,[double]$y,[string]$name,[string]$parent='') {
         [XstTestWindow]::OpenContext($handle,$x,$y)
@@ -591,8 +739,8 @@ try {
         $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
         $listener.Start()
         try {
-            $fixture='"回环测试" "127.0.0.1" "" ' + $listener.LocalEndpoint.Port + ' ""'
-            [IO.File]::WriteAllText((Join-Path $runDir 'ssh-hosts.txt'),$fixture)
+            $fixture=@{id=[guid]::NewGuid().ToString();name='回环测试';host='127.0.0.1';port=$listener.LocalEndpoint.Port}
+            [IO.File]::WriteAllText($hostsPath, (@{version=1;hosts=@($fixture)} | ConvertTo-Json -Depth 5))
             Send-Command ('Start-Sleep -Seconds 2; [IO.File]::WriteAllText(''{0}'',"$PID")' -f (Join-Path $runDir 'covered-job').Replace("'","''"))
             Use-PaneMenu .5 .6 '回环测试' '连接远程主机'
             for ($i=0;$i -lt 80 -and !$listener.Pending();$i++) { Start-Sleep -Milliseconds 100 }
@@ -621,12 +769,15 @@ try {
                 for ($i=0;$i -lt 80 -and !(Test-Path (Join-Path $runDir 'covered-job'));$i++) { Start-Sleep -Milliseconds 100 }
                 if ([IO.File]::ReadAllText((Join-Path $runDir 'covered-job')) -ne $first[0]) { throw '进入 SSH 后原任务未继续执行' }
                 Invoke-Action 11
-                if ((Get-Content -Raw (Join-Path $runDir 'layout.txt')) -notmatch '(?m)^layers 1\r?$') { throw 'SSH 未位于原面板上层' }
+                $leaf=(Read-TestLayout).root
+                if ($leaf.underneath.Count -ne 1 -or $leaf.remoteHost -ne $fixture.id -or !$leaf.underneath[0].shell) {
+                    throw 'SSH 未按主机 ID 保留在原面板上层'
+                }
             } finally { $peer.Dispose() }
         } finally { $listener.Stop() }
         for ($i=0;$i -lt 80;$i++) {
             [XstTestWindow]::SendMessage($handle,0x111,[IntPtr]111,[IntPtr]::Zero) | Out-Null
-            if ((Get-Content -Raw (Join-Path $runDir 'layout.txt')) -notmatch '(?m)^layers ') { break }
+            if (!(Read-TestLayout).root.underneath) { break }
             Start-Sleep -Milliseconds 100
         }
         if ($i -eq 80) { throw 'SSH 结束后原面板没有恢复' }
@@ -649,17 +800,17 @@ try {
     Set-TestPaneTitle '不应保存' 0x1B
     function Assert-PaneOrder([string]$split,[int]$active) {
         Invoke-Action 11
-        $lines=Get-Content (Join-Path $runDir 'layout.txt')
-        $leaves=@($lines | Where-Object { $_ -match '^pane ' })
-        if($lines[1] -notlike "$split *" -or $leaves[$active] -notmatch '^pane 1 '){
-            throw "拖动后的方向或活动分屏错误 $lines"
+        $layout=Read-TestLayout
+        if($layout.root.vertical -isnot [bool] -or $layout.root.vertical -ne ($split -eq 'right') -or
+           $layout.active -ne $active -or !$layout.root.first -or !$layout.root.second){
+            throw "拖动后的方向或活动分屏错误 $split $active"
         }
     }
     [XstTestWindow]::DragPane($handle,.75,0,.25,.5,$true)
     Assert-PaneOrder 'right' 1
     [XstTestWindow]::DragPane($handle,.75,0,.25,.5)
     Assert-PaneOrder 'right' 0
-    if ((Get-Content -Encoding utf8 (Join-Path $runDir 'layout.txt'))[2] -ne 'title "编译 · Build"') {
+    if ((Read-TestLayout).root.first.title -cne '编译 · Build') {
         throw '双击编辑、取消或交换分屏时未保留标题'
     }
     if ((Record-Shell 'swapped-pane')[0] -ne $right[0]) { throw '换位后未保留原 shell' }
@@ -667,7 +818,7 @@ try {
     Assert-PaneOrder 'down' 0
     [XstTestWindow]::DragPane($handle,.5,0,.92,.75)
     Assert-PaneOrder 'right' 1
-    [XstTestWindow]::DragMiddle($handle,$false,36)
+    Test-DividerDrag $false 36 'horizontal-drag'
     $resized=Record-Shell 'resized'
     if ($resized[0] -ne $right[0] -or [int]$resized[1] -le [int]$right[1]) { throw '拖动分隔条后 PTY 尺寸错误' }
     $savedDirectory = Join-Path $runDir '分屏 工作目录'
@@ -677,7 +828,7 @@ try {
     # The shell can write its probe before ConPTY delivers the next prompt's directory.
     for ($i=0;$i -lt 20;$i++) {
         Invoke-Action 11
-        if ((Get-Content -Raw -Encoding utf8 (Join-Path $runDir 'layout.txt')).Contains($savedDirectory.Replace('\','\\'))) { break }
+        if ((Read-TestLayout).root.second.directory -eq $savedDirectory) { break }
     }
     if ($i -eq 20) { throw '终端未收到当前目录更新' }
     Invoke-Action 3
@@ -691,12 +842,12 @@ try {
     $null = Record-Shell 'changed-dir'
     if (!(Test-Path -LiteralPath (Join-Path $savedDirectory 'before-save'))) { throw '保存前 shell 未进入测试目录' }
     Invoke-Action 11
-    if (!(Test-Path (Join-Path $runDir 'layout.txt'))) { throw '布局未保存' }
+    if (!(Test-Path $layoutPath)) { throw '布局未保存' }
     Invoke-Action 12
     $reopened = Record-Shell 'layout-restored'
     if ($reopened[0] -eq $bottom[0] -or $reopened[1] -ne $bottom[1] -or
         [Math]::Abs([int]$reopened[2] - [int]$bottom[2]) -gt 1) { throw '未恢复独立的嵌套分屏' }
-    [XstTestWindow]::DragMiddle($handle,$true,78)
+    Test-DividerDrag $true 78 'vertical-drag'
     $resizedBottom=Record-Shell 'bottom-after-drag'
     if ($resizedBottom[0] -ne $reopened[0] -or [int]$resizedBottom[2] -le [int]$reopened[2]) { throw '嵌套分屏拖动后 PTY 高度未增加' }
     $report = Join-Path $runDir 'restored-dir'
@@ -704,13 +855,13 @@ try {
     for ($attempt=0; $attempt -lt 50 -and !(Test-Path $report); $attempt++) { Start-Sleep -Milliseconds 100 }
     $actualDirectory = [IO.File]::ReadAllText($report)
     if (!(Test-Path -LiteralPath (Join-Path $actualDirectory 'before-save'))) {
-        $snapshot = Get-Content -Raw -Encoding utf8 (Join-Path $runDir 'layout.txt')
+        $snapshot = [IO.File]::ReadAllText($layoutPath)
         throw "活动分屏目录未恢复。期望 $savedDirectory，实际 $actualDirectory，布局 $snapshot"
     }
     Invoke-Action 10
     $terminalUi=[Windows.Automation.AutomationElement]::FromHandle($handle)
     $findBox=Find-Setting $terminalUi '搜索输出' ([Windows.Automation.ControlType]::Edit)
-    Send-Command "Write-Output ('find-probe' * 2)"
+    Send-Command "Write-Output (('find-' + 'probe') * 2)"
     $findBox.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('find-probe')
     $counterElement=$terminalUi.FindFirst([Windows.Automation.TreeScope]::Descendants,
         [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'TerminalMatchCount'))
@@ -726,6 +877,13 @@ try {
     $prev.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     for($i=0;$i -lt 40 -and $counterElement.Current.Name -eq $before;$i++){Start-Sleep -Milliseconds 50}
     if ($counterElement.Current.Name -eq $before) { throw '切换匹配后序号未更新' }
+    $index,$count = $counterElement.Current.Name -split '/'
+    $expected = "$index/$([int]$count + 1)"
+    Send-Command "Write-Output ('find-' + 'probe')"
+    for ($i=0; $i -lt 80 -and $counterElement.Current.Name -ne $expected; $i++) { Start-Sleep -Milliseconds 50 }
+    if ($counterElement.Current.Name -ne $expected) {
+        throw "新增输出后应保留当前命中并更新总数，应为 $expected，实际为 $($counterElement.Current.Name)"
+    }
     (Find-Setting $terminalUi '关闭搜索' ([Windows.Automation.ControlType]::Button)).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     Invoke-Action 4
     Invoke-Action 4
@@ -772,7 +930,10 @@ try {
     foreach ($childProcessId in $first[0],$right[0],$bottom[0],$tab[0],$third[0],$windowShell[0]) {
         if (Get-Process -Id $childProcessId -ErrorAction SilentlyContinue) { throw "Shell 未回收 $childProcessId" }
     }
-    (Get-Content -Raw (Join-Path $runDir 'settings.ini')).Replace('close-behavior=close','close-behavior=tray') | Set-Content (Join-Path $runDir 'settings.ini') -Encoding utf8
+    $restartConfig=Read-TestConfig
+    if ($restartConfig.windows.closeBehavior -cne 'close') { throw '关闭行为未持久化' }
+    $restartConfig.windows.closeBehavior='tray'
+    Write-TestConfig $restartConfig
     $env:XST_CONFIG_DIR = $runDir
     try {
         $app=Start-Process -FilePath "$OutputDirectory/xst.exe" -ArgumentList '.' -WorkingDirectory $launchDir -PassThru

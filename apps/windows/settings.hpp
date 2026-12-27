@@ -1,4 +1,5 @@
 #pragma once
+#include "remote.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -69,7 +70,7 @@ static const Binding actions[] = {{L"window", L"新建窗口", L"Ctrl+N", L"Ctrl
                                   {L"resource-monitor", L"资源监控", L"Ctrl+Shift+M"},
                                   {L"otp", L"动态口令", L"Ctrl+Shift+K"}};
 static_assert(sizeof(actions) / sizeof(actions[0]) == ActionCount);
-enum class OptionGroup { Appearance, Palette, Terminal, Shortcuts };
+enum class OptionGroup { Appearance, Palette, Terminal, Shortcuts, Proxy };
 struct Option {
     std::wstring key, label, value;
     OptionGroup group = OptionGroup::Appearance;
@@ -81,6 +82,9 @@ inline std::vector<Option> options() {
                                  {L"prompt-font-follow", L"提示符文字跟随字体", L"true"},
                                  {L"size", L"字号", L"14"},
                                  {L"shell", L"Shell 命令行", L"powershell.exe -NoLogo", OptionGroup::Terminal},
+                                 {L"terminal-proxy", L"代理模式", L"", OptionGroup::Proxy},
+                                 {L"terminal-proxy-user", L"代理账号", L"", OptionGroup::Proxy},
+                                 {L"terminal-proxy-ref", L"代理凭据引用", L"", OptionGroup::Proxy},
                                  {L"image-strength", L"图片强度", L"10"},
                                  {L"cursor-color", L"光标颜色", L"#CBA6F7"},
                                  {L"cursor-accent", L"跟随强调色", L"true"},
@@ -116,58 +120,22 @@ inline void normalizeTraySettings(Values &v) {
 }
 inline std::filesystem::path settingsPath() {
     if (auto dir = _wgetenv(L"XST_CONFIG_DIR"); dir && *dir)
-        return std::filesystem::path(dir) / L"settings.ini";
+        return std::filesystem::path(dir) / L"config.json";
     PWSTR path = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &path)))
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &path)))
         return {};
     std::filesystem::path dir(path);
     CoTaskMemFree(path);
-    return dir / L"xst" / L"settings.ini";
+    return dir / L".config" / L"xst" / L"config.json";
 }
-inline Values loadSettings() {
-    Values v;
-    for (const auto &o : options())
-        v[o.key] = o.value;
-    bool aligned=false;
-    std::set<std::wstring> configured;
-    std::ifstream f(settingsPath(), std::ios::binary);
-    for (std::string line; std::getline(f, line);) {
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-        auto pos = line.find('=');
-        if (pos == line.npos)
-            continue;
-        auto name = wide(line.data(), int(pos));
-        if (name==L"shortcut-layout") aligned=line.substr(pos+1)=="2";
-        if (v.count(name)) {
-            v[name] = wide(line.data() + pos + 1, int(line.size() - pos - 1));
-            if (name.rfind(L"key.", 0) == 0) configured.insert(name);
-        }
-    }
-    normalizeTraySettings(v);
-    if (v[L"appearance"] != L"light") v[L"appearance"] = L"dark";
-    if (v[L"appIcon"] != L"classic")
-        v[L"appIcon"] = L"cursor-cat";
-    // Old files persisted the defaults too. Reserve explicit overrides first,
-    // then assign free defaults in order (Ctrl+Shift+D changed direction).
-    for (const auto &a : actions) {
-        auto key = std::wstring(L"key.") + a.id;
-        if (!aligned && a.legacy && !_wcsicmp(v[key].c_str(), a.legacy))
-            configured.erase(key);
-    }
-    auto available = [&](const wchar_t *binding) {
-        return binding && *binding && std::none_of(configured.begin(), configured.end(),
-            [&](const auto &name) { return !_wcsicmp(v[name].c_str(), binding); });
-    };
-    for (const auto &a : actions) {
-        auto key = std::wstring(L"key.") + a.id;
-        if (configured.count(key)) continue;
-        v[key] = available(a.key) ? a.key : available(a.legacy) ? a.legacy : L"";
-        configured.insert(key);
-    }
-    return v;
+inline bool validTerminalProxy(const std::wstring &value) {
+    // socks5:// plus a 253-byte host, colon and up to five port digits.
+    return value == L"off" || (value.size() <= 268 && validProxy(value));
 }
-inline bool writeAtomic(const std::filesystem::path &path, const std::string &bytes) {
+Values loadSettings();
+bool saveSettings(const Values &values, bool replaceExisting = true);
+
+inline bool writeAtomic(const std::filesystem::path &path, const std::string &bytes, bool replaceExisting = true) {
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
     if (ec)
@@ -178,17 +146,11 @@ inline bool writeAtomic(const std::filesystem::path &path, const std::string &by
     std::ofstream f(tmp, std::ios::binary);
     f << bytes;
     f.close();
-    if (f && MoveFileExW(tmp, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (replaceExisting ? MOVEFILE_REPLACE_EXISTING : 0);
+    if (f && MoveFileExW(tmp, path.c_str(), flags))
         return true;
     DeleteFileW(tmp);
     return false;
-}
-inline bool saveSettings(const Values &v) {
-    std::ostringstream stream;
-    stream << "shortcut-layout=2\n";
-    for (const auto &[name, value] : v)
-        stream << utf8(name) << '=' << utf8(value) << '\n';
-    return writeAtomic(settingsPath(), stream.str());
 }
 // Some IMEs return VK_PROCESSKEY again instead of the original punctuation.
 // Use the active keyboard layout, not a hard-coded US physical key position.

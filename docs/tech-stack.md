@@ -166,19 +166,42 @@ macOS 标题栏与正文共用一层 [窗口材质](../apps/macos/Windows.swift)
 
 [动态口令](../crates/xst-core/src/otp.rs) 共用离线二维码识别、密钥解析和 HMAC 运算。二维码先由 AppKit / WIC 转为灰度图，再交给 quircs。仅接受单账户 otpauth 数据。测试用 RFC 4226、RFC 6238 向量验证截断、位数和计数。macOS 集成测试使用独立钥匙串服务名和命名剪贴板。
 
+### 桌面配置文件
+
+两端均将 UTF-8 JSON 保存在用户主目录下的 `.config/xst/config.json`。Windows 通过 `FOLDERID_Profile` 定位主目录，设置了 `XST_CONFIG_DIR` 时直接使用指定目录。保存前读取原对象，保留其他平台和未知字段，通过临时文件原子替换。无法解析或已知字段类型错误时拒绝覆盖。
+
+字体、光标、明暗配色和代理使用相同的字段名与类型，透明度为 0 到 1 的数值。Windows 的 shell 命令、图片路径、快捷键和托盘行为保存在 `windows` 对象中。Windows 独有的字号范围通过 `windows.fontSize` 保留。两端的凭据引用仅在对应的本机系统凭据库中有效。
+
+主机列表和分屏布局与主配置同目录。两端读取相同的版本 1 格式。
+
+| 文件 | 字段与约定 |
+| --- | --- |
+| [ssh-hosts.json](../tests/fixtures/ssh-hosts.json) | `hosts` 数组保持主机顺序。每条记录有稳定的 UUID `id`、`name`、`host`，可附带 `user`、`port`、`identityFile` 和分组、代理及凭据引用。端口 0 或省略时沿用 SSH 默认设置。 |
+| [layout.json](../tests/fixtures/layout.json) | `platform` 为 `windows` 或 `macos`。`name` 为标签名，`active` 按先遍历 `first` 再遍历 `second` 的顺序对可见面板从 0 编号。`root` 的分支节点含 `vertical`（左右为 true）、`ratio`、`first` 和 `second`。叶子含 `shell`、`directory` 和可选的 `title`。 |
+
+远程面板通过 `remoteHost` 引用主机 UUID，旧布局中未绑定主机的连接可使用 `profile` 快照。`underneath` 按从底到顶的顺序保存被覆盖的会话，不参与活动面板编号。Windows 独立 SFTP 终端使用 `sftp: true`。跨平台恢复使用本机默认 shell 和主目录。遇到缺失的主机引用或不支持的会话，先提示错误，避免部分恢复。
+
+首次读取时，若新文件缺失，Windows 从同目录的 `ssh-hosts.txt` 和 `layout.txt` 导入，macOS 从 `config.json` 中的 `remoteHosts` 与 `layout.plist` 导入。已有 JSON 优先。保留旧 TXT 和 plist 供回退，macOS 在核对独立列表与旧列表相同后从主配置移除旧字段。
+
+### 本地终端网络代理
+
+创建本地 PTY 时，两端按 `terminalProxy` 构造本地 shell 的环境副本。空值从 WinHTTP 或 CFNetwork 读取静态代理及可表示为 `no_proxy` 的简单例外，没有静态代理则保留父环境。`off` 清除四个代理变量。自定义 URL 同时写入 `http_proxy`、`https_proxy`、`all_proxy`，macOS 同步大写形式。内置远程会话不进入该流程。
+
+自定义认证使用独立的系统凭据项。配置只保存地址、账号和随机引用，构造子进程环境时才将账号密码按 UTF-8 百分号编码并写入代理 URL。「测试连接」通过匿名管道将草稿交给 `xst-proxy --test`，对 `github.com:443` 进行限时 8 秒的隧道握手，成功返回毫秒数。
+
 ### SSH 分组与代理
 
-主机可带 `group` 与 `proxy`。分组由主机列表按首次出现顺序生成。代理保存为不含凭据的 URL，例如 `socks5://[::1]:1080`。旧配置缺省时沿用 OpenSSH 行为。Windows 的 `ssh-hosts.txt` 在私钥后依次追加凭据引用、分组和代理，兼容原有五列和六列。布局快照保留代理，macOS 按主机 ID 重新读取。
+主机可带 `group` 与 `proxy`。分组由主机列表按首次出现顺序生成。代理保存为不含凭据的 URL，例如 `socks5://[::1]:1080`。缺省时沿用 OpenSSH 行为。
 
 指定代理时，OpenSSH 通过 `ProxyCommand` 启动随应用打包的 [xst-proxy](../crates/xst-proxy/src/main.rs)，传入 SSH 配置解析后的 `%h` 和 `%p`。HTTP 使用 CONNECT，HTTPS 先通过系统 TLS 校验证书再发送 CONNECT，SOCKS5 将域名交给代理解析。建立隧道限时 15 秒。macOS 文件窗口复用主连接，Windows 独立连接和交互式 SFTP 使用相同代理参数。代理失败时不尝试直连。
 
-认证代理额外保存 `proxyUser` 和 `proxyPasswordRef`。Windows 主机记录在代理后追加这两列。密码与 SSH 登录密码分开保存。macOS 设置助手通过匿名管道把凭据交给 `xst-proxy` 写入钥匙串，Windows 使用凭据管理器。连接命令仅追加随机引用，转发程序用完整代理地址和引用读取凭据。HTTP 和 HTTPS 的 CONNECT 使用 Basic，SOCKS5 使用 RFC 1929。凭据缺失或认证被拒时终止连接。替换凭据先写新条目，配置保存成功后清理旧条目。
+认证代理额外保存 `proxyUser` 和 `proxyPasswordRef`。密码与 SSH 登录密码分开保存。macOS 设置助手通过匿名管道把凭据交给 `xst-proxy` 写入钥匙串，Windows 使用凭据管理器。连接命令仅追加随机引用，转发程序用完整代理地址和引用读取凭据。HTTP 和 HTTPS 的 CONNECT 使用 Basic，SOCKS5 使用 RFC 1929。凭据缺失或认证被拒时终止连接。替换凭据先写新条目，配置保存成功后清理旧条目。
 
 ### macOS SSH 认证
 
 远程主机未设置 `passwordRef` 时沿用私钥与 OpenSSH 配置。值为 `prompt` 时在终端输入密码，UUID 则引用当前用户钥匙串中的凭据。引用与主机 ID、地址、用户名和端口绑定。保存新密码时先创建独立凭据，配置写入成功后删除旧凭据，写入失败时回收新凭据。
 
-[Session.swift](../apps/macos/Session.swift) 仅向系统 SSH 传递凭据引用和辅助程序路径。由 [设置助手](../apps/macos/settings-helper/Main.swift) 处理 OpenSSH 的密码询问，[SSHPassword.swift](../apps/macos/SSHPassword.swift) 校验调用进程并访问钥匙串。主机指纹确认仍交给用户，SFTP 继续复用已认证的控制套接字。布局只记录主机 ID。
+[Session.swift](../apps/macos/Session.swift) 仅向系统 SSH 传递凭据引用和辅助程序路径。由 [设置助手](../apps/macos/settings-helper/Main.swift) 处理 OpenSSH 的密码询问，[SSHPassword.swift](../apps/macos/SSHPassword.swift) 校验调用进程并访问钥匙串。主机指纹确认仍交给用户，SFTP 继续复用已认证的控制套接字。布局通过主机 ID 查找当前配置。
 
 ## 从空目录到公开预览
 

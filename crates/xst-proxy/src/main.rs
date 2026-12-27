@@ -132,8 +132,39 @@ async fn connect(
     Ok(stream)
 }
 
+// The settings UI supplies the draft through an anonymous pipe. Credentials
+// never travel in argv, and this command cannot look up stored passwords.
+async fn test_proxy(input: &[u8]) -> Result<u128> {
+    let (url, fields) = input.split_at(input.iter().position(|&b| b == 0).ok_or("missing proxy")?);
+    let url = std::str::from_utf8(url)?;
+    let auth = match &fields[1..] {
+        b"\0" => None,
+        pair => Some(credentials::parse(pair)?),
+    };
+    let start = std::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        connect(url, "github.com", 443, auth),
+    )
+    .await??;
+    Ok(start.elapsed().as_millis())
+}
+
 async fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if matches!(args.as_slice(), [action] if action == "--test") {
+        let mut input = Vec::new();
+        tokio::io::stdin()
+            .take(4097)
+            .read_to_end(&mut input)
+            .await?;
+        if input.len() > 4096 {
+            return Err("proxy settings too long".into());
+        }
+        let elapsed = test_proxy(&input).await?;
+        println!("{elapsed}");
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     if let [action, key] = args.as_slice() {
         return credentials::update(action, key);
@@ -191,6 +222,38 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn settings_probe_checks_connect_and_authentication() {
+        for (pair, status) in [("\0", 200), ("user\0pass", 200), ("user\0pass", 407)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let input = format!("http://{}\0{pair}", listener.local_addr().unwrap());
+            let peer = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                let text = String::from_utf8(request).unwrap();
+                assert!(text.starts_with("CONNECT github.com:443 HTTP/1.1\r\n"));
+                assert_eq!(
+                    text.contains("Proxy-Authorization: Basic dXNlcjpwYXNz"),
+                    pair != "\0"
+                );
+                stream
+                    .write_all(format!("HTTP/1.1 {status} test\r\n\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(test_proxy(input.as_bytes()), peer);
+            assert_eq!(result.is_ok(), status == 200);
+        }
+        assert!(
+            test_proxy(b"http://localhost:80\0username\0")
+                .await
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn connect_preserves_pipelined_banner_and_formats_ipv6() {

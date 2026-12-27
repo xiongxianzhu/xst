@@ -25,6 +25,8 @@
 #include <tuple>
 #include <type_traits>
 #include "session.hpp"
+#include "session_environment.hpp"
+#include "ssh_resize.hpp"
 #include "chrome.hpp"
 #include "remote_theme.hpp"
 #include "xst_core.h"
@@ -32,6 +34,8 @@
 #include "../common/pane_drop.h"
 #include "glass_mask.hpp"
 #include "glass.hpp"
+#include "json_file.hpp"
+#include "host_json.hpp"
 using Microsoft::WRL::ComPtr;
 static ComPtr<ID2D1Factory1> d2d;
 static ComPtr<IDWriteFactory> dw;
@@ -108,15 +112,24 @@ static void applyWindowIcons(HWND window) {
     }
 }
 
+struct GridRaster {
+    ComPtr<ID2D1BitmapRenderTarget> target;
+    int first = 0;
+    bool selected = false;
+};
+
 struct Pane {
     static inline uint64_t nextId = 0;
     const uint64_t id = ++nextId;
     Session session;
+    SshResize sshResize;
     std::wstring shell, directory;
     std::optional<RemoteHost> remote;
+    bool detachedHost = false;
     bool interactiveSftp = false;
     bool searching = false;
     Grid *grid = xst_new(80, 24);
+    GridRaster raster;
     int cols = 80, rows = 24;
     uint64_t anchor = 0, head = 0;
     std::wstring title = L"PowerShell";
@@ -200,6 +213,7 @@ struct Pane {
             return;
         auto bytes = utf8(store->take());
         if (!bytes.empty()) {
+            sshResize.cancel();
             xst_scroll(grid, -1000000);
             anchor = head = 0;
             session.send(bytes.data(), bytes.size());
@@ -232,6 +246,269 @@ template <class F> static void visit(Node *n, F f) {
         visit(n->b.get(), f);
     }
 }
+namespace saved_layout {
+using namespace winrt::Windows::Data::Json;
+namespace fs = std::filesystem;
+
+static fs::path path() { return settingsPath().parent_path() / L"layout.json"; }
+
+static JsonObject describePane(const Pane &pane) {
+    JsonObject result;
+    result.SetNamedValue(L"shell", JsonValue::CreateStringValue(pane.shell));
+    result.SetNamedValue(L"directory", JsonValue::CreateStringValue(pane.directory));
+    if (pane.remote) {
+        const auto &host = *pane.remote;
+        if (pane.detachedHost || host.id.empty()) result.SetNamedValue(L"profile", hostJson(host));
+        else result.SetNamedValue(L"remoteHost", JsonValue::CreateStringValue(host.id));
+        if (pane.interactiveSftp) result.SetNamedValue(L"sftp", JsonValue::CreateBooleanValue(true));
+    }
+    return result;
+}
+
+static JsonObject describeNode(const Node &node, const Pane *active, int &index, int &selected) {
+    if (!node.pane) {
+        JsonObject split;
+        split.SetNamedValue(L"vertical", JsonValue::CreateBooleanValue(node.side));
+        split.SetNamedValue(L"ratio", JsonValue::CreateNumberValue(node.ratio));
+        split.SetNamedValue(L"first", describeNode(*node.a, active, index, selected));
+        split.SetNamedValue(L"second", describeNode(*node.b, active, index, selected));
+        return split;
+    }
+    if (node.pane.get() == active) selected = index;
+    ++index;
+    auto leaf = describePane(*node.pane);
+    if (!node.caption.empty()) leaf.SetNamedValue(L"title", JsonValue::CreateStringValue(node.caption));
+    if (!node.underneath.empty()) {
+        JsonArray layers;
+        for (auto &pane : node.underneath) layers.Append(describePane(*pane));
+        leaf.SetNamedValue(L"underneath", layers);
+    }
+    return leaf;
+}
+
+static bool save(const Page &tab, bool replace = true) try {
+    JsonObject document;
+    int index = 0, selected = -1;
+    document.SetNamedValue(L"version", JsonValue::CreateNumberValue(1));
+    document.SetNamedValue(L"platform", JsonValue::CreateStringValue(L"windows"));
+    document.SetNamedValue(L"name", JsonValue::CreateStringValue(tab.name));
+    document.SetNamedValue(L"root", describeNode(*tab.root, tab.active, index, selected));
+    if (selected < 0) return false;
+    document.SetNamedValue(L"active", JsonValue::CreateNumberValue(selected));
+    return json_file::write(path(), document, replace);
+} catch (const winrt::hresult_error &) {
+    return false;
+}
+
+static std::wstring field(const JsonObject &obj, const wchar_t *name) {
+    std::wstring value(obj.GetNamedString(name));
+    if (value.find_first_of(L"\r\n\0", 0, 3) != value.npos) throw winrt::hresult_invalid_argument();
+    return value;
+}
+
+// Resolve every leaf before launching any child processes. A missing host must
+// never turn a remote pane into a local command or refer to a different host.
+struct Reader {
+    bool native = false;
+    size_t nodes = 0;
+    std::vector<Pane *> leaves;
+    std::optional<std::vector<RemoteHost>> hosts;
+    std::wstring error;
+
+    std::unique_ptr<Pane> pane(const JsonObject &obj) {
+        auto shell = field(obj, L"shell"), directory = field(obj, L"directory");
+        if (shell.empty() || obj.HasKey(L"first") || obj.HasKey(L"second") ||
+            obj.HasKey(L"vertical") || obj.HasKey(L"ratio")) return {};
+        auto p = std::make_unique<Pane>();
+        if (obj.HasKey(L"remoteHost")) {
+            if (obj.HasKey(L"profile")) return {};
+            auto id = field(obj, L"remoteHost");
+            if (!hosts) hosts = remoteHosts(error);
+            if (!error.empty()) return {};
+            auto it = std::find_if(hosts->begin(), hosts->end(),
+                [&](const RemoteHost &h) { return !_wcsicmp(h.id.c_str(), id.c_str()); });
+            if (it == hosts->end()) {
+                error = L"布局引用的远程主机不存在，请检查 ssh-hosts.json。";
+                return {};
+            }
+            p->remote = *it;
+        } else if (obj.HasKey(L"profile")) {
+            p->remote = hostFromJson(obj.GetNamedObject(L"profile"));
+            if (!p->remote) return {};
+            p->detachedHost = true;
+        }
+        p->interactiveSftp = obj.HasKey(L"sftp") && obj.GetNamedBoolean(L"sftp");
+        if (p->remote) {
+            p->shell = p->interactiveSftp ? L"sftp" : L"ssh";
+        } else {
+            if (p->interactiveSftp) return {};
+            p->shell = native ? shell : config.at(L"shell");
+        }
+        if (native) p->directory = std::move(directory);
+        return p;
+    }
+
+    std::unique_ptr<Node> node(const JsonObject &obj, unsigned depth) {
+        if (depth > 64 || ++nodes > 511) return {};
+        auto result = std::make_unique<Node>();
+        if (obj.HasKey(L"shell")) {
+            if (obj.HasKey(L"title")) result->caption = field(obj, L"title");
+            if (result->caption.size() > 128) return {};
+            if (obj.HasKey(L"underneath")) {
+                auto layers = obj.GetNamedArray(L"underneath");
+                if (layers.Size() > 511 - nodes) return {};
+                nodes += layers.Size();
+                for (auto item : layers) {
+                    auto layer = item.GetObject();
+                    if (layer.HasKey(L"underneath")) return {};
+                    auto covered = pane(layer);
+                    if (!covered) return {};
+                    result->underneath.push_back(std::move(covered));
+                }
+            }
+            result->pane = pane(obj);
+            if (!result->pane) return {};
+            leaves.push_back(result->pane.get());
+        } else {
+            for (auto key : {L"remoteHost", L"profile", L"underneath", L"sftp", L"directory", L"title"})
+                if (obj.HasKey(key)) return {};
+            result->side = obj.GetNamedBoolean(L"vertical");
+            result->ratio = obj.GetNamedNumber(L"ratio");
+            if (!(result->ratio >= 0 && result->ratio <= 1)) return {};
+            result->a = node(obj.GetNamedObject(L"first"), depth + 1);
+            if (!result->a) return {};
+            result->b = node(obj.GetNamedObject(L"second"), depth + 1);
+            if (!result->b) return {};
+        }
+        return result;
+    }
+};
+
+static bool load(Page &tab, std::wstring &error) try {
+    auto file = path();
+    std::error_code ec;
+    if (fs::file_size(file, ec) > 4 * 1024 * 1024 || ec) return false;
+    bool missing;
+    auto document = json_file::read(file, missing);
+    if (!document || document.GetNamedNumber(L"version") != 1) return false;
+    auto platform = field(document, L"platform");
+    if (platform != L"windows" && platform != L"macos") return false;
+    auto active = document.GetNamedNumber(L"active");
+    if (!(active >= 0 && active < 256 && std::floor(active) == active)) return false;
+    tab.name = field(document, L"name");
+    Reader reader;
+    reader.native = platform == L"windows";
+    tab.root = reader.node(document.GetNamedObject(L"root"), 0);
+    if (!tab.root || active >= reader.leaves.size()) {
+        error = reader.error;
+        return false;
+    }
+    tab.active = reader.leaves[static_cast<size_t>(active)];
+    return true;
+} catch (const winrt::hresult_error &) {
+    return false;
+}
+
+static std::unique_ptr<Pane> readLegacyPane(std::istream &in, const std::string &kind, bool &active) {
+    auto pane = std::make_unique<Pane>();
+    if (kind == "remote" || kind == "remote-password" || kind == "remote-profile" || kind == "remote-proxy-auth") {
+        bool sftp;
+        unsigned port;
+        std::string name, host, user, key;
+        if (!(in >> active >> sftp >> port >> std::quoted(name) >> std::quoted(host) >> std::quoted(user)
+                >> std::quoted(key)) || port > 65535) return {};
+        RemoteHost h{wide(name.data(), int(name.size())), wide(host.data(), int(host.size())),
+                     wide(user.data(), int(user.size())), wide(key.data(), int(key.size())), uint16_t(port)};
+        if (kind != "remote") {
+            std::string ref; if (!(in >> std::quoted(ref))) return {};
+            h.passwordRef=wide(ref.data(),int(ref.size()));
+        }
+        if (kind == "remote-profile" || kind == "remote-proxy-auth") {
+            std::string group, proxy;
+            if (!(in >> std::quoted(group) >> std::quoted(proxy))) return {};
+            h.group=wide(group.data(),int(group.size()));
+            h.proxy=wide(proxy.data(),int(proxy.size()));
+        }
+        if (kind == "remote-proxy-auth") {
+            std::string userName, reference;
+            if (!(in >> std::quoted(userName) >> std::quoted(reference)) || reference.empty()) return {};
+            h.proxyUser=wide(userName.data(),int(userName.size()));
+            h.proxyPasswordRef=wide(reference.data(),int(reference.size()));
+        }
+        if (!validRemoteHost(h)) return {};
+        pane->remote = std::move(h);
+        pane->interactiveSftp = sftp;
+        pane->shell = sftp ? L"sftp" : L"ssh";
+    } else if (kind == "pane") {
+        std::string shell, cwd;
+        if (!(in >> active >> std::quoted(shell) >> std::quoted(cwd)) || shell.empty()) return {};
+        pane->shell = wide(shell.data(), int(shell.size()));
+        pane->directory = wide(cwd.data(), int(cwd.size()));
+    } else return {};
+    return pane;
+}
+static std::unique_ptr<Node> readLegacyNode(std::istream &in, Page &tab, int depth, size_t &count) {
+    std::string kind;
+    if (depth > 64 || ++count > 511 || !(in >> kind)) return {};
+    std::string caption;
+    if (kind=="title") {
+        if (!(in >> std::quoted(caption) >> kind) || caption.size()>512 ||
+            caption.find_first_of("\r\n")!=std::string::npos || kind=="right" || kind=="down") return {};
+    }
+    if (kind == "pane" || kind == "remote" || kind == "remote-password" || kind == "remote-profile" || kind == "remote-proxy-auth" || kind == "layers") {
+        auto node = std::make_unique<Node>();
+        node->caption=wide(caption.data(),int(caption.size()));
+        if (node->caption.size()>128) return {};
+        bool active = false;
+        if (kind == "layers") {
+            size_t covered;
+            if (!(in >> covered) || covered > 511 - count) return {};
+            count += covered;
+            for (size_t i = 0; i < covered; ++i) {
+                if (!(in >> kind)) return {};
+                auto under = readLegacyPane(in, kind, active);
+                if (!under || active) return {};
+                node->underneath.push_back(std::move(under));
+            }
+            if (!(in >> kind)) return {};
+        }
+        node->pane = readLegacyPane(in, kind, active);
+        if (!node->pane) return {};
+        if (active || !tab.active) tab.active = node->pane.get();
+        return node;
+    }
+    auto node = std::make_unique<Node>();
+    node->side = kind == "right";
+    if ((!node->side && kind != "down") || !(in >> node->ratio) ||
+        !(node->ratio >= 0 && node->ratio <= 1)) return {};
+    node->a = readLegacyNode(in, tab, depth + 1, count);
+    if (!node->a) return {};
+    node->b = readLegacyNode(in, tab, depth + 1, count);
+    if (!node->b) return {};
+    return node;
+}
+
+// Import only from this configuration directory. Keep the source for rollback
+// and never overwrite a newer file, even if another instance won the race.
+static bool migrate() {
+    const auto file = path();
+    const auto old = file.parent_path() / L"layout.txt";
+    std::error_code ec;
+    if (fs::exists(file, ec)) return true;
+    if (ec || !fs::exists(old, ec)) return !ec;
+    if (fs::file_size(old, ec) > 4 * 1024 * 1024 || ec) return false;
+    std::ifstream in(old, std::ios::binary);
+    std::string version, name;
+    Page tab;
+    size_t count = 0;
+    if (!(in >> version >> std::quoted(name)) || version != "xst-layout-1") return false;
+    tab.root = readLegacyNode(in, tab, 0, count);
+    if (!tab.root || !(in >> std::ws).eof()) return false;
+    tab.name = wide(name.data(), int(name.size()));
+    return save(tab, false) || fs::is_regular_file(file, ec);
+}
+} // namespace saved_layout
+
 static std::unique_ptr<Node> *find(std::unique_ptr<Node> &node, Pane *p) {
     if (node->pane)
         return node->pane.get() == p ? &node : nullptr;
@@ -350,6 +627,8 @@ struct Workspace {
     ComPtr<ID2D1Layer> wallpaperLayer;
     int opacity = 100;
     void releaseCanvas() {
+        for (auto &tab : pages)
+            visit(tab.root.get(), [](Node *n) { n->pane->raster = {}; });
         wallpaper.Reset();
         wallpaperLayer.Reset();
         brush.Reset();
@@ -384,6 +663,8 @@ struct Workspace {
     uint64_t scrollDragPane = 0;
     int thumbGrabOffset = 0;
     Node *divider = nullptr;
+    bool sizingWindow = false;
+    bool resizeRegion = false;
     int dividerGrabOffset = 0;
     uint64_t pressedPane = 0;
     PanePreview panePreview;
@@ -448,6 +729,7 @@ struct Workspace {
     ComPtr<IDWriteTextFormat> captionFont;
     std::wstring searchText;
     bool searchPending = false;
+    bool outputPending = false;
     ULONGLONG searchUpdated = 0;
     Page &page() { return pages[index]; }
     bool startPane(Pane &pane) {
@@ -484,29 +766,14 @@ struct Workspace {
             }
         }
         std::vector<wchar_t> env;
-        if (pane.remote && !pane.remote->passwordRef.empty()) {
-            wchar_t self[32768];
-            DWORD length=GetModuleFileNameW(nullptr,self,DWORD(std::size(self)));
-            if (!length || length >= std::size(self)) return false;
-            const auto &h=*pane.remote;
-            std::vector<std::wstring> vars{std::wstring(L"SSH_ASKPASS=")+self,L"SSH_ASKPASS_REQUIRE=force",
-                L"XST_SFTP_ASKPASS_HOST="+(h.user.empty()?h.host:h.user+L"@"+h.host),
-                L"XST_SSH_PORT="+std::to_wstring(h.port),L"XST_SSH_CREDENTIAL="+h.passwordRef};
-            auto inherited=GetEnvironmentStringsW();
-            if (!inherited) return false;
-            for (const wchar_t *item=inherited;*item;item+=wcslen(item)+1) {
-                bool replaced=false;
-                for (size_t i=0;i<5;++i)
-                    if (!_wcsnicmp(item,vars[i].c_str(),vars[i].find(L'=')+1)) replaced=true;
-                if (!replaced) vars.emplace_back(item);
-            }
-            FreeEnvironmentStringsW(inherited);
-            std::sort(vars.begin(),vars.end(),[](const auto &a,const auto &b){return _wcsicmp(a.c_str(),b.c_str())<0;});
-            for (auto &v:vars) env.insert(env.end(),v.c_str(),v.c_str()+v.size()+1);
-            env.push_back(0);
+        auto error = session_environment::forPane(pane.remote, config, env);
+        if (!error.empty()) {
+            showAppError(hwnd, L"启动终端", error.c_str());
+            return false;
         }
-        HRESULT hr = pane.session.start(command, {80, 24}, directory.empty() ? nullptr : directory.c_str(),
-                                        program.empty() ? nullptr : program.c_str(), env.empty()?nullptr:env.data());
+        HRESULT hr = pane.session.start(command, {SHORT(pane.cols), SHORT(pane.rows)}, directory.empty() ? nullptr : directory.c_str(),
+                                        program.empty() ? nullptr : program.c_str(), env.empty()?nullptr:env.data(), hwnd);
+        if (!env.empty()) SecureZeroMemory(env.data(), env.size() * sizeof(wchar_t));
         if (FAILED(hr)) {
             wchar_t msg[128];
             swprintf_s(msg, L"Shell 启动失败 (0x%08lx)", hr);
@@ -528,14 +795,28 @@ struct Workspace {
         }
         return true;
     }
+    int barHeight(bool single) const { return dip(hwnd, single ? 36 : 78); }
+    RECT newTabBounds() const {
+        RECT r{};
+        GetClientRect(hwnd, &r);
+        r.left += leftInset;
+        r.right -= rightInset;
+        r.top = barHeight(pages.empty());
+        return r;
+    }
     std::unique_ptr<Node> makePane(const RemoteHost *host = nullptr, bool sftp = false,
-                                   const wchar_t *initialDirectory = L"") {
+                                   const wchar_t *initialDirectory = L"", const Node *replace = nullptr) {
         auto node = std::make_unique<Node>();
         node->pane = std::make_unique<Pane>();
         node->pane->shell = host ? (sftp ? L"sftp" : L"ssh") : config[L"shell"];
         if (host) node->pane->remote = *host;
         node->pane->interactiveSftp = sftp;
         node->pane->directory = pages.empty() ? initialDirectory : page().active->directory;
+        // Negotiate the real PTY size on login, before the first prompt arrives.
+        if (host) {
+            if (replace) node->caption = replace->caption;
+            layoutNode(node.get(), replace ? replace->bounds : newTabBounds(), true);
+        }
         if (!startPane(*node->pane)) return {};
         return node;
     }
@@ -608,139 +889,18 @@ struct Workspace {
         SetFocus(hwnd);
         InvalidateRect(hwnd, nullptr, FALSE);
     }
-    void writePane(std::ostream &out, const Pane &p) {
-        if (p.remote) {
-            const auto &h = *p.remote;
-            const char *kind = !h.proxyPasswordRef.empty() ? "remote-proxy-auth " :
-                !h.proxy.empty() || !h.group.empty() ? "remote-profile " :
-                h.passwordRef.empty() ? "remote " : "remote-password ";
-            out << kind << (&p == page().active) << ' ' << p.interactiveSftp << ' ' << h.port
-                << ' ' << std::quoted(utf8(h.name)) << ' ' << std::quoted(utf8(h.host))
-                << ' ' << std::quoted(utf8(h.user)) << ' ' << std::quoted(utf8(h.identity));
-            if (!h.proxy.empty() || !h.group.empty())
-                out << ' ' << std::quoted(utf8(h.passwordRef)) << ' ' << std::quoted(utf8(h.group)) << ' ' << std::quoted(utf8(h.proxy));
-            else if (!h.passwordRef.empty()) out << ' ' << std::quoted(utf8(h.passwordRef));
-            if (!h.proxyPasswordRef.empty())
-                out << ' ' << std::quoted(utf8(h.proxyUser)) << ' ' << std::quoted(utf8(h.proxyPasswordRef));
-            out << '\n';
-        } else {
-            out << "pane " << (&p == page().active) << ' ' << std::quoted(utf8(p.shell))
-                << ' ' << std::quoted(utf8(p.directory)) << '\n';
-        }
-    }
-    void writeNode(std::ostream &out, const Node &node) {
-        if (node.pane) {
-            if (!node.caption.empty()) out << "title " << std::quoted(utf8(node.caption)) << '\n';
-            if (!node.underneath.empty()) {
-                out << "layers " << node.underneath.size() << '\n';
-                for (const auto &under : node.underneath) writePane(out, *under);
-            }
-            writePane(out, *node.pane);
-        } else {
-            out << (node.side ? "right " : "down ") << node.ratio << '\n';
-            writeNode(out, *node.a);
-            writeNode(out, *node.b);
-        }
-    }
-    std::unique_ptr<Pane> readPane(std::istream &in, const std::string &kind, bool &active) {
-        auto pane = std::make_unique<Pane>();
-        if (kind == "remote" || kind == "remote-password" || kind == "remote-profile" || kind == "remote-proxy-auth") {
-            bool sftp;
-            unsigned port;
-            std::string name, host, user, key;
-            if (!(in >> active >> sftp >> port >> std::quoted(name) >> std::quoted(host) >> std::quoted(user)
-                    >> std::quoted(key)) || port > 65535) return {};
-            RemoteHost h{wide(name.data(), int(name.size())), wide(host.data(), int(host.size())),
-                         wide(user.data(), int(user.size())), wide(key.data(), int(key.size())), uint16_t(port)};
-            if (kind != "remote") {
-                std::string ref; if (!(in >> std::quoted(ref))) return {};
-                h.passwordRef=wide(ref.data(),int(ref.size()));
-            }
-            if (kind == "remote-profile" || kind == "remote-proxy-auth") {
-                std::string group, proxy;
-                if (!(in >> std::quoted(group) >> std::quoted(proxy))) return {};
-                h.group=wide(group.data(),int(group.size()));
-                h.proxy=wide(proxy.data(),int(proxy.size()));
-            }
-            if (kind == "remote-proxy-auth") {
-                std::string userName, reference;
-                if (!(in >> std::quoted(userName) >> std::quoted(reference)) || reference.empty()) return {};
-                h.proxyUser=wide(userName.data(),int(userName.size()));
-                h.proxyPasswordRef=wide(reference.data(),int(reference.size()));
-            }
-            if (!validRemoteHost(h)) return {};
-            pane->remote = std::move(h);
-            pane->interactiveSftp = sftp;
-            pane->shell = sftp ? L"sftp" : L"ssh";
-        } else if (kind == "pane") {
-            std::string shell, cwd;
-            if (!(in >> active >> std::quoted(shell) >> std::quoted(cwd)) || shell.empty()) return {};
-            pane->shell = wide(shell.data(), int(shell.size()));
-            pane->directory = wide(cwd.data(), int(cwd.size()));
-        } else return {};
-        return pane;
-    }
-    std::unique_ptr<Node> readNode(std::istream &in, Page &tab, int depth, size_t &count) {
-        std::string kind;
-        if (depth > 64 || ++count > 511 || !(in >> kind)) return {};
-        std::string caption;
-        if (kind=="title") {
-            if (!(in >> std::quoted(caption) >> kind) || caption.size()>512 ||
-                caption.find_first_of("\r\n")!=std::string::npos || kind=="right" || kind=="down") return {};
-        }
-        if (kind == "pane" || kind == "remote" || kind == "remote-password" || kind == "remote-profile" || kind == "remote-proxy-auth" || kind == "layers") {
-            auto node = std::make_unique<Node>();
-            node->caption=wide(caption.data(),int(caption.size()));
-            if (node->caption.size()>128) return {};
-            bool active = false;
-            if (kind == "layers") {
-                size_t covered;
-                if (!(in >> covered) || covered > 511 - count) return {};
-                count += covered;
-                for (size_t i = 0; i < covered; ++i) {
-                    if (!(in >> kind)) return {};
-                    auto under = readPane(in, kind, active);
-                    if (!under || active) return {};
-                    node->underneath.push_back(std::move(under));
-                }
-                if (!(in >> kind)) return {};
-            }
-            node->pane = readPane(in, kind, active);
-            if (!node->pane) return {};
-            if (active || !tab.active) tab.active = node->pane.get();
-            return node;
-        }
-        auto node = std::make_unique<Node>();
-        node->side = kind == "right";
-        if ((!node->side && kind != "down") || !(in >> node->ratio) ||
-            !(node->ratio >= 0 && node->ratio <= 1)) return {};
-        node->a = readNode(in, tab, depth + 1, count);
-        if (!node->a) return {};
-        node->b = readNode(in, tab, depth + 1, count);
-        if (!node->b) return {};
-        return node;
-    }
     void savedLayout(bool restore) {
-        auto path = settingsPath().parent_path() / L"layout.txt";
         if (!restore) {
-            std::ostringstream out;
-            out << "xst-layout-1 " << std::quoted(utf8(page().name)) << '\n';
-            writeNode(out, *page().root);
-            if (!writeAtomic(path, out.str())) showAppError(hwnd,L"xst",L"无法保存布局。");
+            if (!saved_layout::save(page())) showAppError(hwnd,L"xst",L"无法保存布局。");
             return;
         }
-        std::error_code ec;
-        auto length = std::filesystem::file_size(path, ec);
-        std::ifstream in(path, std::ios::binary);
-        std::string version, name;
         Page tab;
-        size_t count = 0;
-        if (!ec && length <= 4 * 1024 * 1024 && in >> version >> std::quoted(name) && version == "xst-layout-1")
-            tab.root = readNode(in, tab, 0, count);
-        if (!tab.root || !(in >> std::ws).eof()) {
-            showAppError(hwnd,L"xst",L"无法读取已存布局。");
+        std::wstring error;
+        if (!saved_layout::load(tab, error)) {
+            showAppError(hwnd,L"xst",error.empty()?L"无法读取已存布局，请检查 layout.json。":error.c_str());
             return;
         }
+        layoutNode(tab.root.get(), newTabBounds(), true);
         bool started = true;
         visit(tab.root.get(), [&](Node *node) {
             for (auto &under : node->underneath)
@@ -748,7 +908,6 @@ struct Workspace {
             if (started) started = startPane(*node->pane);
         });
         if (!started) return;
-        tab.name = wide(name.data(), int(name.size()));
         insertTabAfterCurrent(std::move(tab));
     }
     void focusInput() {
@@ -760,22 +919,31 @@ struct Workspace {
         if (GetFocus() == hwnd)
             textManager->SetFocus(page().active->document.Get());
     }
-    void layoutNode(Node *n, RECT r) {
+    bool resizingGrid() const {
+        return sizingWindow || divider ||
+            std::any_of(tools.begin(), tools.end(), [](const auto &tool) { return tool.second->resizingDock(); });
+    }
+    void layoutNode(Node *n, RECT r, bool initial = false) {
         n->bounds = r;
         if (n->pane) {
             Pane &p = *n->pane;
             n->contentTop=r.top+(n->caption.empty() ? pad : dip(hwnd,28));
+            // Clip the old grid to the moving viewport. Commit the grid and PTY together on release.
+            if (!initial && resizingGrid()) return;
             int cols = std::clamp<int>((r.right - r.left - 2 * pad) / cw, 1, 1000);
             int rows = std::clamp<int>((r.bottom - n->contentTop - pad) / ch, 1, 500);
             auto fit = [&](Pane &pane) {
                 if (cols == pane.cols && rows == pane.rows) return;
                 // Interpret queued output using the grid dimensions it was written for.
-                pollPane(pane, true);
+                if (!initial) {
+                    pollPane(pane, true);
+                    if (pane.remote && !pane.interactiveSftp) pane.sshResize.begin(pane.grid, pane.cols, cols);
+                }
                 pane.cols = cols;
                 pane.rows = rows;
                 pane.anchor = pane.head = 0;
                 xst_resize(pane.grid, cols, rows);
-                pane.session.resize({SHORT(cols), SHORT(rows)});
+                if (!initial) pane.session.resize({SHORT(cols), SHORT(rows)});
             };
             fit(p);
             for (auto &under : n->underneath) fit(*under);
@@ -790,34 +958,33 @@ struct Workspace {
             a.bottom = r.top + LONG((r.bottom - r.top) * n->ratio);
             b.top = std::min(r.bottom, a.bottom + gutter);
         }
-        layoutNode(n->a.get(), a);
-        layoutNode(n->b.get(), b);
+        layoutNode(n->a.get(), a, initial);
+        layoutNode(n->b.get(), b, initial);
     }
     void layout() {
         RECT r;
         GetClientRect(hwnd, &r);
-        bar = dip(hwnd, pages.size() == 1 && page().name.empty() ? 36 : 78);
+        bar = barHeight(pages.size() == 1 && page().name.empty());
         if (toolbar)
             toolbar->resize(r.right, bar);
         if (canvas && r.right>0 && r.bottom>0) {
             auto size=canvas->GetPixelSize();
-            if (size.width!=r.right || size.height!=r.bottom) {
-                if (glass.chain) {
-                    if (!glass.resize(r.right,r.bottom)) releaseSurface();
-                } else {
-                    ComPtr<ID2D1HwndRenderTarget> direct;
-                    if (FAILED(canvas.As(&direct)) || FAILED(direct->Resize(D2D1::SizeU(r.right,r.bottom))))
-                        releaseCanvas();
-                }
+            if (glass.chain) {
+                if (!glass.resize(r.right,r.bottom,sizingWindow)) releaseSurface();
+            } else if (size.width!=r.right || size.height!=r.bottom) {
+                ComPtr<ID2D1HwndRenderTarget> direct;
+                if (FAILED(canvas.As(&direct)) || FAILED(direct->Resize(D2D1::SizeU(r.right,r.bottom))))
+                    releaseCanvas();
             }
         }
         r.top = std::min<LONG>(bar, r.bottom);
         leftInset=rightInset=0;
         const bool separate=separateTools();
         const bool opposite=separate && !tools.at(ResourceMonitor)->detached() && !tools.at(OtpCodes)->detached();
-        if (opposite && r.right>0 && r.right<dip(hwnd,660))
+        const bool twoDocks = opposite && r.right >= dip(hwnd,660);
+        if (opposite && r.right>0 && !twoDocks)
             tools.at(docked==ResourceMonitor ? OtpCodes : ResourceMonitor)->detach();
-        const int limit=opposite ? (r.right-dip(hwnd,164))/2 : r.right;
+        const int limit=(r.right-dip(hwnd,164))/(twoDocks ? 2 : 1);
         for (auto &[id,panel]:tools) {
             bool show=separate || panel->detached() || id==docked;
             int inset=panel->place(r.right,r.top,r.bottom-r.top,dark,show,tools.size()==2 && !separate,limit);
@@ -833,7 +1000,7 @@ struct Workspace {
             else paneEditor->place(editorBounds(find(page().root,page().active)->get()));
         }
         layoutFind();
-        if (findBar) updateFind();
+        if (findBar && !resizingGrid()) updateFind();
         InvalidateRect(hwnd, nullptr, FALSE);
     }
     void tabText(size_t i) {
@@ -849,6 +1016,8 @@ struct Workspace {
         if (i >= pages.size())
             return;
         cancelPaneMove();
+        if (i != index && index < pages.size())
+            visit(page().root.get(), [](Node *n) { n->pane->raster = {}; });
         index = i;
         page().completed = false;
         divider = nullptr;
@@ -874,9 +1043,10 @@ struct Workspace {
         return true;
     }
     void connectHere(const RemoteHost &host) {
-        auto pane = makePane(&host);
-        if (!pane) return;
         auto &leaf = *find(page().root, page().active);
+        auto pane = makePane(&host, false, L"", leaf.get());
+        if (!pane) return;
+        leaf->pane->raster = {};
         leaf->underneath.push_back(std::move(leaf->pane));
         leaf->pane = std::move(pane->pane);
         page().active = leaf->pane.get();
@@ -1213,10 +1383,9 @@ struct Workspace {
         props.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED);
         props.dpiX = props.dpiY = 96;
         if (r.right<=0 || r.bottom<=0) return;
-        if (opacity>0 && opacity<100) {
-            if (glass.create(hwnd,d2d.Get(),r.right,r.bottom)) canvas=glass.context.get();
-            else glass.reset();
-        }
+        if (glass.create(hwnd,d2d.Get(),r.right,r.bottom,opacity>0 && opacity<100))
+            canvas=glass.context.get();
+        else glass.reset();
         if (!canvas) {
             ComPtr<ID2D1HwndRenderTarget> direct;
             if (FAILED(d2d->CreateHwndRenderTarget(props,
@@ -1242,20 +1411,22 @@ struct Workspace {
                 canvas->CreateBitmapFromWicBitmap(converted.Get(), &wallpaper);
         }
     }
-    void fill(float x, float y, float w, float h, unsigned rgb) {
+    void fill(float x, float y, float w, float h, unsigned rgb, ID2D1RenderTarget *target = nullptr) {
         brush->SetColor(D2D1::ColorF(rgb));
-        canvas->FillRectangle(D2D1::RectF(x, y, x + w, y + h), brush.Get());
+        (target ? target : canvas.Get())->FillRectangle(D2D1::RectF(x, y, x + w, y + h), brush.Get());
     }
     struct Paint {
         Workspace *ws;
-        Node *n;
+        Pane *pane;
+        ID2D1RenderTarget *target;
+        int left, top;
         int row;
         uint64_t origin;
     };
     static void cell(void *ctx, uint32_t col, const uint8_t *bytes, size_t len, uint8_t width, XStyle style) {
         auto &d = *static_cast<Paint *>(ctx);
         Workspace &w = *d.ws;
-        Pane &p = *d.n->pane;
+        Pane &p = *d.pane;
         uint64_t pos = d.origin + d.row * (p.cols + 1) + col;
         bool sel = pos < std::max(p.head, p.anchor) && pos + width > std::min(p.head, p.anchor);
         bool highlighted = style.flags & (XST_SEARCH_MATCH | XST_SEARCH_CURRENT);
@@ -1273,9 +1444,9 @@ struct Workspace {
             fg = 0x171717;
             bg = style.flags & XST_SEARCH_CURRENT ? 0xffa033 : 0xffda57;
         }
-        float x = d.n->bounds.left + w.pad + col * w.cw, y = d.n->contentTop + d.row * w.ch;
+        float x = d.left + col * w.cw, y = d.top;
         if (sel || highlighted || style.bg != UINT32_MAX || (style.flags & 4))
-            w.fill(x, y, width * w.cw, w.ch, bg);
+            w.fill(x, y, width * w.cw, w.ch, bg, d.target);
         if (!len)
             return;
         auto str = wide(reinterpret_cast<const char *>(bytes), int(len));
@@ -1285,11 +1456,65 @@ struct Workspace {
         if (w.symbols && !str.empty() && str.front() >= 0xe000 && str.front() <= 0xf8ff)
             fmt = w.symbols.Get();
         if (fmt)
-            w.canvas->DrawTextW(str.data(), UINT32(str.size()), fmt,
+            d.target->DrawTextW(str.data(), UINT32(str.size()), fmt,
                                 D2D1::RectF(x, y, x + width * w.cw, y + w.ch), w.brush.Get(),
                                 D2D1_DRAW_TEXT_OPTIONS_CLIP);
         if (style.flags & 2)
-            w.fill(x, y + w.ch - 2, width * w.cw, 1, fg);
+            w.fill(x, y + w.ch - 2, width * w.cw, 1, fg, d.target);
+    }
+    void drawGrid(Node *n) {
+        auto &p = *n->pane;
+        auto &raster = p.raster;
+        const int width = p.cols * cw, height = p.rows * ch;
+        const int left = n->bounds.left + pad, top = n->contentTop;
+        if (raster.target) {
+            auto size = raster.target->GetPixelSize();
+            if (size.width != UINT(width) || size.height != UINT(height)) raster = {};
+        }
+        const bool selected = p.anchor != p.head;
+        const bool reuse = raster.target && !selected && !raster.selected;
+        auto copy = xst_begin_frame(p.grid, p.rows, reuse);
+        const auto origin = xst_viewport_origin(p.grid);
+        if (!raster.target)
+            canvas->CreateCompatibleRenderTarget(D2D1::SizeF(float(width), float(height)), &raster.target);
+        auto target = raster.target.Get();
+        if (target) {
+            // Rotate the raster's logical first row instead of copying overlapping pixels.
+            raster.first = (raster.first + p.rows + int(copy.source) - int(copy.destination)) % p.rows;
+            raster.selected = selected;
+            bool drawing = false;
+            Paint state{this, &p, target, 0, 0, 0, origin};
+            for (; state.row < p.rows; ++state.row) {
+                if (reuse && !xst_row_dirty(p.grid, state.row)) continue;
+                if (!drawing) {
+                    target->BeginDraw();
+                    drawing = true;
+                }
+                state.top = (raster.first + state.row) % p.rows * ch;
+                target->PushAxisAlignedClip(D2D1::RectF(0, float(state.top), float(width), float(state.top + ch)),
+                                             D2D1_ANTIALIAS_MODE_ALIASED);
+                target->Clear();
+                xst_row(p.grid, state.row, true, &state, cell);
+                target->PopAxisAlignedClip();
+            }
+            ComPtr<ID2D1Bitmap> image;
+            if ((!drawing || SUCCEEDED(target->EndDraw())) && SUCCEEDED(target->GetBitmap(&image))) {
+                auto draw = [&](int src, int dst, int h) {
+                    canvas->DrawBitmap(image.Get(), D2D1::RectF(left, top + dst, left + width, top + dst + h),
+                                       1, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                                       D2D1::RectF(0, src, width, src + h));
+                };
+                const int start = raster.first * ch;
+                draw(start, 0, height - start);
+                if (start) draw(0, height - start, start);
+                return;
+            }
+            raster = {};
+        }
+        // A very large grid or device loss may prevent creation of a compatible bitmap.
+        Paint state{this, &p, canvas.Get(), left, top, 0, origin};
+        for (; state.row < p.rows; ++state.row, state.top += ch)
+            xst_row(p.grid, state.row, true, &state, cell);
     }
     struct ScrollThumb {
         int top, height, travel;
@@ -1337,7 +1562,9 @@ struct Workspace {
         if (!canvas || !brush)
             return;
         canvas->BeginDraw();
-        auto size = canvas->GetSize();
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        auto size = D2D1::SizeF(float(client.right), float(client.bottom));
         // The transparent XAML island shares this single full-client backdrop.
         float coverage=opacity/100.f;
         if (wallpaper && coverage>0 && imageStrength>0) {
@@ -1370,13 +1597,11 @@ struct Workspace {
                 Pane &p = *n->pane;
                 auto localDirectory = utf8(p.directory);
                 xst_directory_links(p.grid, p.remote ? nullptr : localDirectory.c_str());
-                Paint state{this, n, 0, xst_viewport_origin(p.grid)};
+                drawGrid(n);
                 uint32_t x=0,y=0;
                 bool hasMarkedText = p.store && !p.store->marked().empty();
                 bool cursorOnGrid=(xst_cursor(p.grid,&x,&y)&1)!=0;
                 bool showCaret=cursorOnGrid && cursorLit && !hasMarkedText && page().active==&p && GetFocus()==hwnd;
-                for (; state.row < p.rows; state.row++)
-                    xst_row(p.grid, state.row, true, &state, cell);
                 if (showCaret) {
                     auto &shape = config[L"cursor"];
                     float left = r.left + pad + x * cw, top = n->contentTop + y * ch;
@@ -1441,7 +1666,7 @@ struct Workspace {
                                          GetBValue(modalShade)/255.f,modalShadeAlpha/255.f));
             canvas->FillRectangle(D2D1::RectF(0,0,size.width,size.height),brush.Get());
         }
-        if (FAILED(canvas->EndDraw()) || (glass.chain && FAILED(glass.chain->Present(1,0)))) {
+        if (FAILED(canvas->EndDraw()) || (glass.chain && FAILED(glass.chain->Present(sizingWindow ? 0 : 1,0)))) {
             cancelPaneMove();
             releaseSurface();
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1484,10 +1709,13 @@ struct Workspace {
             feedThrough(bytes.size());
             xst_reply(p.grid, &p, reply);
             if (!p.remote) xst_prompt_line(p.grid, &p, promptTitle);
+            else if (alive && !p.interactiveSftp)
+                p.sshResize.onOutput(p.grid, p.cols, p.session);
         }
         return alive;
     }
     void tick() {
+        outputPending = false;
         for (size_t i = 0; i < pages.size(); i++) {
             Pane *ended = nullptr;
             visit(pages[i].root.get(), [&](Node *n) {
@@ -1548,6 +1776,7 @@ struct Workspace {
         xst_scroll(p.grid, -1000000);
         p.head = p.anchor = 0;
         p.drainText();
+        p.sshResize.cancel();
         p.session.send(bytes.data(), bytes.size());
         InvalidateRect(hwnd, nullptr, FALSE);
     }
@@ -1744,6 +1973,7 @@ void previewImageStrength(int percent) { previewBackground(percent,true); }
 
 struct Editor {
     bool discardConfirmed=false;
+    bool resizeRegion=false;
     HWND owner{};
     bool rename = false;
     int initialSection = 0;
@@ -1780,8 +2010,13 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         DwmSetWindowAttribute(w,DWMWA_CAPTION_COLOR,&caption,sizeof caption);
         DwmSetWindowAttribute(w, 36, &colors.text, sizeof colors.text);
         try {
+            // A missing proxy credential can prevent the very first shell from starting.
+            // Settings must still open so that the user can repair the configuration.
+            std::wstring initial;
+            if (e->rename && !ws->pages.empty())
+                initial = ws->page().name.empty() ? ws->page().active->title : ws->page().name;
             e->view = makeSettingsView(
-                w, ws->dark, e->rename, e->initialSection, ws->page().name.empty() ? ws->page().active->title : ws->page().name,
+                w, ws->dark, e->rename, e->initialSection, initial,
                 config, [ws](const RemoteHost &host) { return ws->addTab(&host); }, [e, ws](Values const &values, std::wstring const &name) -> std::wstring {
                     if (e->rename) {
                         if (!ws->pages.empty()) {
@@ -1796,7 +2031,7 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                     if (std::any_of(values.begin(),values.end(),[](const auto &entry){ return entry.first.starts_with(L"key."); })
                         && !validShortcuts(v)) return L"快捷键无效或与其他操作重复。";
                     if (!saveSettings(v))
-                        return L"无法写入配置目录。";
+                        return L"无法保存设置，请检查 config.json 的格式和目录写入权限。";
                     bool themeChanged = config.at(L"appearance") != v.at(L"appearance");
                     for (auto role:{L"background",L"foreground",L"accent"})
                         themeChanged |= values.contains(std::wstring(v.at(L"appearance"))+L"-"+role);
@@ -1804,10 +2039,11 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                     bool trayChanged = config.at(L"tray-icon")!=v.at(L"tray-icon") ||
                                        config.at(L"close-behavior")!=v.at(L"close-behavior");
                     config = std::move(v);
-                    // Sliders already preview on every terminal. Persisting a
-                    // drag must not rebuild its render target or reflow the PTY.
+                    // Sliders preview live. Proxy changes apply only to new local shells.
                     if (std::any_of(values.begin(),values.end(),[](const auto &entry) {
-                        return entry.first!=L"opacity" && entry.first!=L"image-strength";
+                        return entry.first!=L"opacity" && entry.first!=L"image-strength" &&
+                            entry.first!=L"terminal-proxy" && entry.first!=L"terminal-proxy-user" &&
+                            entry.first!=L"terminal-proxy-ref";
                     })) {
                         EnumThreadWindows(GetCurrentThreadId(), refreshWindow, iconChanged || themeChanged);
                     } else {
@@ -1837,18 +2073,21 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         e->view->setTheme(night);
         e->view->syncPalette(config);
         e->view->setAppIcon(config.at(L"appIcon"));
+        refreshAppPanel(w,config);
         return 0;
     }
     if (m == WM_MOVE && e->view) {
         RECT r; GetClientRect(w,&r); e->view->resize(r.right,r.bottom);
     }
+    if (m == WM_ENTERSIZEMOVE || m == WM_EXITSIZEMOVE)
+        setResizeRegion(w, m == WM_ENTERSIZEMOVE, e->resizeRegion);
     if (m == WM_SIZE && e->view) {
-        e->view->resize(LOWORD(lp), HIWORD(lp));
+        if (wp != SIZE_MINIMIZED) e->view->resize(LOWORD(lp), HIWORD(lp));
         return 0;
     }
-    if (m == WM_GETMINMAXINFO) {
+    if (m == WM_GETMINMAXINFO && e->rename) {
         auto info = reinterpret_cast<MINMAXINFO *>(lp);
-        info->ptMinTrackSize = {dip(w, e->rename ? 320 : 500), dip(w, e->rename ? 220 : 360)};
+        info->ptMinTrackSize = {dip(w, 320), dip(w, 220)};
         return 0;
     }
     if (m == WM_DPICHANGED) {
@@ -1858,6 +2097,7 @@ static LRESULT CALLBACK editorProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (m == WM_CLOSE && GetPropW(w,L"xst.dialog.faded")) return DefWindowProcW(w,m,wp,lp);
+    if (m == WM_CLOSE && activateAppPanel(w)) return 0;
     if (m == WM_CLOSE && !e->discardConfirmed && e->view && !e->view->flush()) {
         auto reason = e->view->saveError() + L"\n放弃尚未保存的修改并关闭设置？";
         e->view->confirm(L"放弃设置修改",reason,L"放弃并关闭",[e,w] {
@@ -2316,12 +2556,46 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             }
         } else ws->arrangeTools(int(wp));
         return 0;
+    case WM_ENTERSIZEMOVE:
+        ws->sizingWindow = true;
+        if (ws->glass.chain && ws->toolbar) {
+            setResizeRegion(w, true, ws->resizeRegion);
+            ws->layout();
+            UpdateWindow(w);
+        }
+        break;
+    case WM_EXITSIZEMOVE:
+        ws->sizingWindow = false;
+        if (ws->toolbar && !IsIconic(w)) {
+            ws->layout();
+            UpdateWindow(w);
+        }
+        setResizeRegion(w, false, ws->resizeRegion);
+        break;
     case WM_SIZE:
         ws->cancelPaneMove();
-        if (wp != SIZE_MINIMIZED && ws->toolbar)
+        if (wp != SIZE_MINIMIZED && ws->toolbar) {
             ws->layout();
+            if (ws->sizingWindow) UpdateWindow(w);
+        }
+        return 0;
+    case TextStore::Committed:
+        if (!ws->pages.empty()) ws->page().active->drainText();
+        return 0;
+    case Session::OutputReady:
+        // Coalesce all panes at paint priority so continuous output cannot starve input.
+        // The regular timer still drains hidden windows and handles process exit.
+        if (!ws->outputPending) {
+            ws->outputPending = true;
+            RedrawWindow(w, nullptr, nullptr, RDW_INTERNALPAINT);
+        }
         return 0;
     case WM_PAINT: {
+        if (ws->outputPending) {
+            ws->tick();
+            ws->positionInput();
+        }
+        if (!GetUpdateRect(w, nullptr, FALSE)) return 0;
         PAINTSTRUCT ps;
         BeginPaint(w, &ps);
         ws->paint();
@@ -2542,7 +2816,6 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             RECT content = ws->page().root->bounds;
             ws->layoutNode(ws->page().root.get(), content);
             ws->layoutFind();
-            if (ws->findBar) ws->updateFind();
             InvalidateRect(w, &content, FALSE);
             UpdateWindow(w);
         } else if (ws->selecting && !ws->pages.empty()) {
@@ -2568,7 +2841,10 @@ static LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (ws->scrollDragPane) InvalidateRect(w, nullptr, FALSE);
         ws->scrollDragPane = 0;
         ws->selecting = false;
-        ws->divider = nullptr;
+        if (ws->divider) {
+            ws->divider = nullptr;
+            if (!ws->pages.empty()) ws->layout();
+        }
         return 0;
     case WM_CANCELMODE:
         ws->cancelPaneMove();
@@ -2775,8 +3051,18 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
         return 1;
     }
     config = loadSettings();
-    if (!newWindow(std::move(directory)))
-        return 1;
+    auto terminal = newWindow(std::move(directory));
+    if (!terminal) return 1;
+    std::error_code ec;
+    auto storage = settingsPath().parent_path();
+    if (!std::filesystem::exists(storage / L"ssh-hosts.json", ec) &&
+        std::filesystem::is_regular_file(storage / L"ssh-hosts.txt", ec)) {
+        std::wstring error;
+        remoteHosts(error);
+        if (!error.empty()) showAppError(terminal, L"远程主机", error.c_str());
+    }
+    if (!saved_layout::migrate())
+        showAppError(terminal, L"布局", L"未能导入旧布局。原始 layout.txt 已保留。");
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         HWND root = GetAncestor(msg.hwnd, GA_ROOT);

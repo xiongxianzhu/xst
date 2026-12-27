@@ -70,13 +70,9 @@ final class SettingsPanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate 
         edit.command(XText("粘贴", "Paste"), #selector(NSText.paste(_:)), "v")
         edit.command(XText("全选", "Select All"), #selector(NSText.selectAll(_:)), "a")
         edit.command(XText("打开配置文件…", "Open Config File…"), #selector(Config.openFile), target: config)
-        let pages: [String] = [
-            XText("外观", "Appearance"), XText("配色", "Colors"), XText("终端", "Terminal"),
-            XText("快捷键", "Shortcuts"), XText("远程主机", "Remote Hosts"), XText("关于", "About"),
-        ]
-        for (index, title) in pages.enumerated() {
-            let item = view.command(title, #selector(selectPage), target: self)
-            item.tag = index
+        for case let button as NSButton in panel?._navigation.arrangedSubviews ?? [] {
+            let item = view.command(button.title, #selector(selectPage), target: self)
+            item.tag = button.tag
         }
         window.command(XText("最小化", "Minimize"), #selector(NSWindow.performMiniaturize(_:)), "m")
         window.command(XText("缩放", "Zoom"), #selector(NSWindow.performZoom(_:)))
@@ -134,8 +130,8 @@ final class SettingsPanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if let panel {
             panel.refresh()
         } else {
-            installMenus()
             panel = Settings(config: config, page: page)
+            installMenus()
             panel?.connectRemoteHost = { [weak self] identifier in
                 guard let identifier, UUID(uuidString: identifier) != nil else { return }
                 if self?.send("H" + identifier, activateParent: true) == false { NSSound.beep() }

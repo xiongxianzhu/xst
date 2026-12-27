@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "hosts": [
+    {
+      "id": "4533C526-132B-4F29-ABCB-6431B91BA242",
+      "name": "开发机",
+      "host": "dev.example.test",
+      "group": "团队A",
+      "user": "alice",
+      "port": 2222,
+      "proxy": "socks5://127.0.0.1:1080"
+    }
+  ]
+}

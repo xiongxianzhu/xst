@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "platform": "macos",
+  "name": "研发",
+  "active": 1,
+  "root": {
+    "vertical": true,
+    "ratio": 0.4,
+    "first": { "shell": "/bin/zsh", "directory": "/tmp", "title": "本地" },
+    "second": { "shell": "ssh", "directory": "", "remoteHost": "4533C526-132B-4F29-ABCB-6431B91BA242" }
+  }
+}

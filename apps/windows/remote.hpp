@@ -13,6 +13,7 @@ struct RemoteHost {
     uint16_t port = 0;
     std::wstring passwordRef; // Empty uses OpenSSH keys; "prompt" or a credential ID selects password auth.
     std::wstring group, proxy, proxyUser, proxyPasswordRef;
+    std::wstring id; // UUID for saved hosts. Detached layout profiles may not have an ID.
     bool operator==(const RemoteHost &) const = default;
 };
 struct HostGroup {

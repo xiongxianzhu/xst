@@ -30,7 +30,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         newWindow(nil)
         updates.availabilityChanged = { [weak self] in self?.refreshReleaseButtons() }
         updates.startMonitoring()
-        if config.errorMessage != nil { settings(nil) }
+        if config.diagnostic != nil { settings(nil) }
     }
 
     @objc private func displaySettings(_ note: Notification) { apply() }
@@ -231,11 +231,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
             guard let self else { return }
             // The helper may have saved a new host ahead of the file watcher.
             config.reload()
-            let hosts = config.values["remoteHosts"] as? [[String: Any]]
             if activateTerminalWindow() == nil { newWindow(nil) }
             guard let window = windows.last else { return }
             window.makeKeyAndOrderFront(nil)
-            if let host = hosts?.first(where: { $0["id"] as? String == id }) {
+            if let host = config.remoteHosts.first(where: { $0["id"] as? String == id }) {
                 window.workspace?.openRemoteHost(host)
             } else {
                 let alert = GlassDialog(XText("此远程主机配置已不可用。", "This remote host configuration is no longer available."))

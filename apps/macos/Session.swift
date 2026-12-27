@@ -1,4 +1,5 @@
 import Foundation
+import CFNetwork
 import Synchronization
 import XstPlatform
 
@@ -51,6 +52,56 @@ func sshArguments(_ profile: [String: Any], _ control: String, _ environment: in
     return args + ["--", sshDestination(profile)]
 }
 
+extension TerminalProxy {
+    // Edit only the local child's environment. Login files remain free to override it.
+    func apply(to env: inout [String: String], systemSettings: Profile? = nil) -> Bool {
+        func set(_ name: String, _ value: String?) {
+            env[name] = value
+            env[name.uppercased()] = value
+        }
+        if endpoint == "off" {
+            for key in ["http_proxy", "https_proxy", "all_proxy", "no_proxy"] { set(key, nil) }
+        } else if !endpoint.isEmpty {
+            var url = endpoint
+            if !user.isEmpty {
+                let safe = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+                guard let name = user.addingPercentEncoding(withAllowedCharacters: safe),
+                    let secret = password()?.addingPercentEncoding(withAllowedCharacters: safe),
+                    let delimiter = url.range(of: "://")
+                else { return false }
+                url.insert(contentsOf: name + ":" + secret + "@", at: delimiter.upperBound)
+            }
+            for key in ["http_proxy", "https_proxy", "all_proxy"] { set(key, url) }
+        } else {
+            let settings = systemSettings ?? (CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? Profile) ?? [:]
+            func address(_ enabled: CFString, _ server: CFString, _ port: CFString, _ scheme: String) -> String? {
+                guard (settings[enabled as String] as? NSNumber)?.boolValue == true,
+                    var host = settings[server as String] as? String, let number = settings[port as String] as? Int
+                else { return nil }
+                if host.contains(":") && !host.hasPrefix("[") { host = "[\(host)]" }
+                let url = "\(scheme)://\(host):\(number)"
+                return validSSHProxy(url) ? url : nil
+            }
+            let http = address(kCFNetworkProxiesHTTPEnable, kCFNetworkProxiesHTTPProxy, kCFNetworkProxiesHTTPPort, "http")
+            // Secure Web Proxy selects HTTPS destinations through an HTTP CONNECT proxy.
+            let https = address(kCFNetworkProxiesHTTPSEnable, kCFNetworkProxiesHTTPSProxy, kCFNetworkProxiesHTTPSPort, "http")
+            let socks = address(kCFNetworkProxiesSOCKSEnable, kCFNetworkProxiesSOCKSProxy, kCFNetworkProxiesSOCKSPort, "socks5")
+            guard http != nil || https != nil || socks != nil else { return true }
+            set("http_proxy", http ?? socks)
+            set("https_proxy", https ?? socks)
+            set("all_proxy", socks)
+            let exceptions = settings[kCFNetworkProxiesExceptionsList as String] as? [String] ?? []
+            let bypass = exceptions.compactMap { pattern -> String? in
+                let name = pattern.hasPrefix("*.") ? String(pattern.dropFirst()) : pattern
+                guard !name.isEmpty, name.rangeOfCharacter(from: hostCharacters.inverted) == nil else { return nil }
+                return name
+            }
+            set("no_proxy", bypass.isEmpty ? nil : bypass.joined(separator: ","))
+        }
+        return true
+    }
+}
+
 #if TERMINAL
 // Immutable Rust login metadata is shared with the file worker for the lifetime of the browser.
 final class CommandLogin: @unchecked Sendable {
@@ -76,6 +127,7 @@ final class CommandLogin: @unchecked Sendable {
     var ended: (() -> Void)?
     var initialDirectory: String?
     var remoteHost: [String: Any]?
+    var detachedHost = false
     private(set) var controlPath: String?
     private(set) var shell = ""
     private var master: Int32 = -1
@@ -86,7 +138,7 @@ final class CommandLogin: @unchecked Sendable {
     private let closed = Atomic(false)
     private var pendingWrites = 0
 
-    func start(_ shell: String, cols: Int, rows: Int) -> String? {
+    func start(_ shell: String, cols: Int, rows: Int, terminalProxy: TerminalProxy = TerminalProxy()) -> String? {
         self.shell = shell
         var env = ProcessInfo.processInfo.environment
         let name = (shell as NSString).lastPathComponent
@@ -97,6 +149,7 @@ final class CommandLogin: @unchecked Sendable {
         env["TERM_PROGRAM_VERSION"] = xAppVersion()
         if env["LANG"] == nil { env["LANG"] = "en_US.UTF-8" }
         var arguments = ["-" + name, "-i"]
+        if remoteHost == nil && !terminalProxy.apply(to: &env) { return proxyPasswordError() }
         if let remoteHost {
             if let issue = xRemoteHostError(remoteHost) { return issue }
             var template = Array("/tmp/xst-ssh.XXXXXXXX".utf8CString)

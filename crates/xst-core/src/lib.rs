@@ -226,6 +226,8 @@ struct Search {
     hits: Hits,
     index: usize,
     stale: bool,
+    // Absolute row after the last complete archived logical line scanned.
+    stable_end: u64,
 }
 pub struct Grid {
     output_cwd: OutputDirectory,
@@ -366,6 +368,7 @@ impl Grid {
             pending_wrap,
             margins
         );
+        self.search.stable_end = 0;
         self.alternate = on;
         other.alternate = !on;
         if on && mode == 1049 {
@@ -395,6 +398,10 @@ impl Grid {
         let archived = ArchivedRow::new(row, wrapped, cwd, previous, &mut self.archive_bytes);
         self.history.push(archived, &self.archive_bytes);
         while self.history.len() > HISTORY_LINES || self.history_cells > HISTORY_CELLS {
+            // Cutting through a wrapped line can change which matches overlap.
+            if self.search.stable_end != 0 && self.history.row(0).wrapped {
+                self.search.stable_end = 0;
+            }
             self.history_cells -= self.history.pop_front();
         }
         if self.offset > 0 {
@@ -593,13 +600,15 @@ impl Grid {
             return;
         }
         self.search.stale = true;
+        self.search.stable_end = 0;
         let reflow = w != self.cols && !self.alternate;
         if reflow {
             self.reflow_rows(w);
         }
-        // When the viewport grows, bring the latest archived rows back above
-        // the cursor instead of leaving empty space below the prompt.
-        let pull = if self.alternate {
+        // ConPTY repaints from the top of its own live buffer after resizing.
+        // Pulling history into that region would overwrite archived lines and
+        // displace the prompt. Unix PTYs do not replay the viewport.
+        let pull = if self.alternate || cfg!(windows) {
             0
         } else {
             h.saturating_sub(self.rows.len()).min(self.history.len())
@@ -1011,7 +1020,9 @@ impl Grid {
         result
     }
     fn matches(&self, query: &str) -> Hits {
-        let mut hits = Hits::default();
+        self.scan_matches(query, 0, Hits::default())
+    }
+    fn scan_matches(&self, query: &str, from: usize, mut hits: Hits) -> Hits {
         if query.is_empty() {
             return hits;
         }
@@ -1021,7 +1032,7 @@ impl Grid {
         // Map UTF-8 byte offsets to grid boundaries, including wide glyphs.
         let mut spans = Vec::new();
         let total = self.history.len() + self.rows.len();
-        for y in 0..total {
+        for y in from..total {
             // On these hard lines one byte is one visible cell. Search the
             // archive directly; wrapped lines still use the logical-line map.
             if y < self.history.len()
@@ -1117,12 +1128,37 @@ impl Grid {
         };
         Some(self.reveal(hits.get(i).unwrap()))
     }
+    fn refresh_matches(&mut self, query: &str, changed: bool) -> Hits {
+        if query.is_empty() {
+            self.search.stable_end = 0;
+            return Hits::default();
+        }
+        let oldest = self.top_line - self.history.len() as u64;
+        let end = self.search.stable_end;
+        let stride = (self.cols + 1) as u64;
+        let mut hits = mem::take(&mut self.search.hits);
+        // Absolute hit positions survive scrolling unless a match was evicted.
+        let from = if !changed && end > oldest && hits.get(0).is_none_or(|h| h.0 >= oldest * stride)
+        {
+            hits.retain_before(end * stride);
+            (end - oldest) as usize
+        } else {
+            hits = Hits::default();
+            0
+        };
+        // A logical line may straddle the archive and the editable screen.
+        let mut complete = self.history.len();
+        while complete > 0 && self.history.row(complete - 1).wrapped {
+            complete -= 1;
+        }
+        self.search.stable_end = oldest + complete as u64;
+        self.scan_matches(query, from, hits)
+    }
     fn search_output(&mut self, query: &str, step: i32) -> (u32, u32) {
         let changed = self.search.query != query;
         if changed || self.search.stale {
             let previous = self.search.hits.get(self.search.index);
-            self.search.hits = Hits::default();
-            let hits = self.matches(query);
+            let hits = self.refresh_matches(query, changed);
             let last = hits.len().saturating_sub(1);
             self.search.index = if changed {
                 last
@@ -1130,7 +1166,9 @@ impl Grid {
                 previous.map_or(last, |hit| hits.partition(hit.0, false).min(last))
             };
             self.search.hits = hits;
-            self.search.query = query.to_owned();
+            if changed {
+                self.search.query = query.to_owned();
+            }
             self.search.stale = false;
             self.dirty.fill(true);
             self.first_edited = 0;
@@ -1261,6 +1299,7 @@ impl Grid {
             },
             b'J' => match p[0] {
                 3 => {
+                    self.search.stable_end = 0;
                     self.history = History::default();
                     self.history_cells = 0;
                     self.offset = 0;
@@ -1710,7 +1749,10 @@ mod abi {
     pub extern "C" fn xst_cursor(g: &Grid, x: &mut u32, y: &mut u32) -> u32 {
         *x = g.x as u32;
         *y = g.y as u32;
-        (g.visible && g.offset == 0) as u32 | (g.app_keys as u32) << 1 | (g.bracketed as u32) << 2
+        (g.visible && g.offset == 0) as u32
+            | (g.app_keys as u32) << 1
+            | (g.bracketed as u32) << 2
+            | (g.alternate as u32) << 3
     }
     #[unsafe(no_mangle)]
     pub extern "C" fn xst_reply(
@@ -1859,6 +1901,77 @@ mod tests {
             let (a, b) = g.find_text("中文abcdef", 0, false).unwrap();
             assert_eq!(g.selection(a as usize, b as usize), "中文abcdef");
             assert_eq!(g.matches(word).len(), 1);
+        }
+    }
+    #[test]
+    #[cfg(windows)]
+    fn conpty_repaint_does_not_overwrite_history_on_grow() {
+        let mut g = Grid::new(24, 3);
+        g.feed(b"older\r\nrepeat\r\nrepeat\r\nuser@box$ ");
+        g.resize(24, 6);
+        g.feed(b"\x1b[Hrepeat\x1b[K\r\nrepeat\x1b[K\r\nuser@box$ \x1b[K\x1b[3;11H");
+        g.feed(b"echo");
+        let (a, b) = g.select_all();
+        assert_eq!(
+            g.history_selection(a, b),
+            "older\nrepeat\nrepeat\nuser@box$ echo"
+        );
+        assert_eq!(g.matches("user@box").len(), 1);
+    }
+    #[test]
+    fn incremental_search_agrees_with_full_scan_across_screen_changes() {
+        let mut g = Grid::new(8, 3);
+        let check = |g: &mut Grid, query: &str| {
+            let (_, total) = g.search_output(query, 0);
+            assert_eq!(g.search.hits, g.matches(query));
+            assert_eq!(total as usize, g.search.hits.len());
+        };
+        let query = "中e\u{301}";
+        g.feed("中e\u{301}\r\n".repeat(135).as_bytes());
+        check(&mut g, query);
+        g.search_output(query, -1);
+        let anchored = g.search.hits.get(g.search.index).unwrap();
+        // Finish a combining glyph on a later read, then overwrite a live row.
+        for bytes in ["中e", "\u{301}", "\r\n", "\x1b[H\x1b[2Kother"] {
+            g.feed(bytes.as_bytes());
+            check(&mut g, query);
+        }
+        assert_eq!(g.search.hits.get(g.search.index), Some(anchored));
+        for bytes in ["\x1b[?1049h中e\u{301}", "\x1b[?1049l", "\r\n新行"] {
+            g.feed(bytes.as_bytes());
+            check(&mut g, query);
+        }
+        for (cols, rows) in [(3, 5), (19, 3), (19, 8)] {
+            g.resize(cols, rows);
+            check(&mut g, query);
+        }
+        check(&mut g, "中");
+        g.feed(b"\x1b[3J");
+        check(&mut g, "中");
+        check(&mut g, "");
+    }
+    #[test]
+    fn incremental_search_rescans_the_logical_line_crossing_the_archive() {
+        let mut g = Grid::new(5, 2);
+        g.feed(b"aaaa\r\n");
+        g.feed(&b"abcde".repeat(1100));
+        let query = "deab";
+        for bytes in [b"ab".as_slice(), b"\r\x1b[K", b"ab\r\nabcdeab\r\n"] {
+            g.search_output(query, 0);
+            g.feed(bytes);
+            g.search_output(query, 0);
+            assert_eq!(g.search.hits, g.matches(query));
+        }
+    }
+    #[test]
+    fn incremental_search_drops_evicted_hits() {
+        let mut g = Grid::new(3, 1);
+        g.feed(b"aaaaaa\r\naa\r\n");
+        g.feed(&b"\r\n".repeat(HISTORY_LINES - 3));
+        for _ in 0..4 {
+            g.search_output("aa", 0);
+            assert_eq!(g.search.hits, g.matches("aa"));
+            g.feed(b"aa\r\n");
         }
     }
     #[test]
