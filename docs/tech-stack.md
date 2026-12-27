@@ -35,6 +35,8 @@ CI 采用 GitHub Actions，在 macOS 和 Windows runner 上分别执行 rustfmt�
 
 ## 源码布局与会话管理
 
+产品官网位于 `website/`，与原生客户端独立构建。技术选型、依赖管理与部署方式见[官网源码管理规范](website.md)。
+
 Cargo workspace 在仓库根目录；共享终端状态机及 C ABI 在 `crates/xst-core/`。平台应用按 `apps/<平台>/` 组织，已实现的 macOS 应用和图形集成测试位于 `apps/macos/`。macOS 可创建多个原生窗口，每个窗口管理自己的标签，每个标签保存独立的分屏布局与最近焦点。每个分屏拥有自己的网格和 PTY，切换标签时后台 shell 继续运行。
 
 ## 两端首轮验收

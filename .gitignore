@@ -4,6 +4,14 @@ build/
 /dist/
 /apps/*/dist/
 
+# 官网依赖、缓存和本地环境
+/website/node_modules/
+/website/.astro/
+/website/dist/
+/website/.env
+/website/.env.*
+!/website/.env.example
+
 # macOS / Xcode
 *.o
 .DS_Store

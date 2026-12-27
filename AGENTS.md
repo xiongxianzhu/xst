@@ -261,6 +261,7 @@ xst 是采用自研 Rust 内核的终端。共享内核位于 Cargo workspace，
 
 | 改动 | 入口与边界 |
 | --- | --- |
+| 产品官网 | 源码位于 `website/`。遵循[官网源码管理规范](docs/website.md)和[官网液态玻璃规范](DESIGN.md#官网液态玻璃)，构建与发布独立于桌面客户端。 |
 | ANSI 解析、字符宽度、折行、历史与选区 | [Rust 内核](crates/xst-core/src/lib.rs)。修改导出的 `xst_*` 接口时，同步更新 [C 头文件](crates/xst-core/include/xst_core.h) 和 Swift、C++ 调用方。回调中的字节只在同步调用期间有效。 |
 | shell、输入与显示 | `Session.swift` 管理 Unix PTY 和子进程；`Terminal.swift` 处理 AppKit 输入法、网格尺寸、Core Text 绘制与 Core Animation 行图层显示。网格由 UI 线程串行访问。 |
 | 标签、分屏、菜单和快捷键 | `Workspace.swift` 管理会话布局和输入焦点；`App.swift` 管理应用生命周期，`Windows.swift` 处理窗口事件，`Menus.swift` 管理菜单。键位定义在 `Shortcuts.swift`，设置与帮助使用同一份定义。 |

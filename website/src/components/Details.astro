@@ -1,0 +1,65 @@
+---
+import colors from '../../../apps/common/colors.json';
+import Phrase from './Phrase.astro';
+import { label, type translations } from '../locale';
+
+interface Props {
+  t: ReturnType<typeof translations>;
+}
+const { t } = Astro.props;
+const themes = [
+  ['Catppuccin',colors.Catppuccin.dark],
+  ['Ayu',colors.Ayu.dark],
+  ['GitHub Dark',colors.GitHub.dark],
+] as const;
+const shortcuts = [
+  [t('新建标签','New tab'), 'T'],
+  [t('左右分屏','Split right'), 'D'],
+  [t('上下分屏','Split below'), 'Shift D'],
+  [t('保存布局','Save layout'), 'Shift S'],
+  [t('恢复布局','Restore layout'), 'Shift O'],
+] as const;
+---
+<section class="features">
+  <h2><Phrase {...t('你的终端，你的工作方式','Make the terminal yours')} /></h2>
+  <div class="columns">
+    <article>
+      <h3><Phrase {...t('随手切换配色','Find your colors')} /></h3>
+      <p><Phrase {...t('从内置主题开始，调整字体、光标和背景透明度。','Choose a built-in theme, then adjust the font, cursor and background opacity.')} /></p>
+      <div class="sandbox">
+        {themes.map(([theme,[bg,fg,accent,red,green]],index)=> (
+          <div class="sample" hidden={index !== 0} style={`--bg:${bg};--fg:${fg};--accent:${accent};--red:${red};--green:${green}`}>
+            <svg class="window-lights" width="48" height="12" viewBox="0 0 48 12" aria-hidden="true">
+              <circle cx="6" cy="6" r="6" fill="#ff5f57" />
+              <circle cx="24" cy="6" r="6" fill="#febc2e" />
+              <circle cx="42" cy="6" r="6" fill="#28c840" />
+            </svg>
+            <code><b>~/atlas</b> <em>git:</em>(<b>main</b>)<br/><em>❯</em> git status --short<br/><i> M</i> Cargo.toml<br/><em>A </em> src/metrics.rs<br/><i> M</i> src/routes.rs<br/><br/><em>❯</em> <span></span></code>
+          </div>
+        ))}
+        <div class="glass choices" role="group" {...label(t('预览配色','Theme preview'))}>
+          <span class="droplet" aria-hidden="true"></span>
+          {themes.map(([theme],i) => <button type="button" aria-pressed={i === 0 ? 'true' : 'false'}>{theme}</button>)}
+        </div>
+      </div>
+    </article>
+    <article>
+      <h3><Phrase {...t('记住每个分屏','Keep your layout')} /></h3>
+      <p><Phrase {...t('保存分屏布局和工作目录，下次在新标签中恢复。','Save panes and working directories together. Restore them in a new tab.')} /></p>
+      <div class="sandbox">
+        {['macOS','Windows'].map((platform,i)=> (
+          <div class="shortcuts" hidden={i !== 0}>
+            {shortcuts.map(([action,binding]) => (
+              <div><Phrase {...action} /><kbd>{[i ? 'Ctrl' : '⌘', ...binding.split(' ')].join(i ? ' + ' : ' ')}</kbd></div>
+            ))}
+          </div>
+        ))}
+        <div class="glass choices" role="group" {...label(t('快捷键平台','Shortcuts by platform'))}>
+          <span class="droplet" aria-hidden="true"></span>
+          <button type="button" aria-pressed="true">macOS</button>
+          <button type="button" aria-pressed="false">Windows</button>
+        </div>
+      </div>
+    </article>
+  </div>
+</section>

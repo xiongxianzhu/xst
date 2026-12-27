@@ -1,0 +1,135 @@
+---
+import Icon from './Icon.astro';
+import Details from './Details.astro';
+import Phrase from './Phrase.astro';
+import { label, translations, type Locale } from '../locale';
+import { installers } from '../downloads';
+import logo from '../../../assets/icons/cursor-cat/xst-rounded.svg?url';
+import panes from '../../../assets/screenshots/terminal-panes.webp';
+import ssh from '../../../assets/screenshots/ssh.webp';
+import sftp from '../../../assets/screenshots/sftp.webp';
+import badge from '../assets/beian.png';
+import swell from '../assets/swell.webp';
+import '../styles/site.css';
+
+interface Props { lang: Locale }
+const { lang } = Astro.props;
+const t = translations(lang);
+const repo = 'https://github.com/xiongxianzhu/xst';
+const release = repo + '/releases/latest';
+const title = t('xst — macOS 与 Windows 原生终端', 'xst — Native terminal for macOS and Windows');
+const summary = t('在分屏里写代码、跑测试，通过 SSH 连接服务器，用 SFTP 传输文件。', 'Split your panes, connect over SSH and transfer files with SFTP.');
+const previews = [
+  { key: 'panes', label: t('分屏', 'Panes'), image: panes,
+    alt: t('xst 三分屏中同时显示 Rust 源码、测试结果与 Git 状态', 'Rust source, unit tests and Git status in three xst panes'),
+    caption: t('左边读代码，右边跑测试、看 Git 状态。拖动分屏就能重新排列。', 'Read code on the left, run tests and check Git on the right. Drag panes to rearrange them.') },
+  { key: 'ssh', label: 'SSH', image: ssh,
+    alt: t('通过 SSH 查看预发布环境的容器运行状态', 'Inspecting containers on a staging host over SSH'),
+    caption: t('用已保存的主机或 OpenSSH 别名连接服务器，退出后回到原来的分屏。', 'Connect with a saved host or OpenSSH alias. Exit SSH to return to your local shell.') },
+  { key: 'sftp', label: 'SFTP', image: sftp,
+    alt: t('在 SFTP 远程文件窗口浏览服务器上的项目目录', 'Browsing project folders in the SFTP file window'),
+    caption: t('从 SSH 会话打开远程目录。拖入文件上传，拖到桌面下载。', 'Open a remote folder from SSH. Drag files in to upload or out to your desktop to download.') },
+] as const;
+---
+<!doctype html>
+<html lang={lang}>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0a1224" />
+    <title data-other-text={title.other}>{title.text}</title>
+    <meta name="description" content={summary.text} data-other-content={summary.other} />
+    <link rel="canonical" href={Astro.url.pathname === '/' ? Astro.site : new URL('/en/', Astro.site)} />
+    <link rel="alternate" hreflang="zh-CN" href={Astro.site} />
+    <link rel="alternate" hreflang="en" href={new URL('/en/', Astro.site)} />
+    <link rel="icon" href={logo} type="image/svg+xml" />
+    <meta property="og:title" content={title.text} data-other-content={title.other} />
+    <meta property="og:description" content={summary.text} data-other-content={summary.other} />
+    <meta property="og:image" content={new URL(panes.src, Astro.site).href} />
+  </head>
+  <body id="top">
+    <svg width="0" height="0" aria-hidden="true" style="position:absolute"><defs id="lenses"></defs></svg>
+    <div class="sky" aria-hidden="true"><img src={swell.src} alt="" fetchpriority="high" /></div>
+    <header class="mast">
+      <span class="glass bar" data-lens aria-hidden="true"></span>
+      <a class="brand" href="#top" {...label(t('xst 首页', 'xst home'))}>
+        <img src={logo} alt="" width="38" height="38" />xst
+      </a>
+      <nav {...label(t('主导航', 'Main navigation'))}>
+        <a class="guide" href={repo + '#快速开始'}><Phrase {...t('使用文档', 'Guide')} /><Icon name="up" size={15} /></a>
+        <a href={repo} aria-label="GitHub"><Icon name="github" size={19} /><span>GitHub</span></a>
+        <div class="glass languages" data-lens>
+          <span class="droplet" aria-hidden="true"></span>
+          <a lang="zh-CN" href="/" aria-current={lang === 'zh-CN' ? 'page' : undefined}>中文</a>
+          <a lang="en" href="/en/" aria-current={lang === 'en' ? 'page' : undefined}>EN</a>
+        </div>
+      </nav>
+    </header>
+    <main>
+      <section class="hero" aria-labelledby="headline">
+        <h1 id="headline">
+          <span class="wordmark">xst</span>
+          <Phrase {...t('一个终端，连接本地与远程', 'One terminal, local and remote')} />
+        </h1>
+        <p><Phrase {...t('基于 Rust 构建，原生支持 macOS 和 Windows。', 'Built with Rust, native to macOS and Windows.')} /></p>
+        <div class="action glass" data-lens>
+          <a href={release} class="primary"><Icon name="download" size={21}/><Phrase {...t('下载桌面端', 'Download xst')} /></a>
+          <button type="button" id="chooser" popovertarget="platforms" {...label(t('选择系统与架构', 'Choose platform and architecture'))}><Icon name="chevron" size={17}/></button>
+          <div id="platforms" popover="auto">
+            {installers.map(([file, os, detail])=>(
+              <a href={release} data-asset={file}>
+                <strong>{os}</strong><span>{detail}</span><Icon name="up" size={16} />
+              </a>
+            ))}
+            <a href={repo + '/releases'}><Phrase {...t('查看所有版本', 'All releases')} /><Icon name="up" size={16}/></a>
+          </div>
+        </div>
+      </section>
+      <section class="showcase" {...label(t('终端预览', 'Terminal preview'))}>
+        <div class="glass tabs" role="tablist" {...label(t('预览场景', 'Demo'))}>
+          <span class="droplet" aria-hidden="true"></span>
+          {previews.map(({key, label}, i)=>(
+            <button id={'tab-' + key} type="button" role="tab" aria-controls={key} aria-selected={i === 0 ? 'true' : 'false'} tabindex={i === 0 ? 0 : -1}>
+              <Icon name={key} size={18}/>{typeof label === 'string' ? label : <Phrase {...label}/>}
+            </button>
+          ))}
+        </div>
+        <div class="screens">
+          {previews.map(({key, image, alt}, i) => (
+            <div role="tabpanel" id={key} aria-labelledby={'tab-' + key} hidden={i !== 0}>
+              <a class="zoom" href={image.src} aria-label={t('放大查看', 'Enlarge').text + ' · ' + alt.text} data-other-label={t('放大查看', 'Enlarge').other + ' · ' + alt.other}>
+                <img src={image.src} alt={alt.text} data-other-alt={alt.other} width={image.width} height={image.height} fetchpriority={i ? 'low' : 'high'} />
+              </a>
+            </div>
+          ))}
+        </div>
+        <div class="captions" aria-live="polite">
+          {previews.map(({caption},i) => <p hidden={i !== 0}><Phrase {...caption}/></p>)}
+        </div>
+        <dialog {...label(t('终端大图', 'Full-size preview'))}>
+          <form method="dialog"><button {...label(t('关闭', 'Close'))} autofocus><Icon name="close"/></button></form>
+          <div class="full-size"><img alt="" /></div>
+        </dialog>
+      </section>
+      <Details t={t} />
+    </main>
+    <footer class="mast">
+      <a class="brand" href="#top"><img src={logo} alt="" width="30" height="30" />xst</a>
+      <a href={repo + '/blob/main/LICENSE'}><Phrase {...t('开源 · MIT 许可', 'Open source · MIT')} /></a>
+      <a href={repo + '/releases'}><Phrase {...t('更新日志', 'Releases')} /></a>
+      <a href={repo + '/issues'}><Phrase {...t('反馈问题', 'Issues')} /></a>
+      <div class="filing" lang="zh-CN">
+        <p lang="en">© {new Date().getFullYear()} XXIVO <span aria-hidden="true">·</span> Made with
+          <svg role="img" aria-label="love" width="15" height="15" viewBox="0 0 24 24" fill="#ff485a">
+            <path d="M12 22 3 13C-3 6 6-2 12 5.4 18-2 27 6 21 13Z" />
+          </svg>
+        </p>
+        <a href="https://beian.mps.gov.cn/#/query/webSearch?code=44010602017278" target="_blank" rel="noopener noreferrer">
+          <img src={badge.src} alt="" width={badge.width} height={badge.height} />粤公网安备44010602017278号
+        </a>
+        <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">粤ICP备17065679号-2</a>
+      </div>
+    </footer>
+    <script src="../interactions.ts"></script>
+  </body>
+</html>
