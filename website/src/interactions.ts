@@ -186,34 +186,12 @@ for (const choices of document.querySelectorAll('.choices')) {
   });
 }
 
-const chooser = document.getElementById('chooser')!;
-const platforms = document.getElementById('platforms')!;
-function alignMenu() {
-  const rect = chooser.parentElement!.getBoundingClientRect();
-  if (rect.top < mast.getBoundingClientRect().bottom || rect.top > innerHeight) {
-    platforms.hidePopover();
-    return;
-  }
-  const lower = innerHeight - platforms.offsetHeight - 10;
-  const y = rect.bottom + 10 <= lower ? rect.bottom + 10 : Math.max(10, Math.min(lower, rect.top - platforms.offsetHeight - 10));
-  platforms.style.setProperty('--menu-y', y + 'px');
-  platforms.style.setProperty('--menu-x', rect.left + rect.width / 2 + 'px');
-}
-platforms.addEventListener('toggle', () => {
-  if (platforms.matches(':popover-open')) {
-    alignMenu();
-    window.addEventListener('resize', alignMenu);
-    window.addEventListener('scroll', alignMenu);
-  } else {
-    window.removeEventListener('resize', alignMenu);
-    window.removeEventListener('scroll', alignMenu);
-  }
+const actions = document.querySelector<HTMLElement>('.downloads')!;
+const links = [...actions.querySelectorAll<HTMLAnchorElement>('[data-asset]')];
+const fallback = links[0].href;
+void detectInstaller(navigator).then(file => {
+  links.find(link => link.dataset.asset === file)?.setAttribute('data-current', '');
 });
-
-const download = document.querySelector<HTMLAnchorElement>('.action .primary')!;
-const manual = [...platforms.querySelectorAll<HTMLAnchorElement>('[data-asset]')];
-const fallback = download.href;
-const detected = detectInstaller(navigator);
 
 async function resolveDownloads() {
   const response = await fetch('https://api.github.com/repos/xiongxianzhu/xst/releases/latest', {
@@ -221,15 +199,13 @@ async function resolveDownloads() {
   });
   if (!response.ok) throw new Error('Release lookup failed');
   const urls = downloadLinks(await response.json());
-  const current = await detected;
   for (const [suffix, url] of urls) {
-    const link = manual.find(item => item.dataset.asset === suffix);
+    const link = links.find(item => item.dataset.asset === suffix);
     if (link) link.href = url;
-    if (current === suffix) download.href = url;
   }
 }
 
-// Warm the links on first intent. A fast click and the menu share one request.
+// Warm the links on first intent. All three buttons share one request.
 let lookup: Promise<void> | undefined;
 function prepare() {
   return lookup ??= resolveDownloads().catch(() => {
@@ -237,29 +213,68 @@ function prepare() {
     console.info('Installer links unavailable. Using GitHub Releases.');
   });
 }
-const actions = download.parentElement!;
 actions.addEventListener('pointerenter', prepare);
 actions.addEventListener('focusin', prepare);
-chooser.addEventListener('click', prepare);
 
-for (const link of [download, ...manual]) {
+for (const link of links) {
   link.addEventListener('click', async event => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || link.href !== fallback) return;
     event.preventDefault();
     if (link.hasAttribute('aria-busy')) return;
     link.setAttribute('aria-busy', 'true');
     try {
-      if (link === download && !(await detected) && platforms.showPopover) {
-        void prepare();
-        platforms.showPopover();
-        return;
-      }
       await prepare();
-      if (link === download && platforms.matches(':popover-open')) return;
       window.location.assign(link.href);
     } finally {
       link.removeAttribute('aria-busy');
     }
   });
+}
+// Keep one light in group coordinates, including the gaps between downloads.
+function followLight(group: HTMLElement, surfaces: HTMLElement[]) {
+  let pointer: number | undefined;
+  let frame = 0;
+  let x = 0, y = 0;
+  function paint() {
+    frame = 0;
+    const boxes = surfaces.map(surface => surface.getBoundingClientRect());
+    surfaces.forEach((surface, i) => {
+      const box = boxes[i];
+      surface.style.setProperty('--light-x', (x - box.left) + 'px');
+      surface.style.setProperty('--light-y', (y - box.top) + 'px');
+      surface.toggleAttribute('data-lit', true);
+    });
+  }
+  function move(event: PointerEvent) {
+    if (pointer !== event.pointerId) return;
+    x = event.clientX;
+    y = event.clientY;
+    if (!frame) frame = requestAnimationFrame(paint);
+  }
+  function begin(event: PointerEvent) {
+    if (!event.isPrimary || pointer !== undefined) return;
+    pointer = event.pointerId;
+    move(event);
+  }
+  function end(event?: PointerEvent) {
+    if (event && event.pointerId !== pointer) return;
+    cancelAnimationFrame(frame);
+    frame = 0;
+    pointer = undefined;
+    for (const surface of surfaces) surface.removeAttribute('data-lit');
+  }
+  group.addEventListener('pointerenter', event => { if (event.pointerType === 'mouse') begin(event); });
+  group.addEventListener('pointerdown', begin);
+  group.addEventListener('pointermove', move);
+  group.addEventListener('pointerup', event => { if (event.pointerType !== 'mouse') end(event); });
+  group.addEventListener('pointercancel', end);
+  group.addEventListener('pointerleave', end);
+  window.addEventListener('blur', () => end());
+}
+
+followLight(actions, links);
+followLight(mast, [mast.querySelector<HTMLElement>('.bar')!]);
+for (const group of document.querySelectorAll<HTMLElement>('.tabs, .choices, .languages')) {
+  followLight(group, [group]);
 }
 refract();

@@ -37,7 +37,7 @@ const shortcuts = [
             <code><b>~/atlas</b> <em>git:</em>(<b>main</b>)<br/><em>❯</em> git status --short<br/><i> M</i> Cargo.toml<br/><em>A </em> src/metrics.rs<br/><i> M</i> src/routes.rs<br/><br/><em>❯</em> <span></span></code>
           </div>
         ))}
-        <div class="glass choices" role="group" {...label(t('预览配色','Theme preview'))}>
+        <div class="glass choices" data-lens role="group" {...label(t('预览配色','Theme preview'))}>
           <span class="droplet" aria-hidden="true"></span>
           {themes.map(([theme],i) => <button type="button" aria-pressed={i === 0 ? 'true' : 'false'}>{theme}</button>)}
         </div>
@@ -54,7 +54,7 @@ const shortcuts = [
             ))}
           </div>
         ))}
-        <div class="glass choices" role="group" {...label(t('快捷键平台','Shortcuts by platform'))}>
+        <div class="glass choices" data-lens role="group" {...label(t('快捷键平台','Shortcuts by platform'))}>
           <span class="droplet" aria-hidden="true"></span>
           <button type="button" aria-pressed="true">macOS</button>
           <button type="button" aria-pressed="false">Windows</button>

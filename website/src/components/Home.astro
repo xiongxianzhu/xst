@@ -72,21 +72,22 @@ const previews = [
           <Phrase {...t('一个终端，连接本地与远程', 'One terminal, local and remote')} />
         </h1>
         <p><Phrase {...t('基于 Rust 构建，原生支持 macOS 和 Windows。', 'Built with Rust, native to macOS and Windows.')} /></p>
-        <div class="action glass" data-lens>
-          <a href={release} class="primary"><Icon name="download" size={21}/><Phrase {...t('下载桌面端', 'Download xst')} /></a>
-          <button type="button" id="chooser" popovertarget="platforms" {...label(t('选择系统与架构', 'Choose platform and architecture'))}><Icon name="chevron" size={17}/></button>
-          <div id="platforms" popover="auto">
-            {installers.map(([file, os, detail])=>(
-              <a href={release} data-asset={file}>
-                <strong>{os}</strong><span>{detail}</span><Icon name="up" size={16} />
-              </a>
-            ))}
-            <a href={repo + '/releases'}><Phrase {...t('查看所有版本', 'All releases')} /><Icon name="up" size={16}/></a>
-          </div>
+        <div class="downloads">
+          {installers.map(([file, os, detail]) => (
+            <a class="glass installer" data-lens data-asset={file} href={release}>
+              <span class="os-icon"><Icon name={os === 'macOS' ? 'apple' : 'windows'} size={23}/></span>
+              <span>
+                <strong><Phrase {...t(`下载 ${os} 版`, `Download ${os}`)} /></strong>
+                <small>{os} {detail}</small>
+              </span>
+              <Icon name="download" size={21}/>
+            </a>
+          ))}
         </div>
+        <a class="releases" href={repo + '/releases'}><Phrase {...t('查看所有版本', 'All releases')} /><Icon name="up" size={15}/></a>
       </section>
       <section class="showcase" {...label(t('终端预览', 'Terminal preview'))}>
-        <div class="glass tabs" role="tablist" {...label(t('预览场景', 'Demo'))}>
+        <div class="glass tabs" data-lens role="tablist" {...label(t('预览场景', 'Demo'))}>
           <span class="droplet" aria-hidden="true"></span>
           {previews.map(({key, label}, i)=>(
             <button id={'tab-' + key} type="button" role="tab" aria-controls={key} aria-selected={i === 0 ? 'true' : 'false'} tabindex={i === 0 ? 0 : -1}>

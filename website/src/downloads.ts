@@ -1,7 +1,7 @@
 export const installers = [
-  ['windows-amd64.exe', 'Windows', '10 1809+ · x64'],
   ['macos-arm64.dmg', 'macOS', '15+ · Apple Silicon'],
   ['macos-amd64.dmg', 'macOS', '15+ · Intel'],
+  ['windows-amd64.exe', 'Windows', '10 1809+ · x64'],
 ] as const;
 
 type Installer = typeof installers[number][0];

@@ -46,7 +46,7 @@ pnpm dev
 
 ## 版本与下载
 
-主按钮根据[浏览器提供的系统与架构信息](../website/src/downloads.ts)匹配 Windows x64、macOS Apple Silicon 或 macOS Intel。无法可靠识别时打开平台选择菜单，右侧箭头始终可手动选择。平台要求见 [README](../README.md#快速开始)。
+首屏并列展示 Apple Silicon、Intel Mac 和 Windows x64 三个下载链接，根据[浏览器提供的系统与架构信息](../website/src/downloads.ts)加亮匹配的平台图标。识别结果不改变按钮顺序或下载目标。平台要求见 [README](../README.md#快速开始)。
 
 [客户端发布流程](../.github/workflows/release.yml)生成的 `latest.json` 只列 macOS 安装包。首次悬停、聚焦或点击下载区域时，官网从 GitHub 公开 API 读取最新稳定版。仅使用匹配该版本、平台和架构且有同名 `.sha256` 的官方附件直链。这里检查校验文件是否存在，不代替下载后的哈希校验。请求失败、附件缺失或禁用 JavaScript 时保留 [GitHub 最新发布页](https://github.com/xiongxianzhu/xst/releases/latest)入口。
 
